@@ -1,0 +1,1008 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/sha256"
+	"encoding/hex"
+	"fmt"
+	"math/rand"
+	"os"
+	"path/filepath"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zan/hollow/internal/cache"
+	"github.com/zan/hollow/internal/crypto"
+	"github.com/zan/hollow/internal/meta"
+	"github.com/zan/hollow/internal/pack"
+	"github.com/zan/hollow/internal/store"
+)
+
+func newSlowTestFS(t *testing.T, pcfg pack.Config, latency time.Duration) (*FS, *store.LocalDir) {
+	t.Helper()
+	dir := t.TempDir()
+	m, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = m.Close() })
+	c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 64*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.NewLocalDir(filepath.Join(dir, "cloud"), latency)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 0x55
+	mk[31] = 0xAA
+	fs := New(DefaultConfig(), pcfg, mk, m, c, b)
+	return fs, b
+}
+
+func shaHex(b []byte) string {
+	s := sha256.Sum256(b)
+	return hex.EncodeToString(s[:])
+}
+
+func countStagingEntries(stagingDir string) (files int, dirs int) {
+	_ = filepath.WalkDir(stagingDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || p == stagingDir {
+			return nil
+		}
+		if d.IsDir() {
+			dirs++
+		} else {
+			files++
+		}
+		return nil
+	})
+	return
+}
+
+// Scenario 1: AI batch-offloads 5 old projects with shared node_modules, .gitignore trap (.env + weights),
+// empty __init__.py files, symlinks, all 3 policies, --evict, and verifies zero staging leaks & cross-project dedup.
+func TestWeird_AIBatchOffloadDedupAndGitignoreSafety(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.TargetPackSize = 8 * 1024 * 1024
+	pcfg.Compression = crypto.CompressionFast
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	_ = os.MkdirAll(mnt, 0o755)
+
+	// Shared dependencies repeated verbatim across projects (tests cross-project BLAKE3 dedup).
+	sharedDeps := make(map[string][]byte)
+	for i := 0; i < 20; i++ {
+		sharedDeps[fmt.Sprintf("dep_%02d.js", i)], _ = crypto.RandomBytes(32 * 1024) // 640 KiB incompressible per proj
+	}
+	sharedWeights, _ := crypto.RandomBytes(512 * 1024)
+
+	makeProj := func(name string) (string, map[string]string) {
+		p := filepath.Join(work, name)
+		_ = os.MkdirAll(filepath.Join(p, "src"), 0o755)
+		_ = os.MkdirAll(filepath.Join(p, "node_modules", "shared"), 0o755)
+		_ = os.MkdirAll(filepath.Join(p, "target", "debug"), 0o755)
+		want := make(map[string]string)
+		write := func(rel string, data []byte) {
+			full := filepath.Join(p, rel)
+			_ = os.WriteFile(full, data, 0o644)
+			want[rel] = shaHex(data)
+		}
+		// .gitignore lists .env, weights.safetensors, target/, node_modules/ -- Hollow MUST NOT blindly honor .gitignore!
+		write(".gitignore", []byte(".env\nweights.safetensors\ntarget/\nnode_modules/\n"))
+		write(".env", []byte("API_SECRET="+name+"_super_secret_token_999\n"))
+		write("weights.safetensors", sharedWeights)
+		write("src/__init__.py", nil) // 0-byte file!
+		write("src/main.rs", []byte("fn main() { println!(\""+name+"\"); }\n"))
+		for k, v := range sharedDeps {
+			write(filepath.Join("node_modules", "shared", k), v)
+		}
+		write("target/debug/app.rlib", bytes.Repeat([]byte(name), 20*1024))
+		_ = os.Symlink("src/main.rs", filepath.Join(p, "main_link.rs"))
+		return p, want
+	}
+
+	// 1. Offload 3 projects with default PolicyUpload + EvictAfterUpload=true!
+	var wantP1 map[string]string
+	var p1 string
+	for i := 1; i <= 3; i++ {
+		p, w := makeProj(fmt.Sprintf("proj%d", i))
+		if i == 1 {
+			p1, wantP1 = p, w
+		}
+		res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+			SrcDir:           p,
+			MountPoint:       mnt,
+			Policy:           PolicyUpload,
+			EvictAfterUpload: true,
+		})
+		if err != nil {
+			t.Fatalf("offload proj%d: %v", i, err)
+		}
+		if res.Files != 26 || res.DroppedFiles != 0 || res.LocalOnlyFiles != 0 {
+			t.Fatalf("proj%d expected 26 faithful files, got %+v", i, res)
+		}
+	}
+
+	// 2. Dry-run + real offload proj4 with PolicyDropCaches (drops target/ and node_modules/, keeps .env & weights!).
+	p4, _ := makeProj("proj4")
+	dry4, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           p4,
+		MountPoint:       mnt,
+		Policy:           PolicyDropCaches,
+		EvictAfterUpload: true,
+		DryRun:           true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry4.DroppedFiles != 21 || dry4.Files != 5 {
+		t.Fatalf("proj4 dry-run expected 21 dropped + 5 upload (.gitignore/.env/weights/__init__/main.rs), got %+v", dry4)
+	}
+	// Dry-run MUST NOT move p4!
+	if fi, err := os.Lstat(p4); err != nil || fi.Mode()&os.ModeSymlink != 0 {
+		t.Fatalf("dry-run mutated %s!", p4)
+	}
+	res4, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           p4,
+		MountPoint:       mnt,
+		Policy:           PolicyDropCaches,
+		EvictAfterUpload: true,
+	})
+	if err != nil || res4.DroppedFiles != 21 || res4.Files != 5 {
+		t.Fatalf("proj4 drop-caches failed: %+v err=%v", res4, err)
+	}
+
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify staging is 100% EMPTY (0 files AND 0 leftover import_* skeleton dirs!) and cache is 0 bytes!
+	sf, sd := countStagingEntries(fs.Cache().StagingDir())
+	if sf != 0 || sd != 0 {
+		t.Fatalf("staging leaked after evict offload: files=%d dirs=%d", sf, sd)
+	}
+	if fs.Cache().CacheBytes() != 0 {
+		t.Fatalf("expected 0 clean cache bytes with EvictAfterUpload=true, got %d", fs.Cache().CacheBytes())
+	}
+
+	// Verify cross-project BLAKE3 dedup saved massive bandwidth!
+	// 3 projects * ~1.15 MiB shared random data = ~3.45 MiB raw, but only ~1.2 MiB should be uploaded!
+	st, _ := fs.Meta().Stats()
+	if st.PackBytes > 2*1024*1024 {
+		t.Fatalf("cross-project dedup failed! expected <2 MiB packed, got %.2f MiB", float64(st.PackBytes)/(1<<20))
+	}
+
+	// Verify jobs report completed + significant dedup savings on proj2 & proj3!
+	jobs := fs.ListJobs()
+	if len(jobs) != 4 {
+		t.Fatalf("expected 4 jobs, got %d", len(jobs))
+	}
+	var totalDedup int64
+	for _, j := range jobs {
+		if j.State != "completed" || j.ProgressPct != 100.0 {
+			t.Fatalf("expected completed 100%% job, got %+v", j)
+		}
+		totalDedup += j.DedupedBytes
+	}
+	if totalDedup < 2*1024*1024 {
+		t.Fatalf("expected >=2 MiB deduped across proj2/proj3/proj4, got %d bytes", totalDedup)
+	}
+
+	// Verify ListOffloadSummaries shows cloud_only for all 4 projects (even with 0-byte __init__.py)!
+	sums, err := fs.ListOffloadSummaries()
+	if err != nil || len(sums) != 4 {
+		t.Fatalf("ListOffloadSummaries got %d err=%v", len(sums), err)
+	}
+	for _, s := range sums {
+		if s.Status != "cloud_only" || s.DirtyFiles != 0 {
+			t.Fatalf("expected cloud_only offload summary, got %+v", s)
+		}
+	}
+
+	// Cold-read proj1's .env, weights.safetensors, and node_modules directly from cloud packs!
+	for _, rel := range []string{".env", "weights.safetensors", "node_modules/shared/dep_00.js", "target/debug/app.rlib"} {
+		n, err := fs.LookupPath(filepath.ToSlash(filepath.Join("offloads", filepath.Base(p1), rel)))
+		if err != nil {
+			t.Fatalf("lookup proj1/%s: %v", rel, err)
+		}
+		buf := make([]byte, n.Size)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, 0); err != nil {
+			t.Fatalf("cold read proj1/%s: %v", rel, err)
+		}
+		if shaHex(buf) != wantP1[rel] {
+			t.Fatalf("proj1/%s SHA mismatch!", rel)
+		}
+	}
+	// Verify proj4 dropped target/ and node_modules/ while keeping .env & weights.safetensors!
+	if _, err := fs.LookupPath("/offloads/proj4/target"); err == nil {
+		t.Fatal("proj4/target should have been dropped!")
+	}
+	if _, err := fs.LookupPath("/offloads/proj4/.env"); err != nil {
+		t.Fatal("proj4/.env was wrongly dropped!")
+	}
+	if _, err := fs.LookupPath("/offloads/proj4/weights.safetensors"); err != nil {
+		t.Fatal("proj4/weights.safetensors was wrongly dropped!")
+	}
+}
+
+// Scenario 2: Chaotic mid-upload mutations inside an actively uploading offloaded directory:
+// delete, overwrite via WriteHandle, truncate-to-0, grow small->large (>ChunkSize), rename, add new files,
+// and hold an open WriteHandle throughout active uploads.
+func TestWeird_ChaoticMidUploadMutations(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 512 * 1024       // 512 KiB chunks so growing to 1.5 MiB crosses large-file boundary!
+	pcfg.TargetPackSize = 1024 * 1024 // 1 MiB packs so multiple packs upload concurrently!
+	pcfg.MaxUploads = 2
+	pcfg.Quiescence = 50 * time.Millisecond
+	pcfg.TinyQuiescence = 50 * time.Millisecond
+
+	fs, _ := newSlowTestFS(t, pcfg, 120*time.Millisecond)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	work := t.TempDir()
+	src := filepath.Join(work, "chaos_proj")
+	mnt := filepath.Join(work, "mnt")
+	_ = os.MkdirAll(src, 0o755)
+	_ = os.MkdirAll(mnt, 0o755)
+
+	want := make(map[string][]byte)
+	for i := 0; i < 60; i++ {
+		name := fmt.Sprintf("f_%02d.bin", i)
+		d, _ := crypto.RandomBytes(96 * 1024) // 60 * 96 KiB = 5.76 MiB (~6 packs)
+		_ = os.WriteFile(filepath.Join(src, name), d, 0o644)
+		want[name] = d
+	}
+
+	res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           src,
+		MountPoint:       mnt,
+		Policy:           PolicyUpload,
+		EvictAfterUpload: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rootNode, err := fs.LookupPath(res.VaultPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Let packer start uploading initial packs...
+	time.Sleep(100 * time.Millisecond)
+
+	// 1. Delete f_00..f_09 mid-upload!
+	for i := 0; i < 10; i++ {
+		name := fmt.Sprintf("f_%02d.bin", i)
+		if err := fs.Unlink(rootNode.Ino, name); err != nil {
+			t.Fatalf("mid-upload unlink %s: %v", name, err)
+		}
+		delete(want, name)
+	}
+
+	// 2. Open f_10 with WriteHandle and hold it OPEN while mutating slowly across uploads!
+	n10, err := fs.Lookup(rootNode.Ino, "f_10.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh10, err := fs.OpenWrite(ctx, n10.Ino)
+	if err != nil {
+		t.Fatalf("OpenWrite f_10 mid-upload: %v", err)
+	}
+	_ = wh10.Truncate(0)
+	slowPayload, _ := crypto.RandomBytes(120 * 1024)
+	_, _ = wh10.WriteAt(slowPayload[:40*1024], 0)
+
+	// 3. Overwrite f_11..f_19 mid-upload via WriteHandle!
+	for i := 11; i < 20; i++ {
+		name := fmt.Sprintf("f_%02d.bin", i)
+		n, err := fs.Lookup(rootNode.Ino, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		wh, err := fs.OpenWrite(ctx, n.Ino)
+		if err != nil {
+			t.Fatalf("OpenWrite %s: %v", name, err)
+		}
+		_ = wh.Truncate(0)
+		nd := []byte(fmt.Sprintf("OVERWRITTEN_MID_UPLOAD_%02d_", i))
+		nd = append(nd, bytes.Repeat([]byte{byte(i)}, 30*1024)...)
+		if _, err := wh.WriteAt(nd, 0); err != nil {
+			t.Fatal(err)
+		}
+		if err := wh.Close(); err != nil {
+			t.Fatal(err)
+		}
+		want[name] = nd
+	}
+
+	// 4. Truncate f_20..f_22 to 0 bytes mid-upload!
+	for i := 20; i < 23; i++ {
+		name := fmt.Sprintf("f_%02d.bin", i)
+		n, _ := fs.Lookup(rootNode.Ino, name)
+		if err := fs.Truncate(ctx, n.Ino, 0); err != nil {
+			t.Fatalf("truncate %s: %v", name, err)
+		}
+		want[name] = nil
+	}
+
+	// 5. Grow f_25 from 96 KiB (small file) -> 1.5 MiB (large multi-chunk file > ChunkSize) mid-upload!
+	n25, _ := fs.Lookup(rootNode.Ino, "f_25.bin")
+	bigGrown, _ := crypto.RandomBytes(1536 * 1024)
+	wh25, err := fs.OpenWrite(ctx, n25.Ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = wh25.Truncate(0)
+	if _, err := wh25.WriteAt(bigGrown, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := wh25.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want["f_25.bin"] = bigGrown
+
+	// 6. Rename f_26..f_28 into a brand new subdirectory!
+	subDir, err := fs.Mkdir(rootNode.Ino, "moved", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	movedWant := make(map[string][]byte)
+	for i := 26; i < 29; i++ {
+		oldName := fmt.Sprintf("f_%02d.bin", i)
+		newName := fmt.Sprintf("m_%02d.bin", i)
+		if err := fs.Rename(rootNode.Ino, oldName, subDir.Ino, newName); err != nil {
+			t.Fatalf("rename %s: %v", oldName, err)
+		}
+		movedWant[newName] = want[oldName]
+		delete(want, oldName)
+	}
+
+	// 7. Create 15 brand-new files inside the offloaded folder mid-upload!
+	for i := 0; i < 15; i++ {
+		name := fmt.Sprintf("new_%02d.txt", i)
+		n, err := fs.CreateFile(rootNode.Ino, name, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		d := []byte(fmt.Sprintf("brand new file %d created mid-upload\n", i))
+		_, _ = fs.WriteAt(ctx, n.Ino, d, 0)
+		fs.CloseFile(n.Ino)
+		want[name] = d
+	}
+
+	// Finish writing slow open handle f_10 and close it!
+	time.Sleep(180 * time.Millisecond)
+	_, _ = wh10.WriteAt(slowPayload[40*1024:], 40*1024)
+	if err := wh10.Close(); err != nil {
+		t.Fatal(err)
+	}
+	want["f_10.bin"] = slowPayload
+
+	// Flush everything cleanly!
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll after mid-upload chaos: %v", err)
+	}
+
+	// Check job converged to 100% completed with 10 skipped (deleted) files and 0 subtree dirty!
+	jst, err := fs.GetJob(res.JobID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if jst.State != "completed" || jst.ProgressPct != 100.0 || jst.SkippedFiles != 10 || jst.SubtreeDirtyFiles != 0 {
+		t.Fatalf("unexpected post-chaos job status: %+v", jst)
+	}
+
+	// Wipe local cache completely & verify EVERY surviving/overwritten/truncated/grown/moved/new file bit-exact!
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+	sf, sd := countStagingEntries(fs.Cache().StagingDir())
+	if sf != 0 || sd != 0 {
+		t.Fatalf("staging leaked after mid-upload chaos: files=%d dirs=%d", sf, sd)
+	}
+
+	for name, expected := range want {
+		n, err := fs.Lookup(rootNode.Ino, name)
+		if err != nil {
+			t.Fatalf("missing %s after chaos: %v", name, err)
+		}
+		if n.Size != int64(len(expected)) {
+			t.Fatalf("%s size=%d want %d", name, n.Size, len(expected))
+		}
+		if len(expected) > 0 {
+			got := make([]byte, len(expected))
+			if _, err := fs.ReadAt(ctx, n.Ino, got, 0); err != nil || !bytes.Equal(got, expected) {
+				t.Fatalf("%s content mismatch after chaos (err=%v)", name, err)
+			}
+		}
+	}
+	for name, expected := range movedWant {
+		n, err := fs.Lookup(subDir.Ino, name)
+		if err != nil {
+			t.Fatalf("missing moved/%s: %v", name, err)
+		}
+		got := make([]byte, len(expected))
+		if _, err := fs.ReadAt(ctx, n.Ino, got, 0); err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("moved/%s mismatch: %v", name, err)
+		}
+	}
+	for i := 0; i < 10; i++ {
+		if _, err := fs.Lookup(rootNode.Ino, fmt.Sprintf("f_%02d.bin", i)); err == nil {
+			t.Fatalf("deleted f_%02d.bin reappeared!", i)
+		}
+	}
+}
+
+// Scenario 3: Cancel + Restore RIGHT IN THE MIDDLE of an active --evict upload
+// (mix of already-evicted CLOUD_ONLY files + still-dirty staging files + in-flight large file).
+func TestWeird_MidUploadCancelAndRestoreNoLeaks(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 512 * 1024
+	pcfg.TargetPackSize = 512 * 1024
+	pcfg.MaxUploads = 1
+	pcfg.Quiescence = 20 * time.Millisecond
+	pcfg.TinyQuiescence = 20 * time.Millisecond
+
+	fs, _ := newSlowTestFS(t, pcfg, 120*time.Millisecond)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	work := t.TempDir()
+	src := filepath.Join(work, "regret_proj")
+	mnt := filepath.Join(work, "mnt")
+	_ = os.MkdirAll(filepath.Join(src, "nested"), 0o755)
+	_ = os.MkdirAll(mnt, 0o755)
+
+	want := make(map[string]string)
+	for i := 0; i < 30; i++ {
+		rel := fmt.Sprintf("nested/file_%02d.bin", i)
+		d, _ := crypto.RandomBytes(100 * 1024)
+		_ = os.WriteFile(filepath.Join(src, rel), d, 0o644)
+		want[rel] = shaHex(d)
+	}
+	big, _ := crypto.RandomBytes(1500 * 1024)
+	_ = os.WriteFile(filepath.Join(src, "big.bin"), big, 0o644)
+	want["big.bin"] = shaHex(big)
+
+	res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           src,
+		MountPoint:       mnt,
+		Policy:           PolicyUpload,
+		EvictAfterUpload: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Wait until AT LEAST 1 pack has synced & evicted to cloud, while plenty of files remain dirty!
+	deadline := time.Now().Add(5 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := fs.GetJob(res.JobID)
+		if st.SyncedFiles > 0 && st.RemainingFiles > 0 {
+			break
+		}
+		time.Sleep(30 * time.Millisecond)
+	}
+	midSt, _ := fs.GetJob(res.JobID)
+	putsAtCancel := fs.Backend().Stats().PutRequests.Load()
+	t.Logf("canceling+restoring mid-upload at synced=%d/%d remaining=%d puts=%d", midSt.SyncedFiles, midSt.InitialFiles, midSt.RemainingFiles, putsAtCancel)
+
+	canceledSt, err := fs.CancelJob(ctx, res.JobID, true)
+	if err != nil {
+		t.Fatalf("CancelJob(restore=true): %v", err)
+	}
+	if canceledSt.State != "canceled" {
+		t.Fatalf("expected canceled state, got %+v", canceledSt)
+	}
+
+	// Wait for any in-flight packer upload goroutine to finish cleanly.
+	for fs.Packer().ActiveUploads() > 0 {
+		time.Sleep(20 * time.Millisecond)
+	}
+	putsAfterCancel := fs.Backend().Stats().PutRequests.Load()
+	// With MaxUploads=1 bounded dispatch, at most 1 already-in-flight pack may complete after cancel!
+	if putsAfterCancel-putsAtCancel > 1 {
+		t.Fatalf("cancel leaked %d queued pack PUTs after cancel (before=%d after=%d)!", putsAfterCancel-putsAtCancel, putsAtCancel, putsAfterCancel)
+	}
+	t.Logf("verified bounded cancellation: PUTs before cancel=%d, after cancel=%d (total packs avoided!)", putsAtCancel, putsAfterCancel)
+
+	// Verify src is once again a REAL local directory (NOT symlink) and ALL 31 files are SHA-256 bit-exact!
+	fi, err := os.Lstat(src)
+	if err != nil || fi.Mode()&os.ModeSymlink != 0 || !fi.IsDir() {
+		t.Fatalf("expected real restored dir at %s, got mode=%v err=%v", src, fi.Mode(), err)
+	}
+	for rel, expectedHash := range want {
+		b, err := os.ReadFile(filepath.Join(src, rel))
+		if err != nil {
+			t.Fatalf("missing restored %s: %v", rel, err)
+		}
+		if shaHex(b) != expectedHash {
+			t.Fatalf("corrupted restored %s!", rel)
+		}
+	}
+
+	// Verify ZERO staging files or leftover import_* dirs leaked!
+	sf, sd := countStagingEntries(fs.Cache().StagingDir())
+	if sf != 0 || sd != 0 {
+		t.Fatalf("staging leaked after mid-upload cancel+restore: files=%d dirs=%d", sf, sd)
+	}
+}
+
+// Scenario 4: Cancel Project A (restore=false) must NOT cause FlushAll() to hang/loop on Project B!
+func TestWeird_CancelWithoutRestoreDoesNotBlockOtherFlush(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	pA := filepath.Join(work, "projA")
+	pB := filepath.Join(work, "projB")
+	_ = os.MkdirAll(mnt, 0o755)
+	_ = os.MkdirAll(pA, 0o755)
+	_ = os.MkdirAll(pB, 0o755)
+	_ = os.WriteFile(filepath.Join(pA, "a.txt"), []byte("AAA"), 0o644)
+	_ = os.WriteFile(filepath.Join(pB, "b.txt"), []byte("BBB"), 0o644)
+
+	resA, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: pA, MountPoint: mnt, EvictAfterUpload: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	resB, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: pB, MountPoint: mnt, EvictAfterUpload: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	if _, err := fs.CancelJob(ctx, resA.JobID, false); err != nil {
+		t.Fatal(err)
+	}
+
+	// FlushAll MUST terminate cleanly (not loop forever on canceled projA) and upload projB!
+	fctx, fcancel := context.WithTimeout(ctx, 5*time.Second)
+	defer fcancel()
+	if err := fs.FlushAll(fctx); err != nil {
+		t.Fatalf("FlushAll failed/hung with canceled job: %v", err)
+	}
+	stA, _ := fs.GetJob(resA.JobID)
+	stB, _ := fs.GetJob(resB.JobID)
+	if stA.State != "canceled" || stA.SyncedFiles != 0 {
+		t.Fatalf("projA should remain canceled & unsynced, got %+v", stA)
+	}
+	if stB.State != "completed" || stB.SyncedFiles != 1 {
+		t.Fatalf("projB should be completed, got %+v", stB)
+	}
+	// projA file must STILL be readable via VFS from staging!
+	na, err := fs.LookupPath("/offloads/projA/a.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	buf := make([]byte, 3)
+	if _, err := fs.ReadAt(ctx, na.Ino, buf, 0); err != nil || string(buf) != "AAA" {
+		t.Fatalf("canceled projA file unreadable: %q err=%v", string(buf), err)
+	}
+}
+
+// Scenario 5: Two-tier quiescence prevents intermittent 1 KB writes from shattering into tiny packs.
+func TestWeird_TwoTierQuiescencePrevents1KBPackStorm(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 100 * time.Millisecond
+	pcfg.TinyQuiescence = 600 * time.Millisecond
+	pcfg.TinyBatchThreshold = 1024 * 1024 // 1 MiB
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	dir, _ := fs.Mkdir(1, "notes", 0o755)
+	// Write 6 x 1 KB files spaced 150ms apart (each gap > Quiescence 100ms, but < TinyQuiescence 600ms!).
+	for i := 0; i < 6; i++ {
+		n, _ := fs.CreateFile(dir.Ino, fmt.Sprintf("note_%02d.txt", i), 0o644)
+		_, _ = fs.WriteAt(ctx, n.Ino, bytes.Repeat([]byte{byte('a' + i)}, 1024), 0)
+		fs.CloseFile(n.Ino)
+		time.Sleep(150 * time.Millisecond)
+	}
+
+	// Right after the last write (200ms after first gaps > Quiescence), ZERO tiny packs should have been prematurely uploaded!
+	stMid, _ := fs.Meta().Stats()
+	if stMid.PackCount != 0 {
+		t.Fatalf("two-tier quiescence failed: uploaded %d premature tiny packs before TinyQuiescence!", stMid.PackCount)
+	}
+
+	// Wait for TinyQuiescence + ticker -> ALL 6 tiny files should coalesce into 1 single pack!
+	deadline := time.Now().Add(4 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := fs.Meta().Stats()
+		if st.DirtyFiles == 0 && st.PackCount > 0 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	stEnd, _ := fs.Meta().Stats()
+	if stEnd.DirtyFiles != 0 || stEnd.PackCount != 1 {
+		t.Fatalf("expected 1 coalesced pack after TinyQuiescence, got dirty=%d packs=%d", stEnd.DirtyFiles, stEnd.PackCount)
+	}
+}
+
+// Scenario 6: 50 separate 100%-live tiny packs -> GC Small-Pack Compaction merges them into 1 pack,
+// drastically reducing cold-read HTTP GETs, stays idempotent on 2nd run, and recovers cleanly on blank machine.
+func TestWeird_Tiny1KBPackCompactionAndColdReadSpeedup(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	dirs := make([]*meta.Inode, 4)
+	for d := 0; d < 4; d++ {
+		dirs[d], _ = fs.Mkdir(1, fmt.Sprintf("dir_%d", d), 0o755)
+	}
+
+	// Simulate 50 days of daily 1 KB-4 KB edits flushed separately -> 50 separate 100%-live tiny packs!
+	want := make(map[string][]byte)
+	for i := 0; i < 50; i++ {
+		dIdx := i % 4
+		name := fmt.Sprintf("item_%02d.bin", i)
+		payload, _ := crypto.RandomBytes(3 * 1024)
+		n, _ := fs.CreateFile(dirs[dIdx].Ino, name, 0o644)
+		_, _ = fs.WriteAt(ctx, n.Ino, payload, 0)
+		fs.CloseFile(n.Ino)
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		want[fmt.Sprintf("/dir_%d/%s", dIdx, name)] = payload
+	}
+
+	stBefore, _ := fs.Meta().Stats()
+	if stBefore.PackCount != 50 {
+		t.Fatalf("expected 50 fragmented tiny packs before GC, got %d", stBefore.PackCount)
+	}
+
+	// Measure cold-read GET count for dir_0 (13 files scattered across 13 separate tiny packs) BEFORE compaction!
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+	getsBefore := backend.Stats().GetRequests.Load()
+	for i := 0; i < 50; i += 4 {
+		p := fmt.Sprintf("/dir_0/item_%02d.bin", i)
+		n, _ := fs.LookupPath(p)
+		buf := make([]byte, len(want[p]))
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, 0); err != nil || !bytes.Equal(buf, want[p]) {
+			t.Fatalf("pre-compact read %s failed: %v", p, err)
+		}
+	}
+	coldGetsFragmented := backend.Stats().GetRequests.Load() - getsBefore
+	if coldGetsFragmented < 10 {
+		t.Fatalf("expected >=10 GETs on fragmented packs, got %d", coldGetsFragmented)
+	}
+
+	// Run GC with MinPackSize = 4 MiB -> merges all 50 tiny packs into 1 single pack!
+	dry, err := fs.RunGC(ctx, GCOptions{DryRun: true, AllowRepack: true, MinLiveRatio: 0.60, MinPackSize: 4 << 20})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if dry.TinyPacks != 50 || dry.DeadPacks != 0 || dry.SparsePacks != 0 {
+		t.Fatalf("expected dry-run TinyPacks=50, got %+v", dry)
+	}
+	rep, err := fs.RunGC(ctx, GCOptions{AllowRepack: true, MinLiveRatio: 0.60, MinPackSize: 4 << 20, Permanent: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep.TinyPacks != 50 || rep.NewPacks != 1 || rep.MovedBlobs != 50 || !rep.SnapshotUploaded {
+		t.Fatalf("unexpected tiny-pack compaction report: %+v", rep)
+	}
+	stAfter, _ := fs.Meta().Stats()
+	if stAfter.PackCount != 1 {
+		t.Fatalf("expected 1 pack after tiny compaction, got %d", stAfter.PackCount)
+	}
+
+	// Running GC a 2nd time MUST be an idempotent 0-work no-op (single lone tiny pack must NOT repack itself)!
+	putsBefore := backend.Stats().PutRequests.Load()
+	rep2, err := fs.RunGC(ctx, GCOptions{AllowRepack: true, MinLiveRatio: 0.60, MinPackSize: 4 << 20, Permanent: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep2.TinyPacks != 0 || rep2.NewPacks != 0 || backend.Stats().PutRequests.Load() != putsBefore {
+		t.Fatalf("2nd GC was not idempotent! rep2=%+v", rep2)
+	}
+
+	// Measure cold-read GET count for ALL 50 files AFTER compaction -> should be <= 2 GETs total!
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+	getsAfterStart := backend.Stats().GetRequests.Load()
+	for p, expected := range want {
+		n, err := fs.LookupPath(p)
+		if err != nil {
+			t.Fatal(err)
+		}
+		buf := make([]byte, len(expected))
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, 0); err != nil || !bytes.Equal(buf, expected) {
+			t.Fatalf("post-compact cold read %s failed: %v", p, err)
+		}
+	}
+	coldGetsCompacted := backend.Stats().GetRequests.Load() - getsAfterStart
+	t.Logf("tiny-pack compaction cold GETs: %d (13 files fragmented) -> %d (ALL 50 files compacted)", coldGetsFragmented, coldGetsCompacted)
+	if coldGetsCompacted > 2 {
+		t.Fatalf("expected <=2 GETs for all 50 compacted files, got %d", coldGetsCompacted)
+	}
+
+	// Verify blank-machine recovery after tiny-pack compaction!
+	recDir := t.TempDir()
+	_, cloudFiles, err := RecoverMetaDB(ctx, fs.masterKey, backend, filepath.Join(recDir, "meta.db"), "")
+	if err != nil || cloudFiles != 50 {
+		t.Fatalf("post-compaction recover expected 50 files, got %d err=%v", cloudFiles, err)
+	}
+}
+
+// Scenario 7: Edit/patch a file inside an --evict offloaded directory AFTER it was evicted to CLOUD_ONLY
+// and its original staging/import_* directory was completely pruned!
+func TestWeird_EvictedOffloadFileReEditedAndReSynced(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	work := t.TempDir()
+	src := filepath.Join(work, "patchme")
+	mnt := filepath.Join(work, "mnt")
+	_ = os.MkdirAll(src, 0o755)
+	_ = os.MkdirAll(mnt, 0o755)
+
+	orig := bytes.Repeat([]byte("A"), 4096)
+	_ = os.WriteFile(filepath.Join(src, "doc.txt"), orig, 0o644)
+
+	res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           src,
+		MountPoint:       mnt,
+		EvictAfterUpload: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if sf, sd := countStagingEntries(fs.Cache().StagingDir()); sf != 0 || sd != 0 {
+		t.Fatalf("expected 0 staging entries after evict, got %d/%d", sf, sd)
+	}
+
+	// Now patch bytes [100..110) and append at offset 4096 on the CLOUD_ONLY file!
+	n, err := fs.LookupPath(res.VaultPath + "/doc.txt")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n.State != meta.StateCloudOnly {
+		t.Fatalf("expected CLOUD_ONLY before re-edit, got %s", n.State)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, []byte("PATCHED123"), 100); err != nil {
+		t.Fatalf("re-edit pwrite on evicted offload file failed: %v", err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, []byte("_TAIL"), 4096); err != nil {
+		t.Fatalf("re-edit append failed: %v", err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Verify re-synced file is evicted again (EvictOnSync preserved) and reads bit-exact!
+	n2, _ := fs.LookupPath(res.VaultPath + "/doc.txt")
+	if n2.State != meta.StateCloudOnly {
+		t.Fatalf("expected CLOUD_ONLY after re-sync, got %s", n2.State)
+	}
+	want := make([]byte, 4096+5)
+	copy(want, orig)
+	copy(want[100:110], []byte("PATCHED123"))
+	copy(want[4096:], []byte("_TAIL"))
+	got := make([]byte, len(want))
+	if _, err := fs.ReadAt(ctx, n2.Ino, got, 0); err != nil || !bytes.Equal(got, want) {
+		t.Fatalf("re-edited cold read mismatch err=%v", err)
+	}
+}
+
+// Scenario 8: Double-offload rejection and same-basename collision rollback safety!
+func TestWeird_DoubleOffloadAndSameBasenameCollision(t *testing.T) {
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	p1 := filepath.Join(work, "teamA", "app")
+	p2 := filepath.Join(work, "teamB", "app")
+	_ = os.MkdirAll(mnt, 0o755)
+	_ = os.MkdirAll(p1, 0o755)
+	_ = os.MkdirAll(p2, 0o755)
+	_ = os.WriteFile(filepath.Join(p1, "id.txt"), []byte("teamA"), 0o644)
+	_ = os.WriteFile(filepath.Join(p2, "id.txt"), []byte("teamB"), 0o644)
+
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p1, MountPoint: mnt}); err != nil {
+		t.Fatal(err)
+	}
+	// Double offload of already-offloaded symlink MUST fail cleanly!
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p1, MountPoint: mnt}); err == nil {
+		t.Fatal("expected error double-offloading symlink")
+	}
+	// Same basename collision without custom VaultRelPath MUST fail cleanly AND leave p2 untouched!
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p2, MountPoint: mnt}); err == nil {
+		t.Fatal("expected vault path collision error for second 'app'")
+	}
+	got, err := os.ReadFile(filepath.Join(p2, "id.txt"))
+	if err != nil || string(got) != "teamB" {
+		t.Fatalf("p2 damaged after collision rejection! got=%q err=%v", string(got), err)
+	}
+	// With explicit VaultRelPath it MUST succeed!
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p2, MountPoint: mnt, VaultRelPath: "/offloads/teamB-app"}); err != nil {
+		t.Fatalf("explicit vault path offload failed: %v", err)
+	}
+}
+
+// Scenario 9: Multi-goroutine chaos (concurrent writes, cold reads, deletes, snapshots, AND tiny+sparse GC) under -race!
+func TestWeird_ConcurrentReadWriteDeleteAndTinyGCChaos(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.TargetPackSize = 256 * 1024
+	pcfg.Quiescence = 25 * time.Millisecond
+	pcfg.TinyQuiescence = 25 * time.Millisecond
+	fs, _ := newSlowTestFS(t, pcfg, 5*time.Millisecond)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	dir, _ := fs.Mkdir(1, "chaos", 0o755)
+	var errCount atomic.Int64
+	var wg sync.WaitGroup
+
+	// 6 writer/reader/deleter workers
+	for w := 0; w < 6; w++ {
+		w := w
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			rng := rand.New(rand.NewSource(int64(100 + w)))
+			for i := 0; i < 20; i++ {
+				name := fmt.Sprintf("w%d_f%02d.dat", w, i%8)
+				data := bytes.Repeat([]byte{byte(w*17 + i)}, 4096+rng.Intn(8192))
+				n, err := fs.Lookup(dir.Ino, name)
+				if err != nil {
+					n, err = fs.CreateFile(dir.Ino, name, 0o644)
+					if err != nil {
+						continue
+					}
+				}
+				wh, err := fs.OpenWrite(ctx, n.Ino)
+				if err != nil {
+					continue
+				}
+				_ = wh.Truncate(0)
+				if _, err := wh.WriteAt(data, 0); err != nil {
+					errCount.Add(1)
+				}
+				_ = wh.Close()
+
+				// Read back immediately
+				buf := make([]byte, len(data))
+				if _, err := fs.ReadAt(ctx, n.Ino, buf, 0); err == nil && !bytes.Equal(buf, data) {
+					// Note: single writer per filename, so content MUST match!
+					t.Errorf("corrupted read on %s", name)
+					errCount.Add(1)
+				}
+				if i%5 == 4 {
+					_ = fs.Unlink(dir.Ino, name)
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+		}()
+	}
+
+	// 1 live GC + tiny-pack compactor worker
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 6; i++ {
+			time.Sleep(60 * time.Millisecond)
+			_, _ = fs.RunGC(ctx, GCOptions{
+				AllowRepack:  true,
+				MinLiveRatio: 0.70,
+				MinPackSize:  128 * 1024,
+				SkipSnapshot: true,
+				Permanent:    true,
+			})
+		}
+	}()
+
+	// 1 snapshot creator/deleter worker
+	wg.Add(1)
+	go func() {
+		defer wg.Done()
+		for i := 0; i < 4; i++ {
+			time.Sleep(80 * time.Millisecond)
+			sn := fmt.Sprintf("s_%d", i)
+			_, _ = fs.Meta().CreateSnapshot(sn, "chaos")
+			time.Sleep(40 * time.Millisecond)
+			_ = fs.Meta().DeleteSnapshot(sn)
+		}
+	}()
+
+	wg.Wait()
+	if errCount.Load() != 0 {
+		t.Fatalf("encountered %d errors during concurrent chaos", errCount.Load())
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("final FlushAll after chaos: %v", err)
+	}
+}
+
+// Scenario 10: Parallel batch offload of 2 identical projects with MaxUploads=2 on a slow backend.
+// Verifies deadlock-free in-flight BLAKE3 blob reservation prevents Pack #2 from re-uploading
+// duplicate blobs while Pack #1 is still in flight!
+func TestWeird_ParallelBatchInFlightDedup(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.TargetPackSize = 1024 * 1024 // 1 MiB packs so proj1 and proj2 land in separate concurrent packs
+	pcfg.MaxUploads = 2
+	pcfg.Quiescence = 20 * time.Millisecond
+	pcfg.TinyQuiescence = 20 * time.Millisecond
+	fs, backend := newSlowTestFS(t, pcfg, 150*time.Millisecond)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	p1 := filepath.Join(work, "dup_proj_1")
+	p2 := filepath.Join(work, "dup_proj_2")
+	_ = os.MkdirAll(mnt, 0o755)
+	_ = os.MkdirAll(p1, 0o755)
+	_ = os.MkdirAll(p2, 0o755)
+
+	// 12 x 100 KiB = 1.2 MiB identical incompressible files in BOTH projects!
+	for i := 0; i < 12; i++ {
+		d, _ := crypto.RandomBytes(100 * 1024)
+		name := fmt.Sprintf("blob_%02d.bin", i)
+		_ = os.WriteFile(filepath.Join(p1, name), d, 0o644)
+		_ = os.WriteFile(filepath.Join(p2, name), d, 0o644)
+	}
+
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p1, MountPoint: mnt, EvictAfterUpload: true}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{SrcDir: p2, MountPoint: mnt, EvictAfterUpload: true}); err != nil {
+		t.Fatal(err)
+	}
+
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Without in-flight dedup, 2.4 MiB would be uploaded across 3 packs.
+	// WITH in-flight dedup, total uploaded bytes must be <= 1.35 MiB (1x copy only!) and 0 dead blobs!
+	putBytes := backend.Stats().PutBytes.Load()
+	if putBytes > 1400*1024 {
+		t.Fatalf("in-flight parallel dedup failed: uploaded %.2f MiB for 1.2 MiB unique data!", float64(putBytes)/(1<<20))
+	}
+	dry, _ := fs.RunGC(ctx, GCOptions{DryRun: true, AllowRepack: true})
+	if dry.DeletedBlobs != 0 {
+		t.Fatalf("parallel dedup left %d dead duplicate blobs!", dry.DeletedBlobs)
+	}
+	t.Logf("parallel in-flight dedup PASS: uploaded only %.2f MiB for 2.4 MiB across 2 concurrent projects (0 dead blobs)", float64(putBytes)/(1<<20))
+}

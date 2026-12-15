@@ -82,3 +82,36 @@ func TestZstdRoundTrip(t *testing.T) {
 		t.Fatal("zstd round-trip mismatch")
 	}
 }
+
+func TestCompressionModes(t *testing.T) {
+	var mk [32]byte
+	mk[0] = 7
+	raw := bytes.Repeat([]byte("func hollow() { return nil }\n"), 500)
+	h := HashBytes(raw)
+
+	for _, tc := range []struct {
+		in        string
+		wantMode  CompressionMode
+		wantFlags uint8
+	}{
+		{"fast", CompressionFast, FlagSingleZstd},
+		{"default", CompressionDefault, FlagSingleZstd},
+		{"off", CompressionOff, FlagFramedRaw},
+	} {
+		mode, err := ParseCompressionMode(tc.in)
+		if err != nil || mode != tc.wantMode {
+			t.Fatalf("ParseCompressionMode(%q) = (%v, %v)", tc.in, mode, err)
+		}
+		enc, flags, err := EncryptBlobWithMode(mk, h, raw, mode)
+		if err != nil {
+			t.Fatalf("EncryptBlobWithMode(%v): %v", mode, err)
+		}
+		if flags != tc.wantFlags {
+			t.Fatalf("mode %v flags=%d want %d", mode, flags, tc.wantFlags)
+		}
+		dec, err := DecryptBlob(mk, h, enc, int64(len(raw)), flags)
+		if err != nil || !bytes.Equal(dec, raw) {
+			t.Fatalf("DecryptBlob(%v) mismatch: %v", mode, err)
+		}
+	}
+}

@@ -20,32 +20,53 @@ import (
 	"github.com/zan/hollow/internal/store"
 )
 
+type FileSyncEvent struct {
+	Ino          int64
+	RawBytes     int64
+	DedupedBytes int64
+	FullyDeduped bool
+}
+
 type Config struct {
-	ChunkSize      int64         // max blob size for chunking large files (default 4 MiB)
-	TargetPackSize int64         // target .hpk pack size (default 32 MiB)
-	MaxUploads     int           // concurrent pack uploads (default 4)
-	Quiescence     time.Duration // wait after close before packing (default 2s)
-	KeepInCache    bool          // keep uploaded blobs in local clean cache (default true)
+	ChunkSize          int64                  // max blob size for chunking large files (default 4 MiB)
+	TargetPackSize     int64                  // target .hpk pack size (default 32 MiB)
+	MaxUploads         int                    // concurrent pack uploads (default 4)
+	Quiescence         time.Duration          // wait after close before packing normal tail batches (default 10s)
+	TinyQuiescence     time.Duration          // longer wait for tiny (< TinyBatchThreshold) tails to avoid 1 KB pack fragmentation (default 60s)
+	TinyBatchThreshold int64                  // byte threshold below which TinyQuiescence applies (default 1 MiB)
+	KeepInCache        bool                   // keep uploaded blobs in local clean cache unless file has EvictOnSync (default true)
+	Compression        crypto.CompressionMode // fast | default | off (default fast)
 }
 
 func DefaultConfig() Config {
 	return Config{
-		ChunkSize:      4 * 1024 * 1024,
-		TargetPackSize: 32 * 1024 * 1024,
-		MaxUploads:     4,
-		Quiescence:     10 * time.Second,
-		KeepInCache:    true,
+		ChunkSize:          4 * 1024 * 1024,
+		TargetPackSize:     32 * 1024 * 1024,
+		MaxUploads:         4,
+		Quiescence:         10 * time.Second,
+		TinyQuiescence:     60 * time.Second,
+		TinyBatchThreshold: 1 << 20,
+		KeepInCache:        true,
+		Compression:        crypto.CompressionFast,
 	}
 }
 
+type blobReservation struct {
+	ownerSeq int64
+	done     chan struct{}
+	ok       bool
+}
+
 type Packer struct {
-	cfg           Config
-	masterKey     [32]byte
-	meta          *meta.Store
-	cache         *cache.Store
-	backend       store.Backend
-	onCommit      func(inos []int64) // callback to invalidate VFS extent caches
-	isOpenWriter  func(ino int64) bool
+	cfg          Config
+	masterKey    [32]byte
+	meta         *meta.Store
+	cache        *cache.Store
+	backend      store.Backend
+	onCommit     func(inos []int64) // callback to invalidate VFS extent caches
+	onFileSynced func(events []FileSyncEvent)
+	isOpenWriter func(ino int64) bool
+	skipIno      func(ino int64) bool
 
 	mu       sync.Mutex
 	inFlight map[int64]bool
@@ -53,6 +74,14 @@ type Packer struct {
 	sem      chan struct{}
 	wg       sync.WaitGroup
 	stopCh   chan struct{}
+
+	// Deadlock-free in-flight blob deduplication across concurrent pack uploads:
+	// prepMu serializes ONLY the fast (~ms) local read+hash+reserve phase (released BEFORE PutPack),
+	// so batch N+1 sees 100% of batch N's reserved hashes before encrypting or uploading anything.
+	prepMu        sync.Mutex
+	blobMu        sync.Mutex
+	inFlightBlobs map[string]*blobReservation
+	nextSeq       atomic.Int64
 
 	activeUploads  atomic.Int64
 	lastActivityNS atomic.Int64 // updated on any file close/mutation across vault so multi-dir copies don't shatter into tiny packs
@@ -70,24 +99,78 @@ func NewPacker(cfg Config, masterKey [32]byte, m *meta.Store, c *cache.Store, b 
 	if cfg.MaxUploads <= 0 {
 		cfg.MaxUploads = 4
 	}
+	if cfg.TinyQuiescence <= 0 {
+		cfg.TinyQuiescence = cfg.Quiescence
+	}
+	if cfg.TinyBatchThreshold <= 0 {
+		cfg.TinyBatchThreshold = 1 << 20
+	}
+	if cfg.Compression == "" {
+		cfg.Compression = crypto.CompressionFast
+	}
 	return &Packer{
-		cfg:       cfg,
-		masterKey: masterKey,
-		meta:      m,
-		cache:     c,
-		backend:   b,
-		onCommit:  onCommit,
-		inFlight:  make(map[int64]bool),
-		wakeCh:    make(chan struct{}, 1),
-		sem:       make(chan struct{}, cfg.MaxUploads),
-		stopCh:    make(chan struct{}),
+		cfg:           cfg,
+		masterKey:     masterKey,
+		meta:          m,
+		cache:         c,
+		backend:       b,
+		onCommit:      onCommit,
+		inFlight:      make(map[int64]bool),
+		inFlightBlobs: make(map[string]*blobReservation),
+		wakeCh:        make(chan struct{}, 1),
+		sem:           make(chan struct{}, cfg.MaxUploads),
+		stopCh:        make(chan struct{}),
 	}
 }
+
+func (p *Packer) tryReserveBlob(hash string, mySeq int64) (waitFor *blobReservation, reserved bool) {
+	p.blobMu.Lock()
+	defer p.blobMu.Unlock()
+	if existing, ok := p.inFlightBlobs[hash]; ok {
+		if existing.ownerSeq < mySeq {
+			return existing, false
+		}
+		return nil, false
+	}
+	p.inFlightBlobs[hash] = &blobReservation{ownerSeq: mySeq, done: make(chan struct{})}
+	return nil, true
+}
+
+func (p *Packer) releaseBlobReservations(hashes []string, ok bool) {
+	if len(hashes) == 0 {
+		return
+	}
+	p.blobMu.Lock()
+	for _, h := range hashes {
+		if r, exists := p.inFlightBlobs[h]; exists {
+			r.ok = ok
+			close(r.done)
+			delete(p.inFlightBlobs, h)
+		}
+	}
+	p.blobMu.Unlock()
+}
+
+func (p *Packer) Config() Config { return p.cfg }
 
 // SetOpenWriteChecker installs a guard so the packer never packs files actively open for writing.
 func (p *Packer) SetOpenWriteChecker(fn func(ino int64) bool) {
 	p.mu.Lock()
 	p.isOpenWriter = fn
+	p.mu.Unlock()
+}
+
+// SetSkipPredicate installs a predicate (e.g. canceled upload jobs) for dirty inodes that should not be scheduled.
+func (p *Packer) SetSkipPredicate(fn func(ino int64) bool) {
+	p.mu.Lock()
+	p.skipIno = fn
+	p.mu.Unlock()
+}
+
+// SetFileSyncedCallback installs a callback invoked after files are committed to cloud packs.
+func (p *Packer) SetFileSyncedCallback(fn func(events []FileSyncEvent)) {
+	p.mu.Lock()
+	p.onFileSynced = fn
 	p.mu.Unlock()
 }
 
@@ -140,12 +223,26 @@ func (p *Packer) FlushAll(ctx context.Context) error {
 			return err
 		}
 		if dispatched == 0 {
-			// Double check if any dirty files remain.
-			rem, err := p.meta.ListDirtyReady(time.Now().Add(time.Hour).UnixNano(), 10)
+			// Double check if any non-skipped, non-open dirty files remain.
+			rem, err := p.meta.ListDirtyReady(time.Now().Add(time.Hour).UnixNano(), 4000)
 			if err != nil {
 				return err
 			}
-			if len(rem) == 0 {
+			p.mu.Lock()
+			skipFn := p.skipIno
+			openFn := p.isOpenWriter
+			p.mu.Unlock()
+			pending := 0
+			for _, df := range rem {
+				if skipFn != nil && skipFn(df.Inode.Ino) {
+					continue
+				}
+				if openFn != nil && openFn(df.Inode.Ino) {
+					continue
+				}
+				pending++
+			}
+			if pending == 0 {
 				return nil
 			}
 		}
@@ -193,9 +290,11 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	now := time.Now()
 	minCloseCutoff := now.Add(-500 * time.Millisecond).UnixNano()
 	quietCutoff := now.Add(-p.cfg.Quiescence).UnixNano()
+	tinyQuietCutoff := now.Add(-p.cfg.TinyQuiescence).UnixNano()
 	if ignoreQuiescence {
 		minCloseCutoff = now.Add(time.Hour).UnixNano()
 		quietCutoff = minCloseCutoff
+		tinyQuietCutoff = minCloseCutoff
 	}
 
 	candidates, err := p.meta.ListDirtyReady(minCloseCutoff, 4000)
@@ -204,15 +303,28 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		return 0
 	}
 
-	// Select small-file batches and ready large files before marking them inFlight.
+	// Bound newly dispatched batches strictly to free MaxUploads slots so:
+	//  1. Peak RAM stays bounded at O(MaxUploads * TargetPackSize) even during 500 GB offloads.
+	//  2. Canceling an upload job stops remaining unstarted packs immediately with 0 wasted PUTs.
+	slots := p.cfg.MaxUploads - int(p.activeUploads.Load())
+	if slots <= 0 {
+		return 0
+	}
+
+	// Select small-file batches (prioritized first so small/medium files evict fastest!) and ready large files.
 	var smallBatches [][]meta.DirtyFile
 	var readyLarge []meta.DirtyFile
 
 	p.mu.Lock()
 	var curBatch []meta.DirtyFile
 	var curBytes int64
+	var largeCandidates []meta.DirtyFile
+
 	for _, df := range candidates {
 		if p.inFlight[df.Inode.Ino] {
+			continue
+		}
+		if p.skipIno != nil && p.skipIno(df.Inode.Ino) {
 			continue
 		}
 		if p.isOpenWriter != nil && p.isOpenWriter(df.Inode.Ino) {
@@ -220,9 +332,11 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		}
 		if df.Inode.Size > p.cfg.ChunkSize {
 			if ignoreQuiescence || df.Inode.ClosedAtNS <= quietCutoff {
-				p.inFlight[df.Inode.Ino] = true
-				readyLarge = append(readyLarge, df)
+				largeCandidates = append(largeCandidates, df)
 			}
+			continue
+		}
+		if len(smallBatches) >= slots {
 			continue
 		}
 		curBatch = append(curBatch, df)
@@ -236,15 +350,20 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			curBytes = 0
 		}
 	}
-	// Partial tail batch (< TargetPackSize): flush only on explicit FlushAll OR once the ENTIRE vault
-	// and every file/parent in the batch have been quiet for Quiescence (prevents shattering during
-	// multi-directory copies like node_modules where early subdirs finish seconds before later subdirs!).
-	if len(curBatch) > 0 {
+	// Partial tail batch (< TargetPackSize): two-tier quiescence.
+	// - Normal tails (>= TinyBatchThreshold, default 1 MiB) wait Quiescence (default 10s).
+	// - Tiny tails (< 1 MiB) wait TinyQuiescence (default 60s) to avoid creating lots of 1 KB cloud packs.
+	// Explicit FlushAll() always flushes immediately regardless of size.
+	if len(curBatch) > 0 && len(smallBatches) < slots {
 		tailQuiet := ignoreQuiescence
-		if !tailQuiet && p.lastActivityNS.Load() <= quietCutoff {
+		effectiveCutoff := quietCutoff
+		if curBytes < p.cfg.TinyBatchThreshold && tinyQuietCutoff < effectiveCutoff {
+			effectiveCutoff = tinyQuietCutoff
+		}
+		if !tailQuiet && p.lastActivityNS.Load() <= effectiveCutoff {
 			tailQuiet = true
 			for _, x := range curBatch {
-				if x.Inode.ClosedAtNS > quietCutoff || x.ParentMtimeNS > quietCutoff {
+				if x.Inode.ClosedAtNS > effectiveCutoff || x.ParentMtimeNS > effectiveCutoff {
 					tailQuiet = false
 					break
 				}
@@ -257,7 +376,24 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			smallBatches = append(smallBatches, curBatch)
 		}
 	}
+	// Fill remaining slots with ready large files.
+	remSlots := slots - len(smallBatches)
+	for _, df := range largeCandidates {
+		if remSlots <= 0 {
+			break
+		}
+		p.inFlight[df.Inode.Ino] = true
+		readyLarge = append(readyLarge, df)
+		remSlots--
+	}
 	p.mu.Unlock()
+
+	wakeNext := func() {
+		select {
+		case p.wakeCh <- struct{}{}:
+		default:
+		}
+	}
 
 	dispatched := 0
 	for _, b := range smallBatches {
@@ -266,6 +402,7 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		p.wg.Add(1)
 		p.activeUploads.Add(1)
 		go func() {
+			defer wakeNext()
 			defer p.wg.Done()
 			defer p.activeUploads.Add(-1)
 			defer p.clearInFlight(bCopy)
@@ -282,6 +419,7 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		p.wg.Add(1)
 		p.activeUploads.Add(1)
 		go func() {
+			defer wakeNext()
 			defer p.wg.Done()
 			defer p.activeUploads.Add(-1)
 			defer p.clearInFlight([]meta.DirtyFile{dfCopy})
@@ -313,79 +451,132 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	var packBuf bytes.Buffer
 	var newBlobs []meta.Blob
 	seenInPack := make(map[string]bool)
+	var ownedHashes []string
+	var waitRes []*blobReservation
+	released := false
+	committedOK := false
+	defer func() {
+		if !released {
+			p.releaseBlobReservations(ownedHashes, committedOK)
+		}
+	}()
+
 	var fileCommits []meta.FileExtentCommit
 	var toCache []stagedBlob
+	syncEvents := make(map[int64]FileSyncEvent, len(files))
 
-	for _, df := range files {
-		stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
-		raw, err := os.ReadFile(stgPath)
-		if err != nil {
-			if os.IsNotExist(err) {
-				// Empty newly created file whose staging file hasn't been written yet
-				if df.Inode.Size == 0 {
-					fileCommits = append(fileCommits, meta.FileExtentCommit{
-						Ino:         df.Inode.Ino,
-						ExpectedGen: df.Inode.DirtyGen,
-						Size:        0,
-						Extents:     nil,
-						NewState:    meta.StateCachedClean,
-					})
-				}
+	p.mu.Lock()
+	skipFn := p.skipIno
+	p.mu.Unlock()
+
+	// Fast local prep+hash+reserve critical section (released before network PutPack).
+	p.prepMu.Lock()
+	mySeq := p.nextSeq.Add(1)
+	prepErr := func() error {
+		defer p.prepMu.Unlock()
+		for _, df := range files {
+			if skipFn != nil && skipFn(df.Inode.Ino) {
 				continue
 			}
-			return fmt.Errorf("read staging %s: %w", stgPath, err)
-		}
-		if len(raw) == 0 {
+			keepLocal := p.cfg.KeepInCache && !df.Inode.EvictOnSync
+			emptyState := meta.StateCloudOnly
+			if keepLocal {
+				emptyState = meta.StateCachedClean
+			}
+			stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
+			raw, err := os.ReadFile(stgPath)
+			if err != nil {
+				if os.IsNotExist(err) {
+					// Empty newly created file whose staging file hasn't been written yet
+					if df.Inode.Size == 0 {
+						fileCommits = append(fileCommits, meta.FileExtentCommit{
+							Ino:         df.Inode.Ino,
+							ExpectedGen: df.Inode.DirtyGen,
+							Size:        0,
+							Extents:     nil,
+							NewState:    emptyState,
+						})
+						syncEvents[df.Inode.Ino] = FileSyncEvent{Ino: df.Inode.Ino}
+					}
+					continue
+				}
+				return fmt.Errorf("read staging %s: %w", stgPath, err)
+			}
+			if len(raw) == 0 {
+				fileCommits = append(fileCommits, meta.FileExtentCommit{
+					Ino:         df.Inode.Ino,
+					ExpectedGen: df.Inode.DirtyGen,
+					Size:        0,
+					Extents:     nil,
+					NewState:    emptyState,
+				})
+				syncEvents[df.Inode.Ino] = FileSyncEvent{Ino: df.Inode.Ino}
+				continue
+			}
+
+			h := crypto.HashBytes(raw)
+			hHex := crypto.HashHex(h)
+
+			// Dedup check against: (1) current pack, (2) committed DB blobs, (3) concurrent in-flight uploads!
+			alreadyExists := seenInPack[hHex]
+			if !alreadyExists {
+				if _, err := p.meta.GetBlob(hHex); err == nil {
+					alreadyExists = true
+				}
+			}
+			if !alreadyExists {
+				if wr, reserved := p.tryReserveBlob(hHex, mySeq); wr != nil {
+					alreadyExists = true
+					waitRes = append(waitRes, wr)
+				} else if reserved {
+					ownedHashes = append(ownedHashes, hHex)
+				}
+			}
+			if !alreadyExists {
+				compMode := p.cfg.Compression
+				if !crypto.ShouldTryCompress(df.Name, len(raw)) {
+					compMode = crypto.CompressionOff
+				}
+				enc, flags, err := crypto.EncryptBlobWithMode(p.masterKey, h, raw, compMode)
+				if err != nil {
+					return err
+				}
+				off := int64(packBuf.Len())
+				packBuf.Write(enc)
+				newBlobs = append(newBlobs, meta.Blob{
+					Hash:       hHex,
+					PackID:     packID,
+					PackOffset: off,
+					EncLen:     int64(len(enc)),
+					RawLen:     int64(len(raw)),
+					Flags:      flags,
+				})
+				seenInPack[hHex] = true
+			}
+
+			newState := meta.StateCloudOnly
+			if keepLocal {
+				newState = meta.StateCachedClean
+				toCache = append(toCache, stagedBlob{hash: hHex, raw: raw})
+			}
 			fileCommits = append(fileCommits, meta.FileExtentCommit{
 				Ino:         df.Inode.Ino,
 				ExpectedGen: df.Inode.DirtyGen,
-				Size:        0,
-				Extents:     nil,
-				NewState:    meta.StateCachedClean,
+				Size:        int64(len(raw)),
+				Extents:     []meta.Extent{{FileOffset: 0, Length: int64(len(raw)), BlobHash: hHex}},
+				NewState:    newState,
 			})
-			continue
-		}
-
-		h := crypto.HashBytes(raw)
-		hHex := crypto.HashHex(h)
-
-		// Dedup check against existing DB blobs and current pack.
-		alreadyExists := seenInPack[hHex]
-		if !alreadyExists {
-			if _, err := p.meta.GetBlob(hHex); err == nil {
-				alreadyExists = true
+			ev := FileSyncEvent{Ino: df.Inode.Ino, RawBytes: int64(len(raw))}
+			if alreadyExists {
+				ev.DedupedBytes = int64(len(raw))
+				ev.FullyDeduped = true
 			}
+			syncEvents[df.Inode.Ino] = ev
 		}
-		if !alreadyExists {
-			enc, flags, err := crypto.EncryptBlob(p.masterKey, h, raw, crypto.ShouldTryCompress(df.Name, len(raw)))
-			if err != nil {
-				return err
-			}
-			off := int64(packBuf.Len())
-			packBuf.Write(enc)
-			newBlobs = append(newBlobs, meta.Blob{
-				Hash:       hHex,
-				PackID:     packID,
-				PackOffset: off,
-				EncLen:     int64(len(enc)),
-				RawLen:     int64(len(raw)),
-				Flags:      flags,
-			})
-			seenInPack[hHex] = true
-		}
-
-		newState := meta.StateCloudOnly
-		if p.cfg.KeepInCache {
-			newState = meta.StateCachedClean
-			toCache = append(toCache, stagedBlob{hash: hHex, raw: raw})
-		}
-		fileCommits = append(fileCommits, meta.FileExtentCommit{
-			Ino:         df.Inode.Ino,
-			ExpectedGen: df.Inode.DirtyGen,
-			Size:        int64(len(raw)),
-			Extents:     []meta.Extent{{FileOffset: 0, Length: int64(len(raw)), BlobHash: hHex}},
-			NewState:    newState,
-		})
+		return nil
+	}()
+	if prepErr != nil {
+		return prepErr
 	}
 
 	if len(fileCommits) == 0 {
@@ -413,19 +604,36 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 		}
 	}
 
-	if p.cfg.KeepInCache {
-		for _, sb := range toCache {
-			_ = p.cache.PutBlob(sb.hash, sb.raw)
+	// Wait for any lower-seq concurrent pack whose blobs we deduped against to commit to SQLite first.
+	for _, wr := range waitRes {
+		select {
+		case <-wr.done:
+			if !wr.ok {
+				return errors.New("concurrent dedup owner upload failed; retrying batch")
+			}
+		case <-ctx.Done():
+			return ctx.Err()
 		}
+	}
+
+	for _, sb := range toCache {
+		_ = p.cache.PutBlob(sb.hash, sb.raw)
 	}
 
 	committed, err := p.meta.CommitPack(uploadedPack, newBlobs, fileCommits)
 	if err != nil {
 		return err
 	}
+	committedOK = true
+	released = true
+	p.releaseBlobReservations(ownedHashes, true)
 	committedSet := make(map[int64]bool, len(committed))
+	var committedEvents []FileSyncEvent
 	for _, ino := range committed {
 		committedSet[ino] = true
+		if ev, ok := syncEvents[ino]; ok {
+			committedEvents = append(committedEvents, ev)
+		}
 	}
 	for _, df := range files {
 		if committedSet[df.Inode.Ino] {
@@ -434,6 +642,12 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	}
 	if p.onCommit != nil && len(committed) > 0 {
 		p.onCommit(committed)
+	}
+	p.mu.Lock()
+	syncCB := p.onFileSynced
+	p.mu.Unlock()
+	if syncCB != nil && len(committedEvents) > 0 {
+		syncCB(committedEvents)
 	}
 	return nil
 }
@@ -455,6 +669,8 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 	}
 	totalSize := fi.Size()
 
+	keepLocal := p.cfg.KeepInCache && !df.Inode.EvictOnSync
+	var dedupedBytes int64
 	var extents []meta.Extent
 	var uploadWG sync.WaitGroup
 	var errMu sync.Mutex
@@ -519,9 +735,18 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 		}()
 	}
 
+	p.mu.Lock()
+	skipFn := p.skipIno
+	p.mu.Unlock()
+
 	buf := make([]byte, p.cfg.ChunkSize)
 	var fileOff int64
+	canceled := false
 	for !hasErr() {
+		if skipFn != nil && skipFn(df.Inode.Ino) {
+			canceled = true
+			break
+		}
 		n, rerr := io.ReadFull(f, buf)
 		if n > 0 {
 			chunk := buf[:n]
@@ -534,9 +759,11 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 					already = true
 				}
 			}
-			if !already {
-				// Large-file chunks always use FlagFramedRaw (tryCompress=false) for 64 KiB random seek.
-				enc, flags, err := crypto.EncryptBlob(p.masterKey, h, chunk, false)
+			if already {
+				dedupedBytes += int64(n)
+			} else {
+				// Large-file chunks always use FlagFramedRaw (CompressionOff) for 64 KiB random seek.
+				enc, flags, err := crypto.EncryptBlobWithMode(p.masterKey, h, chunk, crypto.CompressionOff)
 				if err != nil {
 					setErr(err)
 					break
@@ -557,7 +784,7 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 				})
 				seenGlobal[hHex] = true
 			}
-			if p.cfg.KeepInCache {
+			if keepLocal {
 				_ = p.cache.PutBlob(hHex, chunk)
 			}
 			extents = append(extents, meta.Extent{
@@ -575,15 +802,18 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 			break
 		}
 	}
-	if !hasErr() {
+	if !hasErr() && !canceled {
 		dispatchCurPack()
 	}
 	uploadWG.Wait()
+	if canceled {
+		return nil
+	}
 	if firstErr != nil {
 		return firstErr
 	}
 	newState := meta.StateCloudOnly
-	if p.cfg.KeepInCache {
+	if keepLocal {
 		newState = meta.StateCachedClean
 	}
 	committed, err := p.meta.CommitPack(nil, nil, []meta.FileExtentCommit{{
@@ -600,6 +830,17 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 		p.cache.RemoveStagingFile(df.Inode.Ino, df.Inode.LocalPath)
 		if p.onCommit != nil {
 			p.onCommit(committed)
+		}
+		p.mu.Lock()
+		syncCB := p.onFileSynced
+		p.mu.Unlock()
+		if syncCB != nil {
+			syncCB([]FileSyncEvent{{
+				Ino:          df.Inode.Ino,
+				RawBytes:     totalSize,
+				DedupedBytes: dedupedBytes,
+				FullyDeduped: dedupedBytes == totalSize && totalSize > 0,
+			}})
 		}
 	}
 	return nil

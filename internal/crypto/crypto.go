@@ -15,7 +15,14 @@ import (
 	"golang.org/x/crypto/chacha20poly1305"
 )
 
+// CompressionMode controls small-blob compression before AEAD encryption.
+type CompressionMode string
+
 const (
+	CompressionFast    CompressionMode = "fast"    // zstd SpeedFastest (~440 MiB/s single-core, ~3.1x on code)
+	CompressionDefault CompressionMode = "default" // zstd SpeedDefault (~335 MiB/s single-core, ~3.3x on code)
+	CompressionOff     CompressionMode = "off"     // disable compression completely
+
 	// FramePlainSize is the plaintext frame size for random-access framed blobs (64 KiB).
 	FramePlainSize = 64 * 1024
 	// FrameCipherSize is the ciphertext size of a full 64 KiB frame (plaintext + 16B Poly1305 tag).
@@ -25,9 +32,35 @@ const (
 	FlagSingleZstd uint8 = 1
 )
 
+func ParseCompressionMode(s string) (CompressionMode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "fast", "fastest":
+		return CompressionFast, nil
+	case "default", "balanced":
+		return CompressionDefault, nil
+	case "off", "none", "disabled":
+		return CompressionOff, nil
+	default:
+		return "", fmt.Errorf("unknown compression mode %q (want fast|default|off)", s)
+	}
+}
+
 var (
-	zstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedDefault))
-	zstdDec, _ = zstd.NewReader(nil)
+	// Bounded concurrency + 1 MiB window (we only compress blobs <= 4 MiB) keeps daemon RSS low.
+	zstdEncFast, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedFastest),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithWindowSize(1<<20),
+	)
+	zstdEncDefault, _ = zstd.NewWriter(nil,
+		zstd.WithEncoderLevel(zstd.SpeedDefault),
+		zstd.WithEncoderConcurrency(2),
+		zstd.WithWindowSize(1<<20),
+	)
+	zstdDec, _ = zstd.NewReader(nil,
+		zstd.WithDecoderConcurrency(2),
+		zstd.WithDecoderMaxWindow(8<<20),
+	)
 )
 
 // incompressibleExts skips zstd attempts on already-compressed media/archives.
@@ -139,17 +172,30 @@ func FrameCipherRange(rawLen, plainOff, plainLen int64) (startFrame uint64, fram
 	return startFrame, framePlainStart, cipherOff, cipherLen, nil
 }
 
-// EncryptBlob encrypts raw blob bytes. If tryCompress is true and Zstd shrinks the payload
-// by at least 5%, FlagSingleZstd is used; otherwise FlagFramedRaw is used for random access.
+// EncryptBlob encrypts raw blob bytes using the default fast Zstd mode when tryCompress is true.
 func EncryptBlob(masterKey [32]byte, blobHash [32]byte, raw []byte, tryCompress bool) (enc []byte, flags uint8, err error) {
+	mode := CompressionFast
+	if !tryCompress {
+		mode = CompressionOff
+	}
+	return EncryptBlobWithMode(masterKey, blobHash, raw, mode)
+}
+
+// EncryptBlobWithMode encrypts raw blob bytes. When mode != CompressionOff and Zstd shrinks
+// the payload by at least 5%, FlagSingleZstd is used; otherwise FlagFramedRaw is used.
+func EncryptBlobWithMode(masterKey [32]byte, blobHash [32]byte, raw []byte, mode CompressionMode) (enc []byte, flags uint8, err error) {
 	blobKey := deriveBlobKey(masterKey, blobHash)
 	aead, err := chacha20poly1305.NewX(blobKey)
 	if err != nil {
 		return nil, 0, err
 	}
 
-	if tryCompress && len(raw) >= 256 {
-		comp := zstdEnc.EncodeAll(raw, nil)
+	if mode != CompressionOff && len(raw) >= 256 {
+		encoder := zstdEncFast
+		if mode == CompressionDefault {
+			encoder = zstdEncDefault
+		}
+		comp := encoder.EncodeAll(raw, nil)
 		if len(comp)+chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead < len(raw)*95/100 {
 			nonce := make([]byte, chacha20poly1305.NonceSizeX)
 			if _, err := rand.Read(nonce); err != nil {
@@ -260,7 +306,7 @@ func EncryptSnapshot(masterKey [32]byte, raw []byte) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	comp := zstdEnc.EncodeAll(raw, nil)
+	comp := zstdEncFast.EncodeAll(raw, nil)
 	nonce := make([]byte, chacha20poly1305.NonceSizeX)
 	if _, err := rand.Read(nonce); err != nil {
 		return nil, err

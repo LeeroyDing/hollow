@@ -248,6 +248,8 @@ func (wh *WriteHandle) Close() error {
 		_ = wh.fs.meta.MarkClosed(wh.ino)
 		if shouldNotify {
 			wh.fs.packer.Notify()
+		} else if n, err := wh.fs.meta.GetInode(wh.ino); err == nil && n.State == meta.StateLocalDirty {
+			wh.fs.packer.Notify()
 		}
 	}
 	return finalErr

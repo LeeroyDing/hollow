@@ -106,7 +106,24 @@ func (s *Store) StagingFilePath(ino int64, customLocalPath string) string {
 }
 
 func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) {
-	_ = os.Remove(s.StagingFilePath(ino, customLocalPath))
+	p := s.StagingFilePath(ino, customLocalPath)
+	_ = os.Remove(p)
+	// Prune empty parent directories left under staging/import_* trees after offload upload/restore.
+	if customLocalPath != "" {
+		s.PruneStagingParents(filepath.Dir(p))
+	}
+}
+
+// PruneStagingParents removes empty subdirectories walking upward until reaching stagingDir.
+func (s *Store) PruneStagingParents(dir string) {
+	root := filepath.Clean(s.stagingDir)
+	cur := filepath.Clean(dir)
+	for cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)) {
+		if err := os.Remove(cur); err != nil {
+			break // non-empty or already removed
+		}
+		cur = filepath.Dir(cur)
+	}
 }
 
 func (s *Store) scanExisting() error {

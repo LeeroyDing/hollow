@@ -204,13 +204,17 @@ func TestOffloadHollowIgnoreAndRestore(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(src, "target", "debug", "huge.rlib"), bytes.Repeat([]byte{9}, 80*1024), 0o644)
 	_ = os.WriteFile(filepath.Join(src, "node_modules", "pkg", "index.js"), []byte("module.exports={}"), 0o644)
 
-	cnt, _, err := fs.OffloadLocalDir(src, mnt, "")
+	res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:     src,
+		MountPoint: mnt,
+		Policy:     PolicyIgnoreLocal,
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	// Only assets/hero.png should be counted for cloud upload; target/ and node_modules/ stay LOCAL_ONLY!
-	if cnt != 1 {
-		t.Fatalf("expected 1 uploadable file (ignoring target/ & node_modules/), got %d", cnt)
+	// With ignore-local policy, only assets/hero.png uploads; target/ and node_modules/ stay LOCAL_ONLY!
+	if res.Files != 1 || res.LocalOnlyFiles != 2 {
+		t.Fatalf("expected 1 uploadable + 2 local-only files, got %+v", res)
 	}
 	if err := fs.FlushAll(ctx); err != nil {
 		t.Fatal(err)

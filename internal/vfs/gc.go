@@ -41,12 +41,13 @@ func decodeSnapIno(ino int64) (snapID, origIno int64) {
 
 // GCOptions controls hollow gc behavior.
 type GCOptions struct {
-	DryRun         bool            // compute plan without modifying DB or cloud
-	MinLiveRatio   float64         // sparse packs with 0 < liveRatio < MinLiveRatio get repacked (default 0.60)
-	TargetPackSize int64           // target repacked .hpk size (default 32 MiB)
-	Permanent      bool            // false = move old packs to Drive Trash (30-day undo); true = permanent DELETE
-	AllowRepack    bool            // false = Gear-1 dead-pack-only (0 bandwidth); true = dead + sparse repack
-	GracePeriod    time.Duration   // skip packs newer than GracePeriod (e.g. 24h for Auto-GC, 0 for manual)
+	DryRun           bool            // compute plan without modifying DB or cloud
+	MinLiveRatio     float64         // sparse packs with 0 < liveRatio < MinLiveRatio get repacked (default 0.60)
+	MinPackSize      int64           // compact healthy tiny packs smaller than this threshold when >=2 exist (0 = disabled; CLI defaults 4 MiB)
+	TargetPackSize   int64           // target repacked .hpk size (default 32 MiB)
+	Permanent        bool            // false = move old packs to Drive Trash (30-day undo); true = permanent DELETE
+	AllowRepack      bool            // false = Gear-1 dead-pack-only (0 bandwidth); true = dead + sparse + tiny repack
+	GracePeriod      time.Duration   // skip packs newer than GracePeriod (e.g. 24h for Auto-GC, 0 for manual)
 	FilterPackIDs    map[string]bool // if non-nil, only consider packs in this set (used by Purge)
 	ScanCloudOrphans bool            // also list backend packs/ and remove any untracked .hpk left by an earlier crash
 	SkipSnapshot     bool            // only for internal unit tests; production ALWAYS uploads cloud snapshot first!
@@ -56,6 +57,7 @@ type GCReport struct {
 	DryRun           bool  `json:"dry_run"`
 	DeadPacks        int   `json:"dead_packs"`
 	SparsePacks      int   `json:"sparse_packs"`
+	TinyPacks        int   `json:"tiny_packs"`
 	HealthyPacks     int   `json:"healthy_packs"`
 	SkippedGrace     int   `json:"skipped_grace"`
 	NewPacks         int   `json:"new_packs"`
@@ -101,6 +103,13 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	rep := &GCReport{DryRun: opt.DryRun}
 	var deadPacks []meta.PackGCInfo
 	var sparsePacks []meta.PackGCInfo
+	var tinyCandidates []meta.PackGCInfo
+	var tinyLiveBytes int64
+
+	tinyCutoff := opt.MinPackSize
+	if tinyCutoff > opt.TargetPackSize/2 {
+		tinyCutoff = opt.TargetPackSize / 2
+	}
 
 	for _, info := range infos {
 		if opt.FilterPackIDs != nil && !opt.FilterPackIDs[info.Pack.PackID] {
@@ -129,9 +138,37 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 				rep.MovedBlobs += len(info.LiveBlobs)
 				rep.DeletedBlobs += len(info.DeadBlobs)
 			}
+		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && info.Pack.Size < tinyCutoff {
+			tinyCandidates = append(tinyCandidates, info)
+			tinyLiveBytes += info.LiveBytes
 		} else {
 			rep.HealthyPacks++
 		}
+	}
+
+	// Only compact tiny packs when doing so strictly reduces cloud pack count
+	// (>=2 tiny packs that merge into fewer packs, or piggybacking on sparse repack).
+	var tinyPacks []meta.PackGCInfo
+	estMergedTiny := (tinyLiveBytes + opt.TargetPackSize - 1) / opt.TargetPackSize
+	if (len(tinyCandidates) >= 2 && estMergedTiny < int64(len(tinyCandidates))) ||
+		(len(tinyCandidates) >= 1 && len(sparsePacks) >= 1) {
+		tinyPacks = tinyCandidates
+		rep.TinyPacks = len(tinyPacks)
+		if opt.AllowRepack {
+			for _, tp := range tinyPacks {
+				rep.ReclaimableBytes += tp.DeadBytes
+				if len(tp.LiveBlobs) >= 4 {
+					rep.DownloadBytes += tp.Pack.Size
+				} else {
+					rep.DownloadBytes += tp.LiveBytes
+				}
+				rep.UploadBytes += tp.LiveBytes
+				rep.MovedBlobs += len(tp.LiveBlobs)
+				rep.DeletedBlobs += len(tp.DeadBlobs)
+			}
+		}
+	} else {
+		rep.HealthyPacks += len(tinyCandidates)
 	}
 
 	var cloudOrphans []struct {
@@ -168,12 +205,16 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	}
 	if !opt.AllowRepack {
 		sparsePacks = nil
+		tinyPacks = nil
 	}
-	if len(deadPacks) == 0 && len(sparsePacks) == 0 && len(cloudOrphans) == 0 {
+	repackPacks := make([]meta.PackGCInfo, 0, len(sparsePacks)+len(tinyPacks))
+	repackPacks = append(repackPacks, sparsePacks...)
+	repackPacks = append(repackPacks, tinyPacks...)
+	if len(deadPacks) == 0 && len(repackPacks) == 0 && len(cloudOrphans) == 0 {
 		return rep, nil
 	}
 
-	// Stage 2: Zero-decrypt ciphertext repack for sparsePacks.
+	// Stage 2: Zero-decrypt ciphertext repack for sparsePacks + tinyPacks (re-clustered by directory locality).
 	type fetchedCipher struct {
 		blob   meta.Blob
 		cipher []byte
@@ -182,10 +223,10 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	var allLive []fetchedCipher
 	var actualDownload int64
 
-	if len(sparsePacks) > 0 {
-		// Fetch raw ciphertext for each sparse pack (1 whole-pack GET if >=4 live blobs, else targeted Range GETs).
+	if len(repackPacks) > 0 {
+		// Fetch raw ciphertext for each sparse/tiny pack (1 whole-pack GET if >=4 live blobs, else targeted Range GETs).
 		var liveHashes []string
-		for _, sp := range sparsePacks {
+		for _, sp := range repackPacks {
 			for _, b := range sp.LiveBlobs {
 				liveHashes = append(liveHashes, b.Hash)
 			}
@@ -197,7 +238,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		var firstErr error
 		sem := make(chan struct{}, 8)
 
-		for _, sp := range sparsePacks {
+		for _, sp := range repackPacks {
 			sp := sp
 			sem <- struct{}{}
 			fetchWG.Add(1)
@@ -330,7 +371,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			deadBlobHashes = append(deadBlobHashes, b.Hash)
 		}
 	}
-	for _, sp := range sparsePacks {
+	for _, sp := range repackPacks {
 		oldPackIDs = append(oldPackIDs, sp.Pack.PackID)
 		oldPackByID[sp.Pack.PackID] = sp.Pack
 		for _, b := range sp.DeadBlobs {
@@ -440,14 +481,26 @@ func (f *FS) invalidateAllCaches() {
 // RestoreLocalDir reverses OffloadLocalDir: hydrates every file in the offloaded subtree
 // back into a real local directory, verifies sizes, and atomically replaces the symlink/junction.
 func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount int, totalBytes int64, err error) {
-	absOrig, err := filepath.Abs(origPath)
+	absOrig, err := canonicalizePath(origPath)
 	if err != nil {
 		return 0, 0, err
 	}
 	rec, err := f.meta.GetOffload(absOrig)
 	if err != nil {
-		return 0, 0, fmt.Errorf("no offload record for %s: %w", absOrig, err)
+		// Fallback to uncanonicalized Abs for records created prior to canonicalization.
+		if alt, aerr := filepath.Abs(origPath); aerr == nil && alt != absOrig {
+			if rec2, err2 := f.meta.GetOffload(alt); err2 == nil {
+				absOrig = alt
+				rec = rec2
+				err = nil
+			}
+		}
+		if err != nil {
+			return 0, 0, fmt.Errorf("no offload record for %s: %w", absOrig, err)
+		}
 	}
+	// Stop scheduling any new uploads for this offload immediately.
+	f.cancelJobsForOrigPath(absOrig)
 	fi, err := os.Lstat(absOrig)
 	if err != nil {
 		return 0, 0, err
@@ -539,7 +592,12 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 		return 0, 0, fmt.Errorf("rename restored dir into %s: %w", absOrig, err)
 	}
 	_ = f.meta.RemoveOffload(absOrig)
-	_ = f.meta.DeleteSubtree(rec.RootIno)
+	if refs, derr := f.meta.DeleteSubtreeWithRefs(rec.RootIno); derr == nil {
+		for _, r := range refs {
+			f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
+		}
+		f.clearCanceledInos(refs)
+	}
 	f.invalidateAllCaches()
 	return fileCount, totalBytes, nil
 }

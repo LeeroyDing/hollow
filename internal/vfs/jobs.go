@@ -1,0 +1,628 @@
+package vfs
+
+import (
+	"context"
+	"crypto/rand"
+	"encoding/hex"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/zan/hollow/internal/ignore"
+	"github.com/zan/hollow/internal/meta"
+	"github.com/zan/hollow/internal/pack"
+)
+
+const (
+	PolicyUpload      = "upload"
+	PolicyDropCaches  = "drop-caches"
+	PolicyIgnoreLocal = "ignore-local"
+)
+
+type OffloadOptions struct {
+	SrcDir           string
+	MountPoint       string
+	VaultRelPath     string
+	Policy           string // upload (default) | drop-caches | ignore-local
+	EvictAfterUpload bool   // immediately release staging/local space after each pack commits
+	DryRun           bool   // preview files/bytes/dropped caches without moving anything
+}
+
+type OffloadResult struct {
+	JobID          string   `json:"job_id,omitempty"`
+	OrigPath       string   `json:"orig_path"`
+	VaultPath      string   `json:"vault_path"`
+	Policy         string   `json:"policy"`
+	EvictOnSync    bool     `json:"evict_on_sync"`
+	DryRun         bool     `json:"dry_run"`
+	Files          int      `json:"files"`
+	Bytes          int64    `json:"bytes"`
+	DroppedFiles   int      `json:"dropped_files,omitempty"`
+	DroppedBytes   int64    `json:"dropped_bytes,omitempty"`
+	DroppedDirs    []string `json:"dropped_dirs,omitempty"`
+	LocalOnlyFiles int      `json:"local_only_files,omitempty"`
+	LocalOnlyBytes int64    `json:"local_only_bytes,omitempty"`
+}
+
+type JobStatus struct {
+	JobID             string     `json:"job_id"`
+	OrigPath          string     `json:"orig_path"`
+	VaultPath         string     `json:"vault_path"`
+	RootIno           int64      `json:"root_ino"`
+	Policy            string     `json:"policy"`
+	EvictOnSync       bool       `json:"evict_on_sync"`
+	State             string     `json:"state"` // running | completed | canceled
+	StartedAt         time.Time  `json:"started_at"`
+	FinishedAt        *time.Time `json:"finished_at,omitempty"`
+	InitialFiles      int        `json:"initial_files"`
+	InitialBytes      int64      `json:"initial_bytes"`
+	SyncedFiles       int        `json:"synced_files"`
+	SyncedBytes       int64      `json:"synced_bytes"`
+	DedupedFiles      int        `json:"deduped_files"`
+	DedupedBytes      int64      `json:"deduped_bytes"`
+	SkippedFiles      int        `json:"skipped_files"`
+	SkippedBytes      int64      `json:"skipped_bytes"`
+	RemainingFiles    int        `json:"remaining_files"`
+	RemainingBytes    int64      `json:"remaining_bytes"`
+	SubtreeDirtyFiles int64      `json:"subtree_dirty_files"`
+	SubtreeDirtyBytes int64      `json:"subtree_dirty_bytes"`
+	ProgressPct       float64    `json:"progress_pct"`
+}
+
+type uploadJob struct {
+	id          string
+	origPath    string
+	vaultPath   string
+	rootIno     int64
+	policy      string
+	evictOnSync bool
+	state       string // running | completed | canceled
+	startedAt   time.Time
+	finishedAt  *time.Time
+
+	initialSizes map[int64]int64 // initial inode -> initial byte size
+	initialInos  []int64
+	initialBytes int64
+
+	dedupedFiles int
+	dedupedBytes int64
+	dedupSeen    map[int64]bool
+}
+
+func newJobID() string {
+	var b [6]byte
+	_, _ = rand.Read(b[:])
+	return "job_" + hex.EncodeToString(b[:])
+}
+
+func canonicalizePath(p string) (string, error) {
+	abs, err := filepath.Abs(p)
+	if err != nil {
+		return "", err
+	}
+	parent := filepath.Dir(abs)
+	if realParent, err := filepath.EvalSymlinks(parent); err == nil {
+		abs = filepath.Join(realParent, filepath.Base(abs))
+	}
+	return abs, nil
+}
+
+func normalizePolicy(p string) (string, error) {
+	switch strings.ToLower(strings.TrimSpace(p)) {
+	case "", PolicyUpload:
+		return PolicyUpload, nil
+	case PolicyDropCaches, "drop":
+		return PolicyDropCaches, nil
+	case PolicyIgnoreLocal, "local":
+		return PolicyIgnoreLocal, nil
+	default:
+		return "", fmt.Errorf("unknown offload policy %q (want upload|drop-caches|ignore-local)", p)
+	}
+}
+
+func (f *FS) onPackerFileSynced(events []pack.FileSyncEvent) {
+	f.jobsMu.Lock()
+	defer f.jobsMu.Unlock()
+	for _, ev := range events {
+		jid, ok := f.inoToJob[ev.Ino]
+		if !ok {
+			continue
+		}
+		j := f.jobs[jid]
+		if j == nil || j.dedupSeen[ev.Ino] {
+			continue
+		}
+		if ev.DedupedBytes > 0 {
+			j.dedupSeen[ev.Ino] = true
+			j.dedupedBytes += ev.DedupedBytes
+			if ev.FullyDeduped {
+				j.dedupedFiles++
+			}
+		}
+	}
+}
+
+func (f *FS) isInodeUploadSkipped(ino int64) bool {
+	f.jobsMu.Lock()
+	skip := f.canceledInos[ino]
+	f.jobsMu.Unlock()
+	return skip
+}
+
+func (f *FS) registerOffloadJob(origPath, vaultPath string, rootIno int64, policy string, evictOnSync bool, tracked map[int64]int64) string {
+	id := newJobID()
+	inos := make([]int64, 0, len(tracked))
+	var totalBytes int64
+	for ino, sz := range tracked {
+		inos = append(inos, ino)
+		totalBytes += sz
+	}
+	now := time.Now()
+	state := "running"
+	var fin *time.Time
+	if len(inos) == 0 {
+		state = "completed"
+		t := now
+		fin = &t
+	}
+	j := &uploadJob{
+		id:           id,
+		origPath:     origPath,
+		vaultPath:    vaultPath,
+		rootIno:      rootIno,
+		policy:       policy,
+		evictOnSync:  evictOnSync,
+		state:        state,
+		startedAt:    now,
+		finishedAt:   fin,
+		initialSizes: tracked,
+		initialInos:  inos,
+		initialBytes: totalBytes,
+		dedupSeen:    make(map[int64]bool),
+	}
+	f.jobsMu.Lock()
+	f.jobs[id] = j
+	f.jobOrder = append(f.jobOrder, id)
+	for _, ino := range inos {
+		f.inoToJob[ino] = id
+	}
+	f.jobsMu.Unlock()
+	return id
+}
+
+func (f *FS) buildJobStatus(j *uploadJob) JobStatus {
+	f.jobsMu.Lock()
+	st := JobStatus{
+		JobID:        j.id,
+		OrigPath:     j.origPath,
+		VaultPath:    j.vaultPath,
+		RootIno:      j.rootIno,
+		Policy:       j.policy,
+		EvictOnSync:  j.evictOnSync,
+		State:        j.state,
+		StartedAt:    j.startedAt,
+		FinishedAt:   j.finishedAt,
+		InitialFiles: len(j.initialInos),
+		InitialBytes: j.initialBytes,
+		DedupedFiles: j.dedupedFiles,
+		DedupedBytes: j.dedupedBytes,
+	}
+	inos := j.initialInos
+	sizes := j.initialSizes
+	f.jobsMu.Unlock()
+
+	liveMap, err := f.meta.GetInodeStates(inos)
+	if err == nil {
+		for _, ino := range inos {
+			initSz := sizes[ino]
+			n, exists := liveMap[ino]
+			if !exists {
+				// Deleted/unlinked mid-upload -> automatically skipped so progress never stalls at 99%!
+				st.SkippedFiles++
+				st.SkippedBytes += initSz
+				continue
+			}
+			switch n.State {
+			case meta.StateCachedClean, meta.StateCloudOnly:
+				st.SyncedFiles++
+				st.SyncedBytes += n.Size
+			case meta.StateLocalDirty:
+				st.RemainingFiles++
+				st.RemainingBytes += n.Size
+			default:
+				st.SkippedFiles++
+				st.SkippedBytes += initSz
+			}
+		}
+	}
+
+	if df, db, err := f.meta.CountSubtreeDirty(st.RootIno); err == nil {
+		st.SubtreeDirtyFiles = df
+		st.SubtreeDirtyBytes = db
+	}
+
+	if st.State == "running" && st.RemainingFiles == 0 {
+		now := time.Now()
+		f.jobsMu.Lock()
+		if j.state == "running" {
+			j.state = "completed"
+			j.finishedAt = &now
+		}
+		st.State = j.state
+		st.FinishedAt = j.finishedAt
+		f.jobsMu.Unlock()
+	}
+
+	if st.InitialFiles == 0 {
+		st.ProgressPct = 100.0
+	} else {
+		done := st.SyncedFiles + st.SkippedFiles
+		st.ProgressPct = float64(done) * 100.0 / float64(st.InitialFiles)
+		if st.ProgressPct > 100.0 {
+			st.ProgressPct = 100.0
+		}
+	}
+	return st
+}
+
+// ListJobs returns all offload upload jobs (newest first) with live self-healing progress.
+func (f *FS) ListJobs() []JobStatus {
+	f.jobsMu.Lock()
+	jobs := make([]*uploadJob, 0, len(f.jobOrder))
+	for i := len(f.jobOrder) - 1; i >= 0; i-- {
+		if j := f.jobs[f.jobOrder[i]]; j != nil {
+			jobs = append(jobs, j)
+		}
+	}
+	f.jobsMu.Unlock()
+
+	out := make([]JobStatus, 0, len(jobs))
+	for _, j := range jobs {
+		out = append(out, f.buildJobStatus(j))
+	}
+	return out
+}
+
+// GetJob returns live status for a specific job ID.
+func (f *FS) GetJob(jobID string) (*JobStatus, error) {
+	f.jobsMu.Lock()
+	j := f.jobs[jobID]
+	f.jobsMu.Unlock()
+	if j == nil {
+		return nil, fmt.Errorf("job %q not found", jobID)
+	}
+	st := f.buildJobStatus(j)
+	return &st, nil
+}
+
+// ActiveJobCount returns the number of currently running upload jobs.
+func (f *FS) ActiveJobCount() int {
+	cnt := 0
+	for _, st := range f.ListJobs() {
+		if st.State == "running" {
+			cnt++
+		}
+	}
+	return cnt
+}
+
+// CancelJob stops scheduling any further uploads for the given job.
+// If restore is true, it also restores the offloaded directory back to a normal local directory.
+func (f *FS) CancelJob(ctx context.Context, jobID string, restore bool) (*JobStatus, error) {
+	f.jobsMu.Lock()
+	j := f.jobs[jobID]
+	if j == nil {
+		f.jobsMu.Unlock()
+		return nil, fmt.Errorf("job %q not found", jobID)
+	}
+	now := time.Now()
+	j.state = "canceled"
+	j.finishedAt = &now
+	for _, ino := range j.initialInos {
+		f.canceledInos[ino] = true
+	}
+	rootIno := j.rootIno
+	origPath := j.origPath
+	f.jobsMu.Unlock()
+
+	// Also mark any newly added dirty files inside the subtree as skipped.
+	if nodes, err := f.meta.ListSubtreeInodes(rootIno); err == nil {
+		f.jobsMu.Lock()
+		for _, n := range nodes {
+			if n.Kind == meta.KindFile && n.State == meta.StateLocalDirty {
+				f.canceledInos[n.Ino] = true
+			}
+		}
+		f.jobsMu.Unlock()
+	}
+
+	if restore {
+		if _, _, err := f.RestoreLocalDir(ctx, origPath); err != nil {
+			return nil, fmt.Errorf("canceled job %s, but restore failed: %w", jobID, err)
+		}
+	}
+	st := f.buildJobStatus(j)
+	return &st, nil
+}
+
+func (f *FS) cancelJobsForOrigPath(origPath string) {
+	f.jobsMu.Lock()
+	var rootInos []int64
+	now := time.Now()
+	for _, j := range f.jobs {
+		if j.origPath == origPath && j.state == "running" {
+			j.state = "canceled"
+			j.finishedAt = &now
+			for _, ino := range j.initialInos {
+				f.canceledInos[ino] = true
+			}
+			rootInos = append(rootInos, j.rootIno)
+		}
+	}
+	f.jobsMu.Unlock()
+	for _, r := range rootInos {
+		if nodes, err := f.meta.ListSubtreeInodes(r); err == nil {
+			f.jobsMu.Lock()
+			for _, n := range nodes {
+				if n.Kind == meta.KindFile && n.State == meta.StateLocalDirty {
+					f.canceledInos[n.Ino] = true
+				}
+			}
+			f.jobsMu.Unlock()
+		}
+	}
+}
+
+func (f *FS) clearCanceledInos(refs []meta.StagedRef) {
+	if len(refs) == 0 {
+		return
+	}
+	f.jobsMu.Lock()
+	for _, r := range refs {
+		delete(f.canceledInos, r.Ino)
+		delete(f.inoToJob, r.Ino)
+	}
+	f.jobsMu.Unlock()
+}
+
+// ListOffloadSummaries returns rich status for every offloaded directory.
+func (f *FS) ListOffloadSummaries() ([]meta.OffloadSummary, error) {
+	return f.meta.ListOffloadSummaries()
+}
+
+// OffloadLocalDirWithOptions offloads a real local directory into Hollow with configurable
+// build-cache policy (upload | drop-caches | ignore-local), per-file evict-on-sync, and dry-run preview.
+func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, error) {
+	policy, err := normalizePolicy(opt.Policy)
+	if err != nil {
+		return nil, err
+	}
+	absSrc, err := canonicalizePath(opt.SrcDir)
+	if err != nil {
+		return nil, err
+	}
+	fi, err := os.Lstat(absSrc)
+	if err != nil {
+		return nil, err
+	}
+	if !fi.IsDir() {
+		return nil, fmt.Errorf("%s is not a real directory (symlink or file)", absSrc)
+	}
+	vaultRelPath := opt.VaultRelPath
+	if vaultRelPath == "" {
+		vaultRelPath = path.Join("offloads", filepath.Base(absSrc))
+	}
+	vaultRelPath = path.Clean("/" + vaultRelPath)
+	if _, err := f.meta.LookupPath(vaultRelPath); err == nil {
+		return nil, fmt.Errorf("vault path %q already exists", vaultRelPath)
+	}
+
+	res := &OffloadResult{
+		OrigPath:    absSrc,
+		VaultPath:   vaultRelPath,
+		Policy:      policy,
+		EvictOnSync: opt.EvictAfterUpload,
+		DryRun:      opt.DryRun,
+	}
+
+	// Only load build-cache / .hollowignore matcher for drop-caches or ignore-local.
+	// PolicyUpload (default) NEVER ignores or drops user files (and never reads .gitignore).
+	var matcher *ignore.Matcher
+	if policy == PolicyDropCaches || policy == PolicyIgnoreLocal {
+		matcher = ignore.LoadFromDir(absSrc)
+	}
+
+	if opt.DryRun {
+		ignoredDirs := make(map[string]bool)
+		err = filepath.WalkDir(absSrc, func(p string, d os.DirEntry, werr error) error {
+			if werr != nil || p == absSrc {
+				return werr
+			}
+			rel, err := filepath.Rel(absSrc, p)
+			if err != nil {
+				return err
+			}
+			parentRel := filepath.Dir(rel)
+			isIgnored := ignoredDirs[parentRel] || (matcher != nil && matcher.Match(d.Name(), rel))
+			if d.IsDir() {
+				if isIgnored && !ignoredDirs[parentRel] && policy == PolicyDropCaches {
+					res.DroppedDirs = append(res.DroppedDirs, filepath.ToSlash(rel))
+				}
+				if isIgnored {
+					ignoredDirs[rel] = true
+				}
+				return nil
+			}
+			info, err := d.Info()
+			if err != nil || !info.Mode().IsRegular() {
+				return nil
+			}
+			if isIgnored {
+				if policy == PolicyDropCaches {
+					res.DroppedFiles++
+					res.DroppedBytes += info.Size()
+				} else {
+					res.LocalOnlyFiles++
+					res.LocalOnlyBytes += info.Size()
+				}
+				return nil
+			}
+			res.Files++
+			res.Bytes += info.Size()
+			return nil
+		})
+		if err != nil {
+			return nil, fmt.Errorf("dry-run scan %s: %w", absSrc, err)
+		}
+		return res, nil
+	}
+
+	importRel := fmt.Sprintf("import_%d_%s", time.Now().UnixNano(), filepath.Base(absSrc))
+	stagedRoot := filepath.Join(f.cache.StagingDir(), importRel)
+
+	// Atomic zero-copy same-volume move!
+	if err := os.Rename(absSrc, stagedRoot); err != nil {
+		return nil, fmt.Errorf("atomic move %s -> %s (cross-device?): %w", absSrc, stagedRoot, err)
+	}
+
+	var rootDir *meta.Inode
+	rollback := func() {
+		_ = os.Remove(absSrc)
+		_ = os.Rename(stagedRoot, absSrc)
+		if rootDir != nil {
+			_ = f.meta.DeleteSubtree(rootDir.Ino)
+		}
+	}
+
+	rootDir, err = f.meta.MkdirAll(strings.TrimPrefix(vaultRelPath, "/"), uint32(fi.Mode().Perm()))
+	if err != nil {
+		rollback()
+		return nil, err
+	}
+
+	if matcher != nil {
+		matcher = ignore.LoadFromDir(stagedRoot)
+	}
+	ignoredDirs := make(map[string]bool)
+	dirInos := map[string]int64{".": rootDir.Ino}
+	trackedInos := make(map[int64]int64)
+	var postDropPaths []string
+	var postCleanSymlinks []string
+
+	err = filepath.WalkDir(stagedRoot, func(p string, d os.DirEntry, werr error) error {
+		if werr != nil || p == stagedRoot {
+			return werr
+		}
+		rel, err := filepath.Rel(stagedRoot, p)
+		if err != nil {
+			return err
+		}
+		parentRel := filepath.Dir(rel)
+		name := d.Name()
+		isIgnored := ignoredDirs[parentRel] || (matcher != nil && matcher.Match(name, rel))
+
+		if isIgnored && policy == PolicyDropCaches {
+			if d.IsDir() {
+				if !ignoredDirs[parentRel] {
+					res.DroppedDirs = append(res.DroppedDirs, filepath.ToSlash(rel))
+					postDropPaths = append(postDropPaths, p)
+				}
+				ignoredDirs[rel] = true
+				return nil
+			}
+			info, err := d.Info()
+			if err == nil && info.Mode().IsRegular() {
+				res.DroppedFiles++
+				res.DroppedBytes += info.Size()
+			}
+			if !ignoredDirs[parentRel] {
+				postDropPaths = append(postDropPaths, p)
+			}
+			return nil
+		}
+
+		parentIno, ok := dirInos[parentRel]
+		if !ok {
+			return fmt.Errorf("missing parent dir %q", parentRel)
+		}
+		info, err := d.Info()
+		if err != nil {
+			return err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			target, err := os.Readlink(p)
+			if err != nil {
+				return err
+			}
+			if _, err := f.meta.Symlink(parentIno, name, target); err != nil {
+				return err
+			}
+			postCleanSymlinks = append(postCleanSymlinks, p)
+			return nil
+		}
+		if d.IsDir() {
+			n, err := f.meta.Mkdir(parentIno, name, uint32(info.Mode().Perm()))
+			if err != nil {
+				return err
+			}
+			dirInos[rel] = n.Ino
+			if isIgnored {
+				ignoredDirs[rel] = true
+			}
+			return nil
+		}
+		if info.Mode().IsRegular() {
+			stgRel := filepath.Join(importRel, rel)
+			state := meta.StateLocalDirty
+			evictFlag := opt.EvictAfterUpload
+			if isIgnored && policy == PolicyIgnoreLocal {
+				state = meta.StateLocalOnly
+				evictFlag = false
+			}
+			n, err := f.meta.CreateNodeEx(parentIno, name, meta.KindFile, uint32(info.Mode().Perm()),
+				state, info.Size(), info.ModTime().UnixNano(), "", stgRel, evictFlag)
+			if err != nil {
+				return err
+			}
+			if state == meta.StateLocalDirty {
+				res.Files++
+				res.Bytes += info.Size()
+				trackedInos[n.Ino] = info.Size()
+			} else {
+				res.LocalOnlyFiles++
+				res.LocalOnlyBytes += info.Size()
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		rollback()
+		return nil, fmt.Errorf("index offloaded dir: %w", err)
+	}
+
+	targetInMount := filepath.Join(opt.MountPoint, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/")))
+	if err := createDirLink(absSrc, targetInMount); err != nil {
+		rollback()
+		return nil, fmt.Errorf("create link %s -> %s: %w", absSrc, targetInMount, err)
+	}
+
+	// Safe to delete dropped build caches and staged symlinks now that the link swap succeeded.
+	for _, p := range postDropPaths {
+		_ = os.RemoveAll(p)
+	}
+	for _, p := range postCleanSymlinks {
+		_ = os.Remove(p)
+		f.cache.PruneStagingParents(filepath.Dir(p))
+	}
+	if len(trackedInos) == 0 && res.LocalOnlyFiles == 0 {
+		_ = os.RemoveAll(stagedRoot)
+	}
+
+	_ = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
+	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos)
+	f.packer.Notify()
+	return res, nil
+}

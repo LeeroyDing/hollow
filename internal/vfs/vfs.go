@@ -19,7 +19,6 @@ import (
 
 	"github.com/zan/hollow/internal/cache"
 	"github.com/zan/hollow/internal/crypto"
-	"github.com/zan/hollow/internal/ignore"
 	"github.com/zan/hollow/internal/meta"
 	"github.com/zan/hollow/internal/pack"
 	"github.com/zan/hollow/internal/store"
@@ -144,6 +143,12 @@ type FS struct {
 	prefetchSem chan struct{}
 	gcMu        sync.Mutex
 
+	jobsMu       sync.Mutex
+	jobs         map[string]*uploadJob
+	jobOrder     []string
+	inoToJob     map[int64]string
+	canceledInos map[int64]bool
+
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
 	lastCommitAt     time.Time
@@ -175,8 +180,11 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		packBlobs:   make(map[string][]meta.Blob),
 		packHits:    make(map[string]*packHitRecord),
 		packCached:  make(map[string]bool),
-		seqTrack:    make(map[int64]*seqState),
-		prefetchSem: make(chan struct{}, cfg.PrefetchWorkers),
+		seqTrack:     make(map[int64]*seqState),
+		prefetchSem:  make(chan struct{}, cfg.PrefetchWorkers),
+		jobs:         make(map[string]*uploadJob),
+		inoToJob:     make(map[int64]string),
+		canceledInos: make(map[int64]bool),
 	}
 	c.SetPinChecker(f.isBlobPinned)
 	f.packer = pack.NewPacker(packCfg, masterKey, m, c, b, func(inos []int64) {
@@ -188,6 +196,8 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		f.snapDirtyMu.Unlock()
 	})
 	f.packer.SetOpenWriteChecker(f.isOpenForWrite)
+	f.packer.SetSkipPredicate(f.isInodeUploadSkipped)
+	f.packer.SetFileSyncedCallback(f.onPackerFileSynced)
 	return f
 }
 
@@ -884,8 +894,28 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 }
 
 // materializeLocked ensures a non-dirty file has a mutable staging copy before write/truncate.
+// If the inode is currently StateLocalDirty, it atomically bumps dirty_gen first so no in-flight
+// CommitPack can commit an older snapshot and delete the staging file while we open/mutate it.
 func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, error) {
+	if node.State == meta.StateLocalDirty {
+		bumped, err := f.meta.BumpDirtyGenIfDirty(node.Ino)
+		if err != nil {
+			return "", err
+		}
+		if !bumped {
+			// An in-flight CommitPack just committed this inode -> re-read fresh clean/cloud state!
+			fresh, err := f.meta.GetInode(node.Ino)
+			if err != nil {
+				return "", err
+			}
+			node = fresh
+		}
+	}
+
 	stg := f.cache.StagingFilePath(node.Ino, node.LocalPath)
+	if err := os.MkdirAll(filepath.Dir(stg), 0o700); err != nil {
+		return "", err
+	}
 	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
 		// Ensure file exists on disk.
 		if _, err := os.Stat(stg); err != nil {
@@ -1002,7 +1032,22 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 	var stg string
 	if size == 0 {
 		// Fast path: truncating to 0 doesn't need downloading cold data!
+		// First bump dirty_gen if currently dirty so an in-flight CommitPack cannot race and delete stg.
+		if node.State == meta.StateLocalDirty {
+			bumped, berr := f.meta.BumpDirtyGenIfDirty(node.Ino)
+			if berr != nil {
+				return berr
+			}
+			if !bumped {
+				if fresh, gerr := f.meta.GetInode(node.Ino); gerr == nil {
+					node = fresh
+				}
+			}
+		}
 		stg = f.cache.StagingFilePath(node.Ino, node.LocalPath)
+		if err := os.MkdirAll(filepath.Dir(stg), 0o700); err != nil {
+			return err
+		}
 		sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
@@ -1244,123 +1289,17 @@ func (f *FS) ResetColdReadState() {
 }
 
 // OffloadLocalDir performs zero-copy takeover of an existing local directory:
-// 1. Atomic os.Rename(srcDir -> staging/offload_<ts>_<base>) (0 extra disk space on same volume).
-// 2. Indexes all files/dirs into SQLite under vaultPath (e.g. "offloads/<name>") with LOCAL_DIRTY state.
-// 3. Places a symlink at srcDir -> <mountPoint>/<vaultPath>.
+// OffloadLocalDir is the backward-compatible wrapper around OffloadLocalDirWithOptions
+// using default faithful full upload policy.
 func (f *FS) OffloadLocalDir(srcDir, mountPoint, vaultRelPath string) (fileCount int, totalBytes int64, err error) {
-	absSrc, err := filepath.Abs(srcDir)
-	if err != nil {
-		return 0, 0, err
-	}
-	fi, err := os.Lstat(absSrc)
-	if err != nil {
-		return 0, 0, err
-	}
-	if !fi.IsDir() {
-		return 0, 0, fmt.Errorf("%s is not a real directory (symlink or file)", absSrc)
-	}
-	if vaultRelPath == "" {
-		vaultRelPath = path.Join("offloads", filepath.Base(absSrc))
-	}
-	// Ensure target doesn't already exist in vault.
-	if _, err := f.meta.LookupPath(vaultRelPath); err == nil {
-		return 0, 0, fmt.Errorf("vault path %q already exists", vaultRelPath)
-	}
-
-	importRel := fmt.Sprintf("import_%d_%s", time.Now().UnixNano(), filepath.Base(absSrc))
-	stagedRoot := filepath.Join(f.cache.StagingDir(), importRel)
-
-	// Atomic same-volume move!
-	if err := os.Rename(absSrc, stagedRoot); err != nil {
-		return 0, 0, fmt.Errorf("atomic move %s -> %s (cross-device?): %w", absSrc, stagedRoot, err)
-	}
-
-	rollback := func() {
-		_ = os.Remove(absSrc)
-		_ = os.Rename(stagedRoot, absSrc)
-	}
-
-	rootDir, err := f.meta.MkdirAll(vaultRelPath, uint32(fi.Mode().Perm()))
-	if err != nil {
-		rollback()
-		return 0, 0, err
-	}
-
-	matcher := ignore.LoadFromDir(stagedRoot)
-	ignoredDirs := make(map[string]bool)
-	dirInos := map[string]int64{".": rootDir.Ino}
-	err = filepath.WalkDir(stagedRoot, func(p string, d os.DirEntry, werr error) error {
-		if werr != nil {
-			return werr
-		}
-		if p == stagedRoot {
-			return nil
-		}
-		rel, err := filepath.Rel(stagedRoot, p)
-		if err != nil {
-			return err
-		}
-		parentRel := filepath.Dir(rel)
-		parentIno, ok := dirInos[parentRel]
-		if !ok {
-			return fmt.Errorf("missing parent dir %q", parentRel)
-		}
-		info, err := d.Info()
-		if err != nil {
-			return err
-		}
-		name := d.Name()
-		isIgnored := ignoredDirs[parentRel] || matcher.Match(name, rel)
-		if info.Mode()&os.ModeSymlink != 0 {
-			target, err := os.Readlink(p)
-			if err != nil {
-				return err
-			}
-			_, err = f.meta.Symlink(parentIno, name, target)
-			return err
-		}
-		if d.IsDir() {
-			n, err := f.meta.Mkdir(parentIno, name, uint32(info.Mode().Perm()))
-			if err != nil {
-				return err
-			}
-			dirInos[rel] = n.Ino
-			if isIgnored {
-				ignoredDirs[rel] = true
-			}
-			return nil
-		}
-		if info.Mode().IsRegular() {
-			stgRel := filepath.Join(importRel, rel)
-			// Ignored build artifacts (target/, node_modules/, DerivedData/, etc.) stay LOCAL_ONLY:
-			// still readable locally, never uploaded to cloud packs or snapshots!
-			state := meta.StateLocalDirty
-			if isIgnored {
-				state = meta.StateLocalOnly
-			}
-			_, err := f.meta.CreateNode(parentIno, name, meta.KindFile, uint32(info.Mode().Perm()),
-				state, info.Size(), info.ModTime().UnixNano(), "", stgRel)
-			if err != nil {
-				return err
-			}
-			if !isIgnored {
-				fileCount++
-				totalBytes += info.Size()
-			}
-		}
-		return nil
+	res, err := f.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:       srcDir,
+		MountPoint:   mountPoint,
+		VaultRelPath: vaultRelPath,
+		Policy:       PolicyUpload,
 	})
 	if err != nil {
-		rollback()
-		return 0, 0, fmt.Errorf("index offloaded dir: %w", err)
+		return 0, 0, err
 	}
-
-	targetInMount := filepath.Join(mountPoint, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/")))
-	if err := createDirLink(absSrc, targetInMount); err != nil {
-		rollback()
-		return 0, 0, fmt.Errorf("create link %s -> %s: %w", absSrc, targetInMount, err)
-	}
-	_ = f.meta.AddOffload(absSrc, rootDir.Ino)
-	f.packer.Notify()
-	return fileCount, totalBytes, nil
+	return res.Files, res.Bytes, nil
 }

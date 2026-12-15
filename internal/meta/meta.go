@@ -79,18 +79,24 @@ type BlobMove struct {
 }
 
 type Inode struct {
-	Ino        int64
-	Kind       InodeKind
-	Mode       uint32
-	Size       int64
-	MtimeNS    int64
-	CtimeNS    int64
-	State      InodeState
-	Pinned     bool
-	Target     string
-	LocalPath  string // optional direct path in staging for zero-copy offload imports
-	DirtyGen   int64  // incremented on every write so packer won't overwrite newer edits
-	ClosedAtNS int64  // last close time for quiescence packing
+	Ino         int64
+	Kind        InodeKind
+	Mode        uint32
+	Size        int64
+	MtimeNS     int64
+	CtimeNS     int64
+	State       InodeState
+	Pinned      bool
+	EvictOnSync bool   // if true, packer commits directly to CLOUD_ONLY and deletes staging immediately
+	Target      string
+	LocalPath   string // optional direct path in staging for zero-copy offload imports
+	DirtyGen    int64  // incremented on every write so packer won't overwrite newer edits
+	ClosedAtNS  int64  // last close time for quiescence packing
+}
+
+type StagedRef struct {
+	Ino       int64
+	LocalPath string
 }
 
 type DirEntry struct {
@@ -144,10 +150,29 @@ type FileExtentCommit struct {
 }
 
 type OffloadRecord struct {
-	ID        int64
-	OrigPath  string
-	RootIno   int64
-	CreatedNS int64
+	ID          int64  `json:"id"`
+	OrigPath    string `json:"orig_path"`
+	VaultPath   string `json:"vault_path"`
+	RootIno     int64  `json:"root_ino"`
+	Policy      string `json:"policy"`
+	EvictOnSync bool   `json:"evict_on_sync"`
+	CreatedNS   int64  `json:"created_ns"`
+}
+
+type OffloadSummary struct {
+	OffloadRecord
+	Status         string `json:"status"` // uploading, cloud_only, cached, mixed, local_only
+	TotalFiles     int64  `json:"total_files"`
+	TotalBytes     int64  `json:"total_bytes"`
+	DirtyFiles     int64  `json:"dirty_files"`
+	DirtyBytes     int64  `json:"dirty_bytes"`
+	CachedFiles    int64  `json:"cached_files"`
+	CachedBytes    int64  `json:"cached_bytes"`
+	CloudFiles     int64  `json:"cloud_files"`
+	CloudBytes     int64  `json:"cloud_bytes"`
+	LocalOnlyFiles int64  `json:"local_only_files"`
+	LocalOnlyBytes int64  `json:"local_only_bytes"`
+	LastModifiedNS int64  `json:"last_modified_ns"`
 }
 
 type VaultStats struct {
@@ -185,11 +210,12 @@ CREATE TABLE IF NOT EXISTS inodes (
 	mtime_ns     INTEGER NOT NULL,
 	ctime_ns     INTEGER NOT NULL,
 	state        INTEGER NOT NULL DEFAULT 0,
-	pinned       INTEGER NOT NULL DEFAULT 0,
-	target       TEXT NOT NULL DEFAULT '',
-	local_path   TEXT NOT NULL DEFAULT '',
-	dirty_gen    INTEGER NOT NULL DEFAULT 0,
-	closed_at_ns INTEGER NOT NULL DEFAULT 0
+	pinned        INTEGER NOT NULL DEFAULT 0,
+	evict_on_sync INTEGER NOT NULL DEFAULT 0,
+	target        TEXT NOT NULL DEFAULT '',
+	local_path    TEXT NOT NULL DEFAULT '',
+	dirty_gen     INTEGER NOT NULL DEFAULT 0,
+	closed_at_ns  INTEGER NOT NULL DEFAULT 0
 );
 
 CREATE TABLE IF NOT EXISTS dents (
@@ -228,10 +254,13 @@ CREATE TABLE IF NOT EXISTS extents (
 CREATE INDEX IF NOT EXISTS idx_extents_blob ON extents(blob_hash);
 
 CREATE TABLE IF NOT EXISTS offloads (
-	id         INTEGER PRIMARY KEY AUTOINCREMENT,
-	orig_path  TEXT UNIQUE NOT NULL,
-	root_ino   INTEGER NOT NULL,
-	created_ns INTEGER NOT NULL
+	id            INTEGER PRIMARY KEY AUTOINCREMENT,
+	orig_path     TEXT UNIQUE NOT NULL,
+	vault_path    TEXT NOT NULL DEFAULT '',
+	root_ino      INTEGER NOT NULL,
+	policy        TEXT NOT NULL DEFAULT 'upload',
+	evict_on_sync INTEGER NOT NULL DEFAULT 0,
+	created_ns    INTEGER NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS snapshots (
@@ -287,6 +316,15 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
+	// Idempotent schema migrations for pre-existing vaults.
+	for _, stmt := range []string{
+		`ALTER TABLE inodes ADD COLUMN evict_on_sync INTEGER NOT NULL DEFAULT 0`,
+		`ALTER TABLE offloads ADD COLUMN vault_path TEXT NOT NULL DEFAULT ''`,
+		`ALTER TABLE offloads ADD COLUMN policy TEXT NOT NULL DEFAULT 'upload'`,
+		`ALTER TABLE offloads ADD COLUMN evict_on_sync INTEGER NOT NULL DEFAULT 0`,
+	} {
+		_, _ = wdb.Exec(stmt)
+	}
 	now := time.Now().UnixNano()
 	if _, err := wdb.Exec(`INSERT OR IGNORE INTO inodes (ino, kind, mode, size, mtime_ns, ctime_ns, state) VALUES (1, ?, ?, 0, ?, ?, ?)`,
 		KindDir, 0o755, now, now, StateCachedClean); err != nil {
@@ -333,14 +371,15 @@ type rowScanner interface {
 
 func scanInode(sc rowScanner) (Inode, error) {
 	var ino Inode
-	var pinned int
+	var pinned, evict int
 	err := sc.Scan(&ino.Ino, &ino.Kind, &ino.Mode, &ino.Size, &ino.MtimeNS, &ino.CtimeNS,
-		&ino.State, &pinned, &ino.Target, &ino.LocalPath, &ino.DirtyGen, &ino.ClosedAtNS)
+		&ino.State, &pinned, &evict, &ino.Target, &ino.LocalPath, &ino.DirtyGen, &ino.ClosedAtNS)
 	ino.Pinned = pinned != 0
+	ino.EvictOnSync = evict != 0
 	return ino, err
 }
 
-const inodeCols = `ino, kind, mode, size, mtime_ns, ctime_ns, state, pinned, target, local_path, dirty_gen, closed_at_ns`
+const inodeCols = `ino, kind, mode, size, mtime_ns, ctime_ns, state, pinned, evict_on_sync, target, local_path, dirty_gen, closed_at_ns`
 
 func (s *Store) GetInode(ino int64) (*Inode, error) {
 	row := s.rdb.QueryRow(`SELECT `+inodeCols+` FROM inodes WHERE ino = ?`, ino)
@@ -356,7 +395,7 @@ func (s *Store) GetInode(ino int64) (*Inode, error) {
 
 func (s *Store) Lookup(parentIno int64, name string) (*Inode, error) {
 	row := s.rdb.QueryRow(`
-		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
 		FROM dents d JOIN inodes i ON d.child_ino = i.ino
 		WHERE d.parent_ino = ? AND d.name = ?`, parentIno, name)
 	n, err := scanInode(row)
@@ -393,7 +432,7 @@ func (s *Store) LookupPath(relPath string) (*Inode, error) {
 
 func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
 	rows, err := s.rdb.Query(`
-		SELECT d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
 		FROM dents d JOIN inodes i ON d.child_ino = i.ino
 		WHERE d.parent_ino = ?
 		ORDER BY d.name`, parentIno)
@@ -405,18 +444,23 @@ func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
 	for rows.Next() {
 		var name string
 		var n Inode
-		var pinned int
+		var pinned, evict int
 		if err := rows.Scan(&name, &n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS,
-			&n.State, &pinned, &n.Target, &n.LocalPath, &n.DirtyGen, &n.ClosedAtNS); err != nil {
+			&n.State, &pinned, &evict, &n.Target, &n.LocalPath, &n.DirtyGen, &n.ClosedAtNS); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned != 0
+		n.EvictOnSync = evict != 0
 		out = append(out, DirEntry{Name: name, Inode: n})
 	}
 	return out, rows.Err()
 }
 
 func (s *Store) CreateNode(parentIno int64, name string, kind InodeKind, mode uint32, state InodeState, size int64, mtimeNS int64, target string, localPath string) (*Inode, error) {
+	return s.CreateNodeEx(parentIno, name, kind, mode, state, size, mtimeNS, target, localPath, false)
+}
+
+func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode uint32, state InodeState, size int64, mtimeNS int64, target string, localPath string, evictOnSync bool) (*Inode, error) {
 	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
 		return nil, fmt.Errorf("invalid name %q", name)
 	}
@@ -449,9 +493,13 @@ func (s *Store) CreateNode(parentIno int64, name string, kind InodeKind, mode ui
 	if state == StateLocalDirty {
 		dirtyGen = 1
 	}
-	res, err := tx.Exec(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, target, local_path, dirty_gen, closed_at_ns)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		kind, mode, size, mtimeNS, now, state, target, localPath, dirtyGen, now)
+	evictInt := 0
+	if evictOnSync {
+		evictInt = 1
+	}
+	res, err := tx.Exec(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, evict_on_sync, target, local_path, dirty_gen, closed_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		kind, mode, size, mtimeNS, now, state, evictInt, target, localPath, dirtyGen, now)
 	if err != nil {
 		return nil, err
 	}
@@ -469,17 +517,18 @@ func (s *Store) CreateNode(parentIno int64, name string, kind InodeKind, mode ui
 		return nil, err
 	}
 	return &Inode{
-		Ino:        ino,
-		Kind:       kind,
-		Mode:       mode,
-		Size:       size,
-		MtimeNS:    mtimeNS,
-		CtimeNS:    now,
-		State:      state,
-		Target:     target,
-		LocalPath:  localPath,
-		DirtyGen:   dirtyGen,
-		ClosedAtNS: now,
+		Ino:         ino,
+		Kind:        kind,
+		Mode:        mode,
+		Size:        size,
+		MtimeNS:     mtimeNS,
+		CtimeNS:     now,
+		State:       state,
+		EvictOnSync: evictOnSync,
+		Target:      target,
+		LocalPath:   localPath,
+		DirtyGen:    dirtyGen,
+		ClosedAtNS:  now,
 	}, nil
 }
 
@@ -551,6 +600,18 @@ func (s *Store) MarkDirty(ino int64, size int64, mtimeNS int64, localPath string
 		return 0, err
 	}
 	return gen, tx.Commit()
+}
+
+// BumpDirtyGenIfDirty atomically increments dirty_gen iff the inode is currently StateLocalDirty.
+// Returns true if bumped, guaranteeing any in-flight CommitPack with an older ExpectedGen will
+// fail its CAS check and will not delete the staging file out from under a concurrent writer.
+func (s *Store) BumpDirtyGenIfDirty(ino int64) (bool, error) {
+	res, err := s.wdb.Exec(`UPDATE inodes SET dirty_gen = dirty_gen + 1 WHERE ino = ? AND state = ?`, ino, StateLocalDirty)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
 }
 
 func (s *Store) MarkClosed(ino int64) error {
@@ -782,7 +843,7 @@ func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, er
 		limit = 4000
 	}
 	rows, err := s.rdb.Query(`
-		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
 		FROM inodes i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
@@ -796,13 +857,14 @@ func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, er
 	var out []DirtyFile
 	for rows.Next() {
 		var df DirtyFile
-		var pinned int
+		var pinned, evict int
 		if err := rows.Scan(&df.ParentIno, &df.ParentMtimeNS, &df.Name, &df.Inode.Ino, &df.Inode.Kind, &df.Inode.Mode,
-			&df.Inode.Size, &df.Inode.MtimeNS, &df.Inode.CtimeNS, &df.Inode.State, &pinned,
+			&df.Inode.Size, &df.Inode.MtimeNS, &df.Inode.CtimeNS, &df.Inode.State, &pinned, &evict,
 			&df.Inode.Target, &df.Inode.LocalPath, &df.Inode.DirtyGen, &df.Inode.ClosedAtNS); err != nil {
 			return nil, err
 		}
 		df.Inode.Pinned = pinned != 0
+		df.Inode.EvictOnSync = evict != 0
 		out = append(out, df)
 	}
 	return out, rows.Err()
@@ -869,7 +931,7 @@ func (s *Store) ListSubtreeInodes(rootIno int64) ([]Inode, error) {
 			UNION ALL
 			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
 		)
-		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
 		FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
 	if err != nil {
 		return nil, err
@@ -887,8 +949,19 @@ func (s *Store) ListSubtreeInodes(rootIno int64) ([]Inode, error) {
 }
 
 func (s *Store) AddOffload(origPath string, rootIno int64) error {
-	_, err := s.wdb.Exec(`INSERT INTO offloads (orig_path, root_ino, created_ns) VALUES (?, ?, ?)`,
-		origPath, rootIno, time.Now().UnixNano())
+	return s.AddOffloadEx(origPath, "", rootIno, "upload", false)
+}
+
+func (s *Store) AddOffloadEx(origPath, vaultPath string, rootIno int64, policy string, evictOnSync bool) error {
+	ev := 0
+	if evictOnSync {
+		ev = 1
+	}
+	if policy == "" {
+		policy = "upload"
+	}
+	_, err := s.wdb.Exec(`INSERT INTO offloads (orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns) VALUES (?, ?, ?, ?, ?, ?)`,
+		origPath, vaultPath, rootIno, policy, ev, time.Now().UnixNano())
 	return err
 }
 
@@ -898,7 +971,7 @@ func (s *Store) RemoveOffload(origPath string) error {
 }
 
 func (s *Store) ListOffloads() ([]OffloadRecord, error) {
-	rows, err := s.rdb.Query(`SELECT id, orig_path, root_ino, created_ns FROM offloads ORDER BY id`)
+	rows, err := s.rdb.Query(`SELECT id, orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns FROM offloads ORDER BY id`)
 	if err != nil {
 		return nil, err
 	}
@@ -906,12 +979,134 @@ func (s *Store) ListOffloads() ([]OffloadRecord, error) {
 	var out []OffloadRecord
 	for rows.Next() {
 		var r OffloadRecord
-		if err := rows.Scan(&r.ID, &r.OrigPath, &r.RootIno, &r.CreatedNS); err != nil {
+		var ev int
+		if err := rows.Scan(&r.ID, &r.OrigPath, &r.VaultPath, &r.RootIno, &r.Policy, &ev, &r.CreatedNS); err != nil {
 			return nil, err
 		}
+		r.EvictOnSync = ev != 0
 		out = append(out, r)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListOffloadSummaries() ([]OffloadSummary, error) {
+	recs, err := s.ListOffloads()
+	if err != nil {
+		return nil, err
+	}
+	out := make([]OffloadSummary, 0, len(recs))
+	for _, r := range recs {
+		sum := OffloadSummary{OffloadRecord: r}
+		rows, err := s.rdb.Query(`
+			WITH RECURSIVE tree(ino) AS (
+				SELECT ?
+				UNION ALL
+				SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+			)
+			SELECT i.state, COUNT(*), COALESCE(SUM(i.size), 0), COALESCE(MAX(i.mtime_ns), 0)
+			FROM inodes i JOIN tree t ON i.ino = t.ino
+			WHERE i.kind = ?
+			GROUP BY i.state`, r.RootIno, KindFile)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			var st InodeState
+			var cnt, sz, maxMT int64
+			if err := rows.Scan(&st, &cnt, &sz, &maxMT); err != nil {
+				rows.Close()
+				return nil, err
+			}
+			sum.TotalFiles += cnt
+			sum.TotalBytes += sz
+			if maxMT > sum.LastModifiedNS {
+				sum.LastModifiedNS = maxMT
+			}
+			switch st {
+			case StateLocalDirty:
+				sum.DirtyFiles += cnt
+				sum.DirtyBytes += sz
+			case StateCachedClean:
+				sum.CachedFiles += cnt
+				sum.CachedBytes += sz
+			case StateCloudOnly:
+				sum.CloudFiles += cnt
+				sum.CloudBytes += sz
+			case StateLocalOnly:
+				sum.LocalOnlyFiles += cnt
+				sum.LocalOnlyBytes += sz
+			}
+		}
+		rows.Close()
+		switch {
+		case sum.DirtyFiles > 0:
+			sum.Status = "uploading"
+		case sum.TotalFiles == 0:
+			sum.Status = "empty"
+		case sum.CloudFiles == sum.TotalFiles:
+			sum.Status = "cloud_only"
+		case sum.CachedFiles == sum.TotalFiles:
+			sum.Status = "cached"
+		case sum.LocalOnlyFiles == sum.TotalFiles:
+			sum.Status = "local_only"
+		default:
+			sum.Status = "mixed"
+		}
+		out = append(out, sum)
+	}
+	return out, nil
+}
+
+// CountSubtreeDirty returns the number and bytes of currently LOCAL_DIRTY files under rootIno.
+func (s *Store) CountSubtreeDirty(rootIno int64) (files int64, totalBytes int64, err error) {
+	err = s.rdb.QueryRow(`
+		WITH RECURSIVE tree(ino) AS (
+			SELECT ?
+			UNION ALL
+			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+		)
+		SELECT COUNT(*), COALESCE(SUM(i.size), 0)
+		FROM inodes i JOIN tree t ON i.ino = t.ino
+		WHERE i.kind = ? AND i.state = ?`, rootIno, KindFile, StateLocalDirty).Scan(&files, &totalBytes)
+	return
+}
+
+// GetInodeStates returns current (state, size) for each existing inode in the given slice.
+// Missing inodes (unlinked/deleted) are simply absent from the returned map.
+func (s *Store) GetInodeStates(inos []int64) (map[int64]Inode, error) {
+	out := make(map[int64]Inode, len(inos))
+	if len(inos) == 0 {
+		return out, nil
+	}
+	const chunk = 500
+	for start := 0; start < len(inos); start += chunk {
+		end := start + chunk
+		if end > len(inos) {
+			end = len(inos)
+		}
+		batch := inos[start:end]
+		placeholders := make([]string, len(batch))
+		args := make([]any, len(batch))
+		for i, id := range batch {
+			placeholders[i] = "?"
+			args[i] = id
+		}
+		q := `SELECT ` + inodeCols + ` FROM inodes WHERE ino IN (` + strings.Join(placeholders, ",") + `)`
+		rows, err := s.rdb.Query(q, args...)
+		if err != nil {
+			return nil, err
+		}
+		for rows.Next() {
+			n, err := scanInode(rows)
+			if err != nil {
+				rows.Close()
+				return nil, err
+			}
+			out[n.Ino] = n
+		}
+		rows.Close()
+	}
+	return out, nil
 }
 
 func (s *Store) Stats() (*VaultStats, error) {
@@ -1355,36 +1550,49 @@ func (s *Store) AnalyzeGC() ([]PackGCInfo, error) {
 	}
 	packRows.Close()
 
-	out := make([]PackGCInfo, 0, len(packs))
-	for _, p := range packs {
-		brows, err := s.rdb.Query(`SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags FROM blobs WHERE pack_id = ? ORDER BY pack_offset`, p.PackID)
-		if err != nil {
+	// Single bulk query across all blobs (eliminates N+1 SQL round-trips on vaults with thousands of packs).
+	packByID := make(map[string]Pack, len(packs))
+	infoByID := make(map[string]*PackGCInfo, len(packs))
+	out := make([]PackGCInfo, len(packs))
+	for i, p := range packs {
+		out[i] = PackGCInfo{Pack: p}
+		packByID[p.PackID] = p
+		infoByID[p.PackID] = &out[i]
+	}
+
+	brows, err := s.rdb.Query(`SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags FROM blobs ORDER BY pack_id, pack_offset`)
+	if err != nil {
+		return nil, err
+	}
+	for brows.Next() {
+		var b Blob
+		if err := brows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
+			brows.Close()
 			return nil, err
 		}
-		info := PackGCInfo{Pack: p}
-		for brows.Next() {
-			var b Blob
-			if err := brows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
-				brows.Close()
-				return nil, err
-			}
-			b.RemoteID = p.RemoteID
-			if liveSet[b.Hash] {
-				info.LiveBlobs = append(info.LiveBlobs, b)
-				info.LiveBytes += b.EncLen
-			} else {
-				info.DeadBlobs = append(info.DeadBlobs, b)
-				info.DeadBytes += b.EncLen
-			}
+		info, ok := infoByID[b.PackID]
+		if !ok {
+			continue
 		}
-		brows.Close()
+		b.RemoteID = packByID[b.PackID].RemoteID
+		if liveSet[b.Hash] {
+			info.LiveBlobs = append(info.LiveBlobs, b)
+			info.LiveBytes += b.EncLen
+		} else {
+			info.DeadBlobs = append(info.DeadBlobs, b)
+			info.DeadBytes += b.EncLen
+		}
+	}
+	brows.Close()
+
+	for i := range out {
+		p := out[i].Pack
 		if p.Size > 0 {
-			info.LiveRatio = float64(info.LiveBytes) / float64(p.Size)
+			out[i].LiveRatio = float64(out[i].LiveBytes) / float64(p.Size)
 		}
-		if p.Size > info.LiveBytes {
-			info.DeadBytes = p.Size - info.LiveBytes
+		if p.Size > out[i].LiveBytes {
+			out[i].DeadBytes = p.Size - out[i].LiveBytes
 		}
-		out = append(out, info)
 	}
 	return out, nil
 }
@@ -1467,21 +1675,30 @@ func (s *Store) CommitGC(newPacks []Pack, moves []BlobMove, deadBlobHashes []str
 
 func (s *Store) GetOffload(origPath string) (*OffloadRecord, error) {
 	var r OffloadRecord
-	err := s.rdb.QueryRow(`SELECT id, orig_path, root_ino, created_ns FROM offloads WHERE orig_path = ?`, origPath).
-		Scan(&r.ID, &r.OrigPath, &r.RootIno, &r.CreatedNS)
+	var ev int
+	err := s.rdb.QueryRow(`SELECT id, orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns FROM offloads WHERE orig_path = ?`, origPath).
+		Scan(&r.ID, &r.OrigPath, &r.VaultPath, &r.RootIno, &r.Policy, &ev, &r.CreatedNS)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil, ErrNotFound
 	}
+	r.EvictOnSync = ev != 0
 	return &r, err
 }
 
 func (s *Store) DeleteSubtree(rootIno int64) error {
+	_, err := s.DeleteSubtreeWithRefs(rootIno)
+	return err
+}
+
+// DeleteSubtreeWithRefs removes rootIno and all descendants from SQLite and returns
+// every removed file's (ino, local_path) so callers can clean up staging files without leaking disk space.
+func (s *Store) DeleteSubtreeWithRefs(rootIno int64) ([]StagedRef, error) {
 	if rootIno == 1 {
-		return errors.New("cannot delete root")
+		return nil, errors.New("cannot delete root")
 	}
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return err
+		return nil, err
 	}
 	defer tx.Rollback()
 	rows, err := tx.Query(`
@@ -1490,15 +1707,21 @@ func (s *Store) DeleteSubtree(rootIno int64) error {
 			UNION ALL
 			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
 		)
-		SELECT ino FROM tree`, rootIno)
+		SELECT i.ino, i.kind, i.local_path FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
 	if err != nil {
-		return err
+		return nil, err
 	}
 	var inos []int64
+	var refs []StagedRef
 	for rows.Next() {
 		var id int64
-		_ = rows.Scan(&id)
+		var kind InodeKind
+		var lp string
+		_ = rows.Scan(&id, &kind, &lp)
 		inos = append(inos, id)
+		if kind == KindFile {
+			refs = append(refs, StagedRef{Ino: id, LocalPath: lp})
+		}
 	}
 	rows.Close()
 	_, _ = tx.Exec(`DELETE FROM dents WHERE child_ino = ?`, rootIno)
@@ -1506,5 +1729,8 @@ func (s *Store) DeleteSubtree(rootIno int64) error {
 		_, _ = tx.Exec(`DELETE FROM dents WHERE parent_ino = ?`, id)
 		_, _ = tx.Exec(`DELETE FROM inodes WHERE ino = ?`, id)
 	}
-	return tx.Commit()
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return refs, nil
 }

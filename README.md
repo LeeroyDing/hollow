@@ -24,39 +24,45 @@ GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -o bin/hollow-windows-amd64.exe
 # 1. Initialize vault (Google Drive using existing rclone.conf OAuth, or localdir)
 hollow init --backend gdrive --vault-folder hollow-vault
 
-# 2. Mount anywhere (auto selects FUSE on Linux/Windows/macOS-cgofuse, NFSv3 fallback on macOS)
-hollow mount ~/HollowMnt
-# Optional: custom fast cache path & disk floor
-hollow mount --cache-dir /path/to/fast-cache --cache-max-mb 51200 --min-free-mb 20480 ~/HollowMnt
+# 2. Mount headless daemon (or install macOS LaunchAgent via 'hollow service install --mount ~/HollowMnt')
+hollow mount --compression fast ~/HollowMnt
+# Optional: custom fast cache path, disk floor, & two-tier anti-fragmentation quiescence
+hollow mount --cache-dir /path/to/fast-cache --cache-max-mb 51200 --min-free-mb 20480 --tiny-quiescence 60s ~/HollowMnt
 
-# 3. Zero-copy offload an existing local folder into Hollow
-hollow offload ~/Projects/some-project/.metahuman/hair2
+# 3. Zero-copy offload an existing local folder into Hollow (default: faithful full upload + BLAKE3 dedup + auto-evict)
+hollow offload ~/Projects/old-project
+# Preview & optionally drop rebuildable build caches (never touches .gitignore secrets like .env!)
+hollow offload --policy drop-caches --dry-run --json ~/Projects/old-project
+hollow offload --policy ignore-local ~/Projects/active-project
 
-# 4. Manage cache, pins, snapshots, GC, and purge
-hollow status
+# 4. Inspect offloads, live upload jobs, cache, pins, snapshots, GC, and purge (all support --json)
+hollow status --json
+hollow list --json
+hollow jobs --json
+hollow job cancel --restore <job_id>
 hollow flush
-hollow pin /offloads/hair2
-hollow evict /offloads/hair2
-hollow restore ~/Projects/some-project/.metahuman/hair2
+hollow pin /offloads/old-project
+hollow evict /offloads/old-project
+hollow restore ~/Projects/old-project
 
 # Named read-only snapshots (browsable at <mount>/.snapshots/<name>/)
 hollow snap create before-cleanup
-hollow snap list
+hollow snap list --json
 hollow snap delete before-cleanup
 
-# Two-gear GC & zero-decrypt pack defragmentation
-hollow gc --dry-run --scan-orphans
-hollow gc --dead-only              # Gear 1: remove 0%-live packs (0 bytes transfer)
-hollow gc --min-live 0.60          # Gear 2: zero-decrypt repack of sparse packs
-hollow gc --scan-orphans           # Also clean untracked .hpk left by crashes
-hollow purge /offloads/old-secret  # Delete from active tree + all snapshots + repack
+# Two-gear GC, sparse repack, & tiny-pack compaction (zero-decrypt, directory re-clustering)
+hollow gc --dry-run --scan-orphans --min-pack-mb 4
+hollow gc --dead-only                  # Gear 1: remove 0%-live packs (0 bytes transfer)
+hollow gc --min-live 0.60 --min-pack-mb 4 # Gear 2: repack sparse packs & merge tiny <4 MiB packs
+hollow gc --scan-orphans               # Also clean untracked .hpk left by crashes
+hollow purge /offloads/old-secret      # Delete from active tree + all snapshots + repack
 
 # Encrypted cloud metadata snapshot & disaster recovery onto a blank machine
 hollow snapshot
 hollow recover --data-dir ~/.hollow --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vault
 ```
 
-> Tip: Add a `.hollowignore` file (`.gitignore`-style; defaults exclude `node_modules/`, `target/`, `DerivedData/`, `Intermediate/`, `.gradle/`, etc.) so build caches stay `LOCAL_ONLY` during `hollow offload` without wasting cloud uplink.
+> Note: Hollow **never** reads `.gitignore` automatically (so `.env`, keys, and local weights are never silently lost). Use `--policy drop-caches` (with `--dry-run` preview) or `--policy ignore-local` with `.hollowignore` only when you explicitly want build caches excluded.
 
 ## Platform Mount Drivers
 

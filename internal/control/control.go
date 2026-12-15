@@ -33,15 +33,32 @@ type StatusResponse struct {
 	SnapshotCount    int             `json:"snapshot_count"`
 	GCDeadPacks      int             `json:"gc_dead_packs"`
 	GCSparsePacks    int             `json:"gc_sparse_packs"`
+	GCTinyPacks      int             `json:"gc_tiny_packs"`
 	GCReclaimBytes   int64           `json:"gc_reclaimable_bytes"`
+	ActiveJobs       int             `json:"active_jobs"`
+	Compression      string          `json:"compression"`
 }
 
 type GCReq struct {
 	DryRun           bool    `json:"dry_run"`
 	MinLiveRatio     float64 `json:"min_live_ratio"`
+	MinPackSize      int64   `json:"min_pack_size"`
 	Permanent        bool    `json:"permanent"`
 	AllowRepack      bool    `json:"allow_repack"`
 	ScanCloudOrphans bool    `json:"scan_cloud_orphans"`
+}
+
+type OffloadReq struct {
+	Path             string `json:"path"`
+	VaultPath        string `json:"vault_path,omitempty"`
+	Policy           string `json:"policy,omitempty"` // upload | drop-caches | ignore-local
+	EvictAfterUpload bool   `json:"evict_after_upload,omitempty"`
+	DryRun           bool   `json:"dry_run,omitempty"`
+}
+
+type CancelJobReq struct {
+	JobID   string `json:"job_id"`
+	Restore bool   `json:"restore,omitempty"`
 }
 
 type PurgeReq struct {
@@ -109,6 +126,9 @@ func StartServer(sockPath, mountPoint string, hfs *vfs.FS) (*Server, error) {
 	mux.HandleFunc("/evict", s.handleEvict)
 	mux.HandleFunc("/pin", s.handlePin)
 	mux.HandleFunc("/offload", s.handleOffload)
+	mux.HandleFunc("/offloads", s.handleOffloads)
+	mux.HandleFunc("/jobs", s.handleJobs)
+	mux.HandleFunc("/jobs/cancel", s.handleJobCancel)
 	mux.HandleFunc("/restore", s.handleRestore)
 	mux.HandleFunc("/snapshot", s.handleSnapshot)
 	mux.HandleFunc("/gc", s.handleGC)
@@ -142,7 +162,12 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	}
 	bs := s.hfs.Backend().Stats()
 	snaps, _ := s.hfs.Meta().ListSnapshots()
-	gcDry, _ := s.hfs.RunGC(r.Context(), vfs.GCOptions{DryRun: true, AllowRepack: true, MinLiveRatio: 0.60})
+	gcDry, _ := s.hfs.RunGC(r.Context(), vfs.GCOptions{
+		DryRun:       true,
+		AllowRepack:  true,
+		MinLiveRatio: 0.60,
+		MinPackSize:  4 << 20,
+	})
 	resp := StatusResponse{
 		MountPoint:       s.mountPoint,
 		CacheBytes:       s.hfs.Cache().CacheBytes(),
@@ -158,10 +183,13 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 		BackendPutBytes:  bs.PutBytes.Load(),
 		BackendRetries:   bs.Retries.Load(),
 		SnapshotCount:    len(snaps),
+		ActiveJobs:       s.hfs.ActiveJobCount(),
+		Compression:      string(s.hfs.Packer().Config().Compression),
 	}
 	if gcDry != nil {
 		resp.GCDeadPacks = gcDry.DeadPacks
 		resp.GCSparsePacks = gcDry.SparsePacks
+		resp.GCTinyPacks = gcDry.TinyPacks
 		resp.GCReclaimBytes = gcDry.ReclaimableBytes
 	}
 	writeJSON(w, resp)
@@ -213,17 +241,51 @@ func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleOffload(w http.ResponseWriter, r *http.Request) {
-	var req PathReq
+	var req OffloadReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	cnt, sz, err := s.hfs.OffloadLocalDir(req.Path, s.mountPoint, req.VaultPath)
+	res, err := s.hfs.OffloadLocalDirWithOptions(vfs.OffloadOptions{
+		SrcDir:           req.Path,
+		MountPoint:       s.mountPoint,
+		VaultRelPath:     req.VaultPath,
+		Policy:           req.Policy,
+		EvictAfterUpload: req.EvictAfterUpload,
+		DryRun:           req.DryRun,
+	})
 	if err != nil {
 		http.Error(w, err.Error(), 400)
 		return
 	}
-	writeJSON(w, OffloadResp{Files: cnt, Bytes: sz})
+	writeJSON(w, res)
+}
+
+func (s *Server) handleOffloads(w http.ResponseWriter, r *http.Request) {
+	list, err := s.hfs.ListOffloadSummaries()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, list)
+}
+
+func (s *Server) handleJobs(w http.ResponseWriter, r *http.Request) {
+	writeJSON(w, s.hfs.ListJobs())
+}
+
+func (s *Server) handleJobCancel(w http.ResponseWriter, r *http.Request) {
+	var req CancelJobReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.JobID == "" {
+		http.Error(w, "job_id required", 400)
+		return
+	}
+	st, err := s.hfs.CancelJob(r.Context(), req.JobID, req.Restore)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, st)
 }
 
 func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
@@ -249,6 +311,7 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 	rep, err := s.hfs.RunGC(r.Context(), vfs.GCOptions{
 		DryRun:           req.DryRun,
 		MinLiveRatio:     req.MinLiveRatio,
+		MinPackSize:      req.MinPackSize,
 		Permanent:        req.Permanent,
 		AllowRepack:      req.AllowRepack,
 		ScanCloudOrphans: req.ScanCloudOrphans,
@@ -373,9 +436,21 @@ func (c *Client) Snapshot() (*SnapshotResp, error) {
 	var out SnapshotResp
 	return &out, c.call(http.MethodPost, "/snapshot", nil, &out)
 }
-func (c *Client) Offload(localPath, vaultPath string) (*OffloadResp, error) {
-	var out OffloadResp
-	return &out, c.call(http.MethodPost, "/offload", PathReq{Path: localPath, VaultPath: vaultPath}, &out)
+func (c *Client) Offload(req OffloadReq) (*vfs.OffloadResult, error) {
+	var out vfs.OffloadResult
+	return &out, c.call(http.MethodPost, "/offload", req, &out)
+}
+func (c *Client) Offloads() ([]meta.OffloadSummary, error) {
+	var out []meta.OffloadSummary
+	return out, c.call(http.MethodGet, "/offloads", nil, &out)
+}
+func (c *Client) Jobs() ([]vfs.JobStatus, error) {
+	var out []vfs.JobStatus
+	return out, c.call(http.MethodGet, "/jobs", nil, &out)
+}
+func (c *Client) CancelJob(jobID string, restore bool) (*vfs.JobStatus, error) {
+	var out vfs.JobStatus
+	return &out, c.call(http.MethodPost, "/jobs/cancel", CancelJobReq{JobID: jobID, Restore: restore}, &out)
 }
 func (c *Client) Restore(origPath string) (*OffloadResp, error) {
 	var out OffloadResp

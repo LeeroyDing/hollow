@@ -118,6 +118,12 @@ func main() {
 		err = runPin(args, false)
 	case "offload":
 		err = runOffload(args)
+	case "list":
+		err = runList(args)
+	case "jobs":
+		err = runJobs(args)
+	case "job":
+		err = runJob(args)
 	case "restore":
 		err = runRestore(args)
 	case "gc":
@@ -130,6 +136,8 @@ func main() {
 		err = runSnapshot(args)
 	case "recover":
 		err = runRecover(args)
+	case "service":
+		err = runService(args)
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -153,13 +161,23 @@ Commands:
   evict    Free local clean cache for a path (default /)
   pin      Pin a file or directory to local cache (never evict)
   unpin    Unpin a file or directory
-  offload  Zero-copy takeover of an existing local folder into Hollow
+  offload  Zero-copy takeover of an existing local folder into Hollow (default: faithful upload + evict)
+  list     List all offloaded folders with local/cloud usage and sync state
+  jobs     Show background offload upload jobs, dedup savings, and live progress
+  job      Manage upload jobs (cancel [--restore] <job_id>)
   restore  Hydrate an offloaded folder back into a real local directory
   snap     Manage point-in-time filesystem snapshots (create | list | delete)
-  gc       Reclaim dead packs (0 bandwidth) and compact sparse packs (zero-decrypt)
+  gc       Reclaim dead packs, compact sparse packs & merge tiny packs (zero-decrypt)
   purge    Delete a path from active tree AND all snapshots, then scrub cloud packs
   snapshot Upload an encrypted SQLite metadata backup to the cloud backend
-  recover  Restore a vault's metadata DB from the cloud onto a blank machine`)
+  recover  Restore a vault's metadata DB from the cloud onto a blank machine
+  service  Manage headless macOS LaunchAgent daemon (install | uninstall | status)`)
+}
+
+func printJSON(v any) error {
+	enc := json.NewEncoder(os.Stdout)
+	enc.SetIndent("", "  ")
+	return enc.Encode(v)
 }
 
 func runInit(args []string) error {
@@ -238,6 +256,9 @@ func runMount(args []string) error {
 	packSizeMB := fs.Int64("pack-size-mb", 32, "target pack size in MiB")
 	chunkSizeMB := fs.Int64("chunk-size-mb", 4, "large-file chunk size in MiB")
 	quiescence := fs.Duration("quiescence", 10*time.Second, "wait after file/dir quiet before packing partial tail")
+	tinyQuiescence := fs.Duration("tiny-quiescence", 60*time.Second, "longer wait for tiny (<1 MiB) tail batches to prevent 1 KB pack fragmentation")
+	tinyBatchKB := fs.Int64("tiny-batch-kb", 1024, "tail batch threshold in KiB below which --tiny-quiescence applies")
+	compression := fs.String("compression", "fast", "small-blob compression mode: fast (zstd level 1, ~440 MiB/s) | default | off")
 	keepCache := fs.Bool("keep-cache", true, "retain uploaded files in clean cache until LRU/evict")
 	autoSnap := fs.Bool("auto-snapshot", true, "automatically back up encrypted metadata snapshot to cloud after uploads settle")
 	autoGC := fs.Duration("auto-gc", time.Hour, "Gear-1 automatic dead-pack GC interval (0 disables; 0 bandwidth, uses Trash)")
@@ -285,12 +306,19 @@ func runMount(args []string) error {
 		return err
 	}
 
+	compMode, err := crypto.ParseCompressionMode(*compression)
+	if err != nil {
+		return err
+	}
 	pcfg := pack.Config{
-		ChunkSize:      *chunkSizeMB * 1024 * 1024,
-		TargetPackSize: *packSizeMB * 1024 * 1024,
-		MaxUploads:     *maxUploads,
-		Quiescence:     *quiescence,
-		KeepInCache:    *keepCache,
+		ChunkSize:          *chunkSizeMB * 1024 * 1024,
+		TargetPackSize:     *packSizeMB * 1024 * 1024,
+		MaxUploads:         *maxUploads,
+		Quiescence:         *quiescence,
+		TinyQuiescence:     *tinyQuiescence,
+		TinyBatchThreshold: *tinyBatchKB * 1024,
+		KeepInCache:        *keepCache,
+		Compression:        compMode,
 	}
 	vcfg := vfs.DefaultConfig()
 	vcfg.AutoSnapshot = *autoSnap
@@ -371,12 +399,16 @@ func runMount(args []string) error {
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	st, err := control.NewClient(sockPath(*dataDir)).Status()
 	if err != nil {
 		return err
 	}
-	fmt.Printf("Mount:      %s\n", st.MountPoint)
+	if *asJSON {
+		return printJSON(st)
+	}
+	fmt.Printf("Mount:      %s (compression=%s)\n", st.MountPoint, st.Compression)
 	fmt.Printf("Files:      %d total (%d dirty / %.1f MiB, %d cached / %.1f MiB, %d cloud / %.1f MiB)\n",
 		st.Vault.TotalFiles,
 		st.Vault.DirtyFiles, float64(st.Vault.DirtyBytes)/(1<<20),
@@ -385,15 +417,16 @@ func runStatus(args []string) error {
 	fmt.Printf("Packs:      %d packs (%.1f MiB), %d deduped blobs (%.1f MiB raw)\n",
 		st.Vault.PackCount, float64(st.Vault.PackBytes)/(1<<20),
 		st.Vault.BlobCount, float64(st.Vault.BlobRawBytes)/(1<<20))
-	fmt.Printf("LocalCache: %.1f MiB | ActiveUploads: %d\n", float64(st.CacheBytes)/(1<<20), st.ActiveUploads)
+	fmt.Printf("LocalCache: %.1f MiB | ActiveUploads: %d | ActiveJobs: %d\n",
+		float64(st.CacheBytes)/(1<<20), st.ActiveUploads, st.ActiveJobs)
 	fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d\n",
 		st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches)
 	fmt.Printf("Backend:    GETs=%d (%.1f MiB) | PUTs=%d (%.1f MiB) | retries=%d\n",
 		st.BackendGets, float64(st.BackendGetBytes)/(1<<20),
 		st.BackendPuts, float64(st.BackendPutBytes)/(1<<20),
 		st.BackendRetries)
-	fmt.Printf("Snapshots:  %d | Reclaimable: %.1f MiB (%d dead packs, %d sparse packs)\n",
-		st.SnapshotCount, float64(st.GCReclaimBytes)/(1<<20), st.GCDeadPacks, st.GCSparsePacks)
+	fmt.Printf("Snapshots:  %d | Reclaimable: %.1f MiB (%d dead, %d sparse, %d tiny packs)\n",
+		st.SnapshotCount, float64(st.GCReclaimBytes)/(1<<20), st.GCDeadPacks, st.GCSparsePacks, st.GCTinyPacks)
 	return nil
 }
 
@@ -526,22 +559,143 @@ func runOffload(args []string) error {
 	fs := flag.NewFlagSet("offload", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	vaultPath := fs.String("vault-path", "", "destination path inside vault (default offloads/<name>)")
+	policy := fs.String("policy", vfs.PolicyUpload, "build-cache policy: upload (faithful all) | drop-caches | ignore-local")
+	evict := fs.Bool("evict", true, "release local staging space immediately after each pack commits to cloud")
+	dryRun := fs.Bool("dry-run", false, "preview files, bytes, and any dropped caches without modifying disk")
+	waitDone := fs.Bool("wait", false, "flush and wait for upload to complete before returning")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
 		return errors.New("local directory path required")
 	}
-	res, err := control.NewClient(sockPath(*dataDir)).Offload(fs.Arg(0), *vaultPath)
+	cli := control.NewClient(sockPath(*dataDir))
+	res, err := cli.Offload(control.OffloadReq{
+		Path:             fs.Arg(0),
+		VaultPath:        *vaultPath,
+		Policy:           *policy,
+		EvictAfterUpload: *evict,
+		DryRun:           *dryRun,
+	})
 	if err != nil {
 		return err
 	}
-	fmt.Printf("offloaded %d files (%.1f MiB) into hollow (background upload started)\n",
-		res.Files, float64(res.Bytes)/(1<<20))
+	if *waitDone && !*dryRun {
+		if err := cli.Flush(); err != nil {
+			return err
+		}
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	if res.DryRun {
+		fmt.Printf("[dry-run] %s -> %s (policy=%s, evict=%v)\n", res.OrigPath, res.VaultPath, res.Policy, res.EvictOnSync)
+		fmt.Printf("  Upload:     %d files (%.2f MiB)\n", res.Files, float64(res.Bytes)/(1<<20))
+		if res.DroppedFiles > 0 || len(res.DroppedDirs) > 0 {
+			fmt.Printf("  DropCaches: %d files (%.2f MiB) in %v\n", res.DroppedFiles, float64(res.DroppedBytes)/(1<<20), res.DroppedDirs)
+		}
+		if res.LocalOnlyFiles > 0 {
+			fmt.Printf("  LocalOnly:  %d files (%.2f MiB)\n", res.LocalOnlyFiles, float64(res.LocalOnlyBytes)/(1<<20))
+		}
+		return nil
+	}
+	fmt.Printf("offloaded %d files (%.2f MiB) -> %s [job=%s policy=%s evict=%v]\n",
+		res.Files, float64(res.Bytes)/(1<<20), res.VaultPath, res.JobID, res.Policy, res.EvictOnSync)
+	if res.DroppedFiles > 0 {
+		fmt.Printf("  dropped build caches: %d files (%.2f MiB) in %v\n", res.DroppedFiles, float64(res.DroppedBytes)/(1<<20), res.DroppedDirs)
+	}
+	if res.LocalOnlyFiles > 0 {
+		fmt.Printf("  kept local-only:      %d files (%.2f MiB)\n", res.LocalOnlyFiles, float64(res.LocalOnlyBytes)/(1<<20))
+	}
 	return nil
+}
+
+func runList(args []string) error {
+	fs := flag.NewFlagSet("list", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	_ = fs.Parse(args)
+	list, err := control.NewClient(sockPath(*dataDir)).Offloads()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(list)
+	}
+	if len(list) == 0 {
+		fmt.Println("no offloaded folders")
+		return nil
+	}
+	for _, o := range list {
+		fmt.Printf("%-10s  %6d files  %7.1f MiB (dirty=%.1f cached=%.1f cloud=%.1f local=%.1f)  %s -> %s\n",
+			o.Status, o.TotalFiles, float64(o.TotalBytes)/(1<<20),
+			float64(o.DirtyBytes)/(1<<20), float64(o.CachedBytes)/(1<<20),
+			float64(o.CloudBytes)/(1<<20), float64(o.LocalOnlyBytes)/(1<<20),
+			o.OrigPath, o.VaultPath)
+	}
+	return nil
+}
+
+func runJobs(args []string) error {
+	fs := flag.NewFlagSet("jobs", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	_ = fs.Parse(args)
+	list, err := control.NewClient(sockPath(*dataDir)).Jobs()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(list)
+	}
+	if len(list) == 0 {
+		fmt.Println("no upload jobs")
+		return nil
+	}
+	for _, j := range list {
+		fmt.Printf("%-16s  %-9s  %5.1f%%  synced=%d/%d (%.1f/%.1f MiB)  dedup=%.1f MiB  skipped=%d  subtree_dirty=%d  %s\n",
+			j.JobID, j.State, j.ProgressPct,
+			j.SyncedFiles, j.InitialFiles,
+			float64(j.SyncedBytes)/(1<<20), float64(j.InitialBytes)/(1<<20),
+			float64(j.DedupedBytes)/(1<<20), j.SkippedFiles, j.SubtreeDirtyFiles, j.OrigPath)
+	}
+	return nil
+}
+
+func runJob(args []string) error {
+	if len(args) < 1 {
+		return errors.New("usage: hollow job cancel [--restore] [--json] <job_id>")
+	}
+	sub := args[0]
+	rest := args[1:]
+	switch sub {
+	case "cancel":
+		fs := flag.NewFlagSet("job cancel", flag.ExitOnError)
+		dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+		restore := fs.Bool("restore", false, "also restore the offloaded directory back to a normal local directory")
+		asJSON := fs.Bool("json", false, "output structured JSON")
+		_ = fs.Parse(rest)
+		if fs.NArg() < 1 {
+			return errors.New("job_id required")
+		}
+		st, err := control.NewClient(sockPath(*dataDir)).CancelJob(fs.Arg(0), *restore)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("canceled %s (state=%s, restored=%v, synced=%d/%d)\n",
+			st.JobID, st.State, *restore, st.SyncedFiles, st.InitialFiles)
+		return nil
+	default:
+		return fmt.Errorf("unknown job subcommand %q (expected cancel)", sub)
+	}
 }
 
 func runRestore(args []string) error {
 	fs := flag.NewFlagSet("restore", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
 		return errors.New("original offloaded path required")
@@ -549,6 +703,9 @@ func runRestore(args []string) error {
 	res, err := control.NewClient(sockPath(*dataDir)).Restore(fs.Arg(0))
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return printJSON(res)
 	}
 	fmt.Printf("restored %d files (%.1f MiB) back into real local directory %s\n",
 		res.Files, float64(res.Bytes)/(1<<20), fs.Arg(0))
@@ -560,15 +717,18 @@ func runGC(args []string) error {
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	dryRun := fs.Bool("dry-run", false, "analyze reclaimable space without modifying cloud or DB")
 	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold")
+	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist (0 disables)")
 	deadOnly := fs.Bool("dead-only", false, "only remove 0%-live dead packs (0 bytes download/upload)")
 	scanOrphans := fs.Bool("scan-orphans", false, "also scan cloud packs/ for orphaned .hpk files left by crashes")
 	permanent := fs.Bool("permanent", false, "permanently delete old packs instead of moving to Drive Trash (30d safety)")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 
 	t0 := time.Now()
 	rep, err := control.NewClient(sockPath(*dataDir)).GC(control.GCReq{
 		DryRun:           *dryRun,
 		MinLiveRatio:     *minLive,
+		MinPackSize:      *minPackMB * 1024 * 1024,
 		Permanent:        *permanent,
 		AllowRepack:      !*deadOnly,
 		ScanCloudOrphans: *scanOrphans,
@@ -576,13 +736,16 @@ func runGC(args []string) error {
 	if err != nil {
 		return err
 	}
+	if *asJSON {
+		return printJSON(rep)
+	}
 	mode := "GC"
 	if rep.DryRun {
 		mode = "GC dry-run"
 	}
 	fmt.Printf("%s completed in %.2fs:\n", mode, time.Since(t0).Seconds())
-	fmt.Printf("  Packs:   %d dead (0%% live), %d sparse (<%.0f%% live), %d healthy, %d cloud orphans\n",
-		rep.DeadPacks, rep.SparsePacks, *minLive*100, rep.HealthyPacks, rep.CloudOrphans)
+	fmt.Printf("  Packs:   %d dead (0%% live), %d sparse (<%.0f%% live), %d tiny (<%d MiB), %d healthy, %d cloud orphans\n",
+		rep.DeadPacks, rep.SparsePacks, *minLive*100, rep.TinyPacks, *minPackMB, rep.HealthyPacks, rep.CloudOrphans)
 	if rep.DryRun {
 		fmt.Printf("  Plan:    reclaimable %.2f MiB | est download %.2f MiB | est upload %.2f MiB (%d blobs moved, %d blobs dead)\n",
 			float64(rep.ReclaimableBytes)/(1<<20), float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
@@ -599,6 +762,7 @@ func runPurge(args []string) error {
 	fs := flag.NewFlagSet("purge", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	permanent := fs.Bool("permanent", false, "permanently delete scrubbed packs instead of moving to Drive Trash")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
 		return errors.New("usage: hollow purge [--permanent] <vault-path>")
@@ -606,6 +770,9 @@ func runPurge(args []string) error {
 	res, err := control.NewClient(sockPath(*dataDir)).Purge(fs.Arg(0), *permanent)
 	if err != nil {
 		return err
+	}
+	if *asJSON {
+		return printJSON(res)
 	}
 	fmt.Printf("purged %s (%d records removed across active tree & snapshots); reclaimed %.2f MiB (%d dead, %d repacked)\n",
 		fs.Arg(0), res.RemovedNodes, float64(res.GC.ReclaimedBytes)/(1<<20), res.GC.DeadPacks, res.GC.SparsePacks)
@@ -621,6 +788,7 @@ func runSnap(args []string) error {
 	fs := flag.NewFlagSet("snap "+sub, flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	note := fs.String("note", "", "optional snapshot note")
+	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(rest)
 
 	cli := control.NewClient(sockPath(*dataDir))
@@ -641,6 +809,9 @@ func runSnap(args []string) error {
 		list, err := cli.SnapList()
 		if err != nil {
 			return err
+		}
+		if *asJSON {
+			return printJSON(list)
 		}
 		if len(list) == 0 {
 			fmt.Println("no snapshots")
