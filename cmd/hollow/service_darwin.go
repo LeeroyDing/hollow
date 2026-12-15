@@ -41,6 +41,7 @@ func runService(args []string) error {
 		mountPoint := fs.String("mount", "", "mountpoint path (required, e.g. ~/HollowMnt)")
 		cacheDir := fs.String("cache-dir", "", "optional custom fast cache directory")
 		cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB")
+		ramCacheMB := fs.Int64("ram-cache-mb", -1, "in-memory hot/sequential ring buffer in MiB (-1 = auto up to 192 MiB)")
 		compression := fs.String("compression", "fast", "small-blob compression: fast | default | off")
 		mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 		fuseBackend := fs.String("fuse-backend", "auto", "macOS FUSE backend: auto | fskit | kernel")
@@ -79,6 +80,9 @@ func runService(args []string) error {
 			"--compression", *compression,
 			"--mode", *mode,
 			"--fuse-backend", *fuseBackend,
+		}
+		if *ramCacheMB >= 0 {
+			progArgs = append(progArgs, "--ram-cache-mb", fmt.Sprintf("%d", *ramCacheMB))
 		}
 		if *cacheDir != "" {
 			absCache, _ := filepath.Abs(*cacheDir)

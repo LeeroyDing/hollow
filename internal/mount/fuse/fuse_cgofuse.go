@@ -410,6 +410,9 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 			return cgoErr(err), ^uint64(0)
 		}
 	}
+	if !writable {
+		f.hfs.RecordOpenAccess(n.Ino)
+	}
 	oh := &openHandle{ino: n.Ino, writable: writable}
 	if writable {
 		wh, err := f.hfs.OpenWrite(context.Background(), n.Ino)

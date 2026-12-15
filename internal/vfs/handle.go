@@ -81,6 +81,7 @@ func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
 	f.writersMu.Lock()
 	f.writers[ino] = ow
 	f.writersMu.Unlock()
+	f.invalidateExtents([]int64{ino})
 	return &WriteHandle{fs: f, ino: ino, w: ow}, nil
 }
 

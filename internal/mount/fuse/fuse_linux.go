@@ -177,6 +177,9 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
 	writable := (flags & (syscall.O_WRONLY | syscall.O_RDWR | syscall.O_APPEND | syscall.O_TRUNC)) != 0
+	if !writable {
+		n.hfs.RecordOpenAccess(n.ino)
+	}
 	if flags&syscall.O_TRUNC != 0 {
 		if err := n.hfs.Truncate(ctx, n.ino, 0); err != nil {
 			return nil, 0, toErrno(err)

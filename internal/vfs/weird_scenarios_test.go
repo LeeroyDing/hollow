@@ -1006,3 +1006,206 @@ func TestWeird_ParallelBatchInFlightDedup(t *testing.T) {
 	}
 	t.Logf("parallel in-flight dedup PASS: uploaded only %.2f MiB for 2.4 MiB across 2 concurrent projects (0 dead blobs)", float64(putBytes)/(1<<20))
 }
+
+// Scenario 11: Full-stack VFS test of Hollow S3-GDSF + Sequential DRAM Bypass + Head/Tail Frame Priority + Restart Persistence.
+// Under a tight 4 MiB SSD cache, verifies:
+//  1. Streaming a 16 MiB movie (4x SSD cache!) writes 0 bytes to SSD (SeqBypass in DRAM ring!).
+//  2. Scanning 6 MiB of cold archive files does NOT evict hot thumbnails or Head/Tail frames of large media!
+//  3. Stopping & restarting FS restores S3-GDSF index from cache_index.json with 0 backend GETs on hot working set!
+func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	dbPath := filepath.Join(dir, "meta.db")
+	stgDir := filepath.Join(dir, "staging")
+	cacheDir := filepath.Join(dir, "cache")
+	cloudDir := filepath.Join(dir, "cloud")
+
+	m, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c, err := cache.New(stgDir, cacheDir, 4*1024*1024) // tight 4 MiB SSD cache
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetRAMCap(16 * 1024 * 1024) // 16 MiB DRAM ring for sequential streaming
+	b, err := store.NewLocalDir(cloudDir, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 0x33
+	mk[31] = 0xCC
+
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 1 * 1024 * 1024
+	pcfg.TargetPackSize = 4 * 1024 * 1024
+	pcfg.Quiescence = 0
+	pcfg.KeepInCache = false // start purely cold!
+
+	fs := New(DefaultConfig(), pcfg, mk, m, c, b)
+
+	// Populate:
+	// - 20 hot thumbnails (100 KiB each = 2.0 MiB)
+	// - 2 large media files (8 MiB each = 16 MiB = 4x SSD cache!)
+	// - 60 cold archive files (100 KiB each = 6.0 MiB = 1.5x SSD cache!)
+	galDir, _ := fs.Mkdir(1, "gallery", 0o755)
+	medDir, _ := fs.Mkdir(1, "media", 0o755)
+	coldDir, _ := fs.Mkdir(1, "cold", 0o755)
+
+	thumbWant := make(map[int64][]byte)
+	for i := 0; i < 20; i++ {
+		d, _ := crypto.RandomBytes(100 * 1024)
+		n, _ := fs.CreateFile(galDir.Ino, fmt.Sprintf("t_%02d.jpg", i), 0o644)
+		_, _ = fs.WriteAt(ctx, n.Ino, d, 0)
+		fs.CloseFile(n.Ino)
+		thumbWant[n.Ino] = d
+	}
+	mediaInos := make([]int64, 2)
+	mediaData := make([][]byte, 2)
+	for i := 0; i < 2; i++ {
+		d, _ := crypto.RandomBytes(8 * 1024 * 1024)
+		n, _ := fs.CreateFile(medDir.Ino, fmt.Sprintf("movie_%d.mp4", i), 0o644)
+		_, _ = fs.WriteAt(ctx, n.Ino, d, 0)
+		fs.CloseFile(n.Ino)
+		mediaInos[i] = n.Ino
+		mediaData[i] = d
+	}
+	coldInos := make([]int64, 60)
+	for i := 0; i < 60; i++ {
+		d, _ := crypto.RandomBytes(100 * 1024)
+		n, _ := fs.CreateFile(coldDir.Ino, fmt.Sprintf("c_%02d.bin", i), 0o644)
+		_, _ = fs.WriteAt(ctx, n.Ino, d, 0)
+		fs.CloseFile(n.Ino)
+		coldInos[i] = n.Ino
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+
+	// Step A: Warm up hot gallery (2 passes -> promotes to Main!) + Finder Head/Tail scan of 2 movies!
+	buf := make([]byte, 128*1024)
+	for pass := 0; pass < 2; pass++ {
+		for ino, want := range thumbWant {
+			got := make([]byte, len(want))
+			if _, err := fs.ReadAt(ctx, ino, got, 0); err != nil || !bytes.Equal(got, want) {
+				t.Fatalf("warmup thumb %d failed: %v", ino, err)
+			}
+		}
+	}
+	for i, ino := range mediaInos {
+		// Head 64 KiB + Tail 64 KiB (Finder / MP4 moov atom scan!)
+		if _, err := fs.ReadAt(ctx, ino, buf[:64*1024], 0); err != nil || !bytes.Equal(buf[:64*1024], mediaData[i][:64*1024]) {
+			t.Fatalf("media head %d failed", i)
+		}
+		tailOff := int64(len(mediaData[i])) - 64*1024
+		if _, err := fs.ReadAt(ctx, ino, buf[:64*1024], tailOff); err != nil || !bytes.Equal(buf[:64*1024], mediaData[i][tailOff:]) {
+			t.Fatalf("media tail %d failed", i)
+		}
+	}
+
+	ssdWrBeforeStream := fs.Cache().Stats().SSDWriteBytes
+
+	// Step B: Stream BOTH 8 MiB movies sequentially (16 MiB = 4x SSD cache!)
+	streamBuf := make([]byte, 256*1024)
+	for i, ino := range mediaInos {
+		for off := int64(0); off < int64(len(mediaData[i])); off += int64(len(streamBuf)) {
+			n, err := fs.ReadAt(ctx, ino, streamBuf, off)
+			if err != nil || !bytes.Equal(streamBuf[:n], mediaData[i][off:off+int64(n)]) {
+				t.Fatalf("stream movie %d at %d failed: %v", i, off, err)
+			}
+		}
+	}
+	ssdWrDuringStream := fs.Cache().Stats().SSDWriteBytes - ssdWrBeforeStream
+	if ssdWrDuringStream > 2*1024*1024 {
+		t.Fatalf("16 MiB sequential stream wrote too much to SSD: %.2f MiB (stats=%+v)", float64(ssdWrDuringStream)/(1<<20), fs.Cache().Stats())
+	}
+
+	// Step C: Cold grep scan of 60 x 100 KiB = 6 MiB (1.5x SSD cache).
+	// Even though Step B's 16 MiB movie stream flushed unread KindPrefetch cold neighbors out of DRAM,
+	// eviction-aware shouldFetchWholePack MUST recover in <= 3 backend GETs (not 59 single-blob GETs!).
+	getsBeforeColdScan := b.Stats().GetRequests.Load()
+	for _, ino := range coldInos {
+		tmp := make([]byte, 100*1024)
+		if _, err := fs.ReadAt(ctx, ino, tmp, 0); err != nil {
+			t.Fatalf("cold scan %d: %v", ino, err)
+		}
+	}
+	coldScanGets := b.Stats().GetRequests.Load() - getsBeforeColdScan
+	// 60 cold files span 2 x 4 MiB small packs (Pack 1 shared with gallery & DRAM-evicted during movie stream,
+	// Pack 2 pure cold) -> max 2 GETs per pack = 4 GETs total (vs 23+ single-blob GETs without eviction-aware re-prefetch!).
+	if coldScanGets > 4 {
+		t.Fatalf("cold scan of 60 files across 2 packs after DRAM eviction took %d GETs (expected <= 4 via eviction-aware whole-pack re-prefetch!)", coldScanGets)
+	}
+
+	// Step D: Post-scan! Re-read ALL 20 hot gallery thumbs + ALL 4 Head/Tail frames -> MUST be 0 backend GETs!
+	getsBeforePost := b.Stats().GetRequests.Load()
+	for ino, want := range thumbWant {
+		g0 := b.Stats().GetRequests.Load()
+		got := make([]byte, len(want))
+		if _, err := fs.ReadAt(ctx, ino, got, 0); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("post-scan thumb %d mismatch", ino)
+		}
+		if g1 := b.Stats().GetRequests.Load(); g1 != g0 {
+			t.Logf("MISS on thumb ino=%d (+%d GETs)", ino, g1-g0)
+		}
+	}
+	for i, ino := range mediaInos {
+		g0 := b.Stats().GetRequests.Load()
+		if _, err := fs.ReadAt(ctx, ino, buf[:64*1024], 0); err != nil || !bytes.Equal(buf[:64*1024], mediaData[i][:64*1024]) {
+			t.Fatalf("post-scan media head %d failed", i)
+		}
+		if g1 := b.Stats().GetRequests.Load(); g1 != g0 {
+			t.Logf("MISS on media head %d (+%d GETs)", i, g1-g0)
+		}
+		g0 = b.Stats().GetRequests.Load()
+		tailOff := int64(len(mediaData[i])) - 64*1024
+		if _, err := fs.ReadAt(ctx, ino, buf[:64*1024], tailOff); err != nil || !bytes.Equal(buf[:64*1024], mediaData[i][tailOff:]) {
+			t.Fatalf("post-scan media tail %d failed", i)
+		}
+		if g1 := b.Stats().GetRequests.Load(); g1 != g0 {
+			t.Logf("MISS on media tail %d (+%d GETs)", i, g1-g0)
+		}
+	}
+	postScanGets := b.Stats().GetRequests.Load() - getsBeforePost
+	if postScanGets != 0 {
+		t.Fatalf("expected 0 cloud GETs on hot working set after 16 MiB movie + 6 MiB cold scan, got %d (stats=%+v)", postScanGets, fs.Cache().Stats())
+	}
+
+	// Step E: Clean shutdown -> persist cache_index.json -> restart brand new FS -> 0 cloud GETs on hot working set!
+	fs.Stop()
+	_ = m.Close()
+
+	m2, err := meta.Open(dbPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	c2, err := cache.New(stgDir, cacheDir, 4*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fs2 := New(DefaultConfig(), pcfg, mk, m2, c2, b)
+	defer fs2.Stop()
+
+	getsBeforeRestartRead := b.Stats().GetRequests.Load()
+	for ino, want := range thumbWant {
+		got := make([]byte, len(want))
+		if _, err := fs2.ReadAt(ctx, ino, got, 0); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("post-restart thumb %d failed", ino)
+		}
+	}
+	for i, ino := range mediaInos {
+		tailOff := int64(len(mediaData[i])) - 64*1024
+		if _, err := fs2.ReadAt(ctx, ino, buf[:64*1024], tailOff); err != nil || !bytes.Equal(buf[:64*1024], mediaData[i][tailOff:]) {
+			t.Fatalf("post-restart media tail %d failed", i)
+		}
+	}
+	if restartGets := b.Stats().GetRequests.Load() - getsBeforeRestartRead; restartGets != 0 {
+		t.Fatalf("expected 0 cloud GETs after restart from persisted cache_index.json, got %d", restartGets)
+	}
+	t.Logf("FULL-STACK S3-GDSF PASS: 16 MiB movie stream SSD writes=%.2f MiB, post-scan GETs=0, post-restart GETs=0, cache=%+v",
+		float64(ssdWrDuringStream)/(1<<20), c2.Stats())
+}

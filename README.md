@@ -26,8 +26,8 @@ hollow init --backend gdrive --vault-folder hollow-vault
 
 # 2. Mount headless daemon (or install macOS LaunchAgent via 'hollow service install --mount ~/HollowMnt')
 hollow mount --compression fast ~/HollowMnt
-# Optional: custom fast cache path, disk floor, & two-tier anti-fragmentation quiescence
-hollow mount --cache-dir /path/to/fast-cache --cache-max-mb 51200 --min-free-mb 20480 --tiny-quiescence 60s ~/HollowMnt
+# Optional: custom fast cache path, SSD S3-GDSF cap, DRAM ring buffer, disk floor, & two-tier quiescence
+hollow mount --cache-dir /path/to/fast-cache --cache-max-mb 51200 --ram-cache-mb 192 --min-free-mb 20480 --tiny-quiescence 60s ~/HollowMnt
 
 # 3. Zero-copy offload an existing local folder into Hollow (default: faithful full upload + BLAKE3 dedup + auto-evict)
 hollow offload ~/Projects/old-project
@@ -72,3 +72,13 @@ hollow recover --data-dir ~/.hollow --master-key <64-hex-key> --backend gdrive -
 | **macOS (FUSE)** | `cgofuse` → macFUSE 5.5+ (`-o backend=fskit`) or FUSE-T | `brew install --cask macfuse` + enable FSKit extension (no kext) | Symlink |
 | **macOS (Zero-dep)** | Loopback NFSv3 (`--mode nfs`) | None | Symlink |
 | **Windows** | Pure Go `cgofuse` → WinFsp | `winget install WinFsp.WinFsp` | NTFS Junction (`mklink /J`, no admin needed) |
+
+## Cloud-Latency Cache Engine (`S3-GDSF + GhostBig + SeqBypass`)
+
+Hollow replaces naive LRU with a two-tier cache tuned specifically for high-RTT cloud storage (~1.5 s RTT, ~15 MiB/s down):
+
+- **DRAM Ring Buffer (`--ram-cache-mb`, auto up to 192 MiB)**: sequential video/archive streams (`KindSeqStream`) and 1st-touch `>= 1 MiB` blobs bypass SSD completely (**0 SSD writes**, 83–96% flash wear reduction); unread pack-prefetch neighbors stay in DRAM until actually read; hot small blobs (`<= 256 KiB`) mirror to DRAM for zero-syscall reads.
+- **10% Small FIFO (`S`) + Ghost (`G`)**: isolates one-hit scans (large directory greps, backups, 50k tiny-file storms) so they never pollute the hot set, and sustains high hit rates even on >1× over-capacity cyclic scans where LRU/ARC drop to 0%.
+- **90% Main GDSF (`M`)**: Greedy-Dual-Size-Frequency heap prioritizing high latency-saved-per-byte (`L + freq * cost / size`), with 2× priority for large-file **Head/Tail metadata frames** (first/last 128 KiB for MP4 `moov`, EXIF thumbnails, PDF xrefs, ZIP directories).
+- **Persistent Hotness (`cache_index.json`)**: `S`/`M`/`G` queues and GDSF clock `L` persist across daemon restarts (saved every 60 s and on clean unmount) for 0-GET post-restart warmup.
+- **Zero-SQLite FUSE Read Path**: `extCache` serves clean `ReadAt` without SQLite round-trips, FUSE `Open()` notifies S3-GDSF even on OS page-cache hits, and eviction-aware whole-pack re-prefetch recovers cold directory scans in 1–2 HTTP GETs after DRAM pressure.

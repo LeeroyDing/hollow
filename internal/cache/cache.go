@@ -1,37 +1,168 @@
 package cache
 
 import (
+	"container/heap"
 	"container/list"
+	"encoding/json"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zan/hollow/internal/crypto"
 )
 
-type lruEntry struct {
-	key  string // relative path under cacheDir
+// PutKind classifies an incoming clean cache object so the admission filter and
+// S3-GDSF evictor can treat high-RTT tiny files, media head/tail metadata frames,
+// and sequential streaming chunks according to their real cloud-latency cost.
+type PutKind uint8
+
+const (
+	KindNormal    PutKind = iota // standard small/medium blob or random frame
+	KindHeadTail                 // first/last 128 KiB of a large file (MP4 moov, EXIF, PDF xref, ZIP dir)
+	KindSeqStream                // sequential streaming chunk (4 MiB movie/archive stream -> DRAM ring bypass)
+	KindWriteBack                // freshly uploaded local file retained via KeepInCache
+	KindPrefetch                 // speculatively unpacked neighbor blob from a whole-pack pull (does not enter Ghost unless actually read!)
+)
+
+// Calibrated to high-RTT cloud storage (Google Drive: ~1.5s RTT, ~15 MiB/s downlink).
+const (
+	cloudAlphaSec         = 1.50
+	cloudBetaSecPerByte   = 0.065 / (1024 * 1024)
+	bigAdmissionThreshold = 1024 * 1024 // >= 1 MiB blobs use Ghost-First + DRAM admission on 1st touch
+	ramMirrorMaxBytes     = 256 * 1024  // small blobs/frames <= 256 KiB mirror into hot RAM tier
+	defaultMaxRAMBytes    = 192 * 1024 * 1024
+)
+
+type CacheStats struct {
+	Policy        string `json:"policy"`
+	SSDBytes      int64  `json:"ssd_bytes"`
+	SSDMaxBytes   int64  `json:"ssd_max_bytes"`
+	RAMBytes      int64  `json:"ram_bytes"`
+	RAMMaxBytes   int64  `json:"ram_max_bytes"`
+	SmallBytes    int64  `json:"small_bytes"`
+	MainBytes     int64  `json:"main_bytes"`
+	GhostBytes    int64  `json:"ghost_bytes"`
+	SmallCount    int    `json:"small_count"`
+	MainCount     int    `json:"main_count"`
+	GhostCount    int    `json:"ghost_count"`
+	RAMCount      int    `json:"ram_count"`
+	RAMHits       int64  `json:"ram_hits"`
+	SSDHits       int64  `json:"ssd_hits"`
+	SmallEvicts   int64  `json:"small_evicts"`
+	MainEvicts    int64  `json:"main_evicts"`
+	GhostPromotes int64  `json:"ghost_promotes"`
+	SeqBypasses   int64  `json:"seq_bypasses"`
+	SSDWriteBytes int64  `json:"ssd_write_bytes"`
+}
+
+type smallEntry struct {
+	key         string
+	size        int64
+	cost        float64
+	freq        int
+	speculative bool // true for unread KindPrefetch neighbors -> never pushed to Ghost if evicted unread
+}
+
+type ghostEntry struct {
+	key  string
 	size int64
 }
 
-// Store manages local staging (dirty, never evicted) and clean read cache (blobs + frames, LRU evicted).
+type ramEntry struct {
+	key         string
+	data        []byte
+	bypassed    bool // true for 1st-touch sequential/large DRAM-only entries (never promote to SSD during 1st linear pass)
+	specPrefetch bool // true for unread KindPrefetch neighbors held in DRAM until actually read by user!
+}
+
+type gdsfItem struct {
+	key   string
+	size  int64
+	freq  float64
+	cost  float64
+	prio  float64
+	index int
+}
+
+type gdsfHeap []*gdsfItem
+
+func (h gdsfHeap) Len() int           { return len(h) }
+func (h gdsfHeap) Less(i, j int) bool { return h[i].prio < h[j].prio }
+func (h gdsfHeap) Swap(i, j int) {
+	h[i], h[j] = h[j], h[i]
+	h[i].index = i
+	h[j].index = j
+}
+func (h *gdsfHeap) Push(x any) {
+	it := x.(*gdsfItem)
+	it.index = len(*h)
+	*h = append(*h, it)
+}
+func (h *gdsfHeap) Pop() any {
+	old := *h
+	n := len(old)
+	it := old[n-1]
+	old[n-1] = nil
+	it.index = -1
+	*h = old[:n-1]
+	return it
+}
+
+// Store manages local staging (dirty, never evicted) and clean read cache
+// using Hollow S3-GDSF + Ghost-First Big Admission + DRAM Ring Bypass:
+//   - DRAM Ring Buffer: holds sequential streaming chunks (0 SSD writes!) and hot small blobs/frames (0 syscalls!).
+//   - Small FIFO (S, 10% SSD): probation filter that blocks one-hit wonders and scan storms (even 50k tiny-file greps).
+//   - Main GDSF Pool (M, 90% SSD): ranks hot resident objects by L + (freq * cloudLatency(o)) / size(o).
+//   - Ghost Queue (G, metadata-only): remembers evicted keys from S and DRAM-bypassed large blobs so reused objects promote to M.
 type Store struct {
 	stagingDir   string
 	cacheDir     string
 	maxBytes     int64
+	smallCap     int64
+	ghostCap     int64
+	ramCap       int64
 	minFreeBytes int64
 	isPinned     func(blobHash string) bool
 
-	mu             sync.Mutex
-	curBytes       int64
-	lru            *list.List
-	entries        map[string]*list.Element
+	mu sync.Mutex
+	// SSD S3-GDSF state
+	small  *list.List
+	mSmall map[string]*list.Element
+	smallB int64
+
+	mainH gdsfHeap
+	mMain map[string]*gdsfItem
+	mainB int64
+	L     float64
+
+	ghost  *list.List
+	mGhost map[string]*list.Element
+	ghostB int64
+
+	// Hot RAM + Sequential Stream Ring Buffer
+	dram  *list.List
+	mDram map[string]*list.Element
+	dramB int64
+
+	indexDirty     bool
 	lastFreeCheck  time.Time
 	cachedFreeByte int64
+
+	// Telemetry
+	ramHits       atomic.Int64
+	ssdHits       atomic.Int64
+	smallEvicts   atomic.Int64
+	mainEvicts    atomic.Int64
+	ghostPromotes atomic.Int64
+	seqBypasses   atomic.Int64
+	ssdWriteBytes atomic.Int64
+	evictedBytes  atomic.Int64
 }
 
 func New(stagingDir, cacheDir string, maxBytes int64) (*Store, error) {
@@ -47,18 +178,58 @@ func New(stagingDir, cacheDir string, maxBytes int64) (*Store, error) {
 	if maxBytes <= 0 {
 		maxBytes = 20 * 1024 * 1024 * 1024 // 20 GiB default
 	}
+	ramCap := maxBytes / 4
+	if ramCap > defaultMaxRAMBytes {
+		ramCap = defaultMaxRAMBytes
+	}
 	s := &Store{
 		stagingDir: stagingDir,
 		cacheDir:   cacheDir,
 		maxBytes:   maxBytes,
-		lru:        list.New(),
-		entries:    make(map[string]*list.Element),
+		smallCap:   max(int64(1), maxBytes/10),
+		ghostCap:   max(int64(1), maxBytes*2),
+		ramCap:     ramCap,
+		small:      list.New(),
+		mSmall:     make(map[string]*list.Element),
+		mMain:      make(map[string]*gdsfItem),
+		ghost:      list.New(),
+		mGhost:     make(map[string]*list.Element),
+		dram:       list.New(),
+		mDram:      make(map[string]*list.Element),
 	}
-	_ = s.scanExisting()
+	_ = s.loadAndScanExisting()
 	return s, nil
 }
 
-// SetPinChecker installs a callback that protects pinned blob hashes from LRU eviction.
+// SetRAMCap overrides the in-memory hot/sequential ring buffer capacity (0 disables RAM caching).
+func (s *Store) SetRAMCap(ramBytes int64) {
+	if ramBytes < 0 {
+		ramBytes = 0
+	}
+	s.mu.Lock()
+	s.ramCap = ramBytes
+	s.trimDRAMLocked()
+	s.mu.Unlock()
+}
+
+func (s *Store) RAMCap() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.ramCap
+}
+
+func (s *Store) MaxBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.maxBytes
+}
+
+// EvictedBytes returns the monotonic count of bytes evicted from DRAM or SSD caches.
+func (s *Store) EvictedBytes() int64 {
+	return s.evictedBytes.Load()
+}
+
+// SetPinChecker installs a callback that protects pinned blob hashes from eviction.
 func (s *Store) SetPinChecker(fn func(blobHash string) bool) {
 	s.mu.Lock()
 	s.isPinned = fn
@@ -126,11 +297,94 @@ func (s *Store) PruneStagingParents(dir string) {
 	}
 }
 
-func (s *Store) scanExisting() error {
+func cloudCost(size int64, kind PutKind) float64 {
+	c := cloudAlphaSec + float64(size)*cloudBetaSecPerByte
+	if kind == KindHeadTail {
+		c *= 2.0
+	}
+	return c
+}
+
+type persistedIndex struct {
+	Version int             `json:"version"`
+	L       float64         `json:"L"`
+	Small   []persistedItem `json:"small"`
+	Main    []persistedItem `json:"main"`
+	Ghost   []persistedItem `json:"ghost"`
+}
+
+type persistedItem struct {
+	Key  string  `json:"k"`
+	Size int64   `json:"s"`
+	Cost float64 `json:"c,omitempty"`
+	Freq float64 `json:"f,omitempty"`
+}
+
+func (s *Store) indexPath() string {
+	return filepath.Join(s.cacheDir, "cache_index.json")
+}
+
+// SaveIndex atomically persists S3-GDSF queue hotness and Ghost history across daemon restarts.
+func (s *Store) SaveIndex() error {
+	s.mu.Lock()
+	if !s.indexDirty {
+		s.mu.Unlock()
+		return nil
+	}
+	idx := persistedIndex{
+		Version: 1,
+		L:       s.L,
+		Small:   make([]persistedItem, 0, s.small.Len()),
+		Main:    make([]persistedItem, 0, len(s.mainH)),
+		Ghost:   make([]persistedItem, 0, s.ghost.Len()),
+	}
+	// Save oldest-to-newest so PushFront on reload restores exact FIFO order.
+	for el := s.small.Back(); el != nil; el = el.Prev() {
+		it := el.Value.(*smallEntry)
+		idx.Small = append(idx.Small, persistedItem{Key: it.key, Size: it.size, Cost: it.cost, Freq: float64(it.freq)})
+	}
+	for _, it := range s.mainH {
+		idx.Main = append(idx.Main, persistedItem{Key: it.key, Size: it.size, Cost: it.cost, Freq: it.freq})
+	}
+	for el := s.ghost.Back(); el != nil; el = el.Prev() {
+		it := el.Value.(*ghostEntry)
+		idx.Ghost = append(idx.Ghost, persistedItem{Key: it.key, Size: it.size})
+	}
+	s.indexDirty = false
+	s.mu.Unlock()
+
+	raw, err := json.Marshal(idx)
+	if err != nil {
+		return err
+	}
+	f, err := os.CreateTemp(s.cacheDir, ".tmp_idx_*")
+	if err != nil {
+		return err
+	}
+	tmp := f.Name()
+	_, werr := f.Write(raw)
+	cerr := f.Close()
+	if werr != nil || cerr != nil {
+		_ = os.Remove(tmp)
+		if werr != nil {
+			return werr
+		}
+		return cerr
+	}
+	return os.Rename(tmp, s.indexPath())
+}
+
+func (s *Store) loadAndScanExisting() error {
+	type diskFile struct {
+		rel   string
+		size  int64
+		mtime int64
+	}
+	onDisk := make(map[string]diskFile)
 	for _, sub := range []string{"blobs", "frames"} {
 		base := filepath.Join(s.cacheDir, sub)
 		_ = filepath.WalkDir(base, func(p string, d os.DirEntry, err error) error {
-			if err != nil || d.IsDir() {
+			if err != nil || d.IsDir() || strings.HasPrefix(d.Name(), ".tmp_") {
 				return nil
 			}
 			fi, err := d.Info()
@@ -141,10 +395,68 @@ func (s *Store) scanExisting() error {
 			if err != nil {
 				return nil
 			}
-			s.trackLocked(rel, fi.Size())
+			onDisk[rel] = diskFile{rel: rel, size: fi.Size(), mtime: fi.ModTime().UnixNano()}
 			return nil
 		})
 	}
+
+	seen := make(map[string]bool, len(onDisk))
+	if raw, err := os.ReadFile(s.indexPath()); err == nil {
+		var idx persistedIndex
+		if json.Unmarshal(raw, &idx) == nil && idx.Version == 1 {
+			s.L = idx.L
+			for _, it := range idx.Main {
+				df, ok := onDisk[it.Key]
+				if !ok || seen[it.Key] {
+					continue
+				}
+				cost := it.Cost
+				if cost <= 0 {
+					cost = cloudCost(df.size, KindNormal)
+				}
+				freq := it.Freq
+				if freq < 1 {
+					freq = 1
+				}
+				s.insertMainLocked(it.Key, df.size, cost, freq)
+				seen[it.Key] = true
+			}
+			for _, it := range idx.Small {
+				df, ok := onDisk[it.Key]
+				if !ok || seen[it.Key] {
+					continue
+				}
+				cost := it.Cost
+				if cost <= 0 {
+					cost = cloudCost(df.size, KindNormal)
+				}
+				el := s.small.PushFront(&smallEntry{key: it.Key, size: df.size, cost: cost, freq: int(it.Freq)})
+				s.mSmall[it.Key] = el
+				s.smallB += df.size
+				seen[it.Key] = true
+			}
+			for _, it := range idx.Ghost {
+				if !seen[it.Key] {
+					s.pushGhostLocked(it.Key, it.Size)
+				}
+			}
+		}
+	}
+
+	// Reconcile any untracked files on disk (e.g. after kill -9) sorted oldest -> newest by ModTime.
+	var extras []diskFile
+	for rel, df := range onDisk {
+		if !seen[rel] {
+			extras = append(extras, df)
+		}
+	}
+	sort.Slice(extras, func(i, j int) bool { return extras[i].mtime < extras[j].mtime })
+	for _, df := range extras {
+		el := s.small.PushFront(&smallEntry{key: df.rel, size: df.size, cost: cloudCost(df.size, KindNormal), freq: 0})
+		s.mSmall[df.rel] = el
+		s.smallB += df.size
+	}
+	s.evictSSDLocked()
 	return nil
 }
 
@@ -164,39 +476,133 @@ func (s *Store) frameRel(hash string, frameIdx uint64) string {
 	return filepath.Join("frames", shard, fmt.Sprintf("%s.%d", hash, frameIdx))
 }
 
+// HasBlob returns true if hash is currently resident in RAM ring or SSD cache (O(1), zero syscalls).
 func (s *Store) HasBlob(hash string) bool {
-	p := filepath.Join(s.cacheDir, s.blobRel(hash))
-	_, err := os.Stat(p)
-	return err == nil
+	rel := s.blobRel(hash)
+	s.mu.Lock()
+	_, ok := s.mDram[rel]
+	if !ok {
+		_, ok = s.mMain[rel]
+	}
+	if !ok {
+		_, ok = s.mSmall[rel]
+	}
+	s.mu.Unlock()
+	return ok
 }
 
-// ReadBlob reads [off, off+len(dest)) from a fully cached blob. Returns (n, true, nil) on hit.
+// HasBlobOrRefreshDRAM returns true if hash is resident in DRAM or SSD, and moves DRAM-only entries
+// to the MRU front so unpacking sibling blobs from the same pack cannot evict already-resident siblings.
+func (s *Store) HasBlobOrRefreshDRAM(hash string) bool {
+	rel := s.blobRel(hash)
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	if el, ok := s.mDram[rel]; ok {
+		s.dram.MoveToFront(el)
+		return true
+	}
+	if _, ok := s.mMain[rel]; ok {
+		return true
+	}
+	if _, ok := s.mSmall[rel]; ok {
+		return true
+	}
+	return false
+}
+
+// ReadBlob reads [off, off+len(dest)) from RAM ring or SSD cache. Returns (n, true, nil) on hit.
 func (s *Store) ReadBlob(hash string, off int64, dest []byte) (int, bool, error) {
 	rel := s.blobRel(hash)
+
+	s.mu.Lock()
+	// 1. Check hot/sequential DRAM ring first (zero syscalls!).
+	if el, ok := s.mDram[rel]; ok {
+		s.dram.MoveToFront(el)
+		re := el.Value.(*ramEntry)
+		data := re.data
+		_, onSSD := s.touchSSDIfPresentLocked(rel)
+		var promoteData []byte
+		promoteToMain := false
+		if !onSSD && !re.bypassed {
+			if re.specPrefetch {
+				// First actual user read of a speculatively prefetched neighbor in DRAM!
+				// Now admit ONLY the blobs the user actually reads to SSD (Main if in Ghost, else Small)!
+				re.specPrefetch = false
+				promoteData = data
+				if gel, inG := s.mGhost[rel]; inG {
+					git := gel.Value.(*ghostEntry)
+					s.ghost.Remove(gel)
+					delete(s.mGhost, git.key)
+					s.ghostB -= git.size
+					s.ghostPromotes.Add(1)
+					promoteToMain = true
+				}
+			} else if gel, inG := s.mGhost[rel]; inG {
+				// Small hot item evicted from SSD Small to Ghost while still mirrored in DRAM ->
+				// promote straight from DRAM into SSD Main so future streams cannot evict it!
+				git := gel.Value.(*ghostEntry)
+				s.ghost.Remove(gel)
+				delete(s.mGhost, git.key)
+				s.ghostB -= git.size
+				s.ghostPromotes.Add(1)
+				promoteData = data
+				promoteToMain = true
+			}
+		}
+		s.mu.Unlock()
+		s.ramHits.Add(1)
+		if promoteData != nil {
+			_ = s.admitDRAMToSSD(rel, promoteData, promoteToMain)
+		}
+		if off >= int64(len(data)) {
+			return 0, true, io.EOF
+		}
+		return copy(dest, data[off:]), true, nil
+	}
+	// 2. Check SSD S3-GDSF index (avoids ENOENT open syscalls on cold misses!).
+	entrySize, onSSD := s.touchSSDIfPresentLocked(rel)
+	s.mu.Unlock()
+	if !onSSD {
+		return 0, false, nil
+	}
+
 	p := filepath.Join(s.cacheDir, rel)
 	f, err := os.Open(p)
 	if err != nil {
 		if os.IsNotExist(err) {
+			s.removeFromSSDIndex(rel)
 			return 0, false, nil
 		}
 		return 0, false, err
 	}
-	defer f.Close()
 	n, err := f.ReadAt(dest, off)
+	_ = f.Close()
 	if err != nil && err != io.EOF {
 		return 0, false, err
 	}
-	s.touch(rel)
+	s.ssdHits.Add(1)
+
+	// Mirror small hot blobs read in full into DRAM so repeated hits skip even SSD pread!
+	if off == 0 && int64(n) == entrySize && entrySize > 0 && entrySize <= ramMirrorMaxBytes {
+		cp := append([]byte(nil), dest[:n]...)
+		s.mu.Lock()
+		s.putDRAMLocked(rel, cp)
+		s.mu.Unlock()
+	}
 	return n, true, nil
 }
 
-// PutBlob atomically stores a full decrypted blob in the clean cache.
+// PutBlob stores a full decrypted blob using KindNormal admission policy.
 func (s *Store) PutBlob(hash string, data []byte) error {
-	rel := s.blobRel(hash)
-	return s.putAtomic(rel, data)
+	return s.PutBlobWithKind(hash, data, KindNormal)
 }
 
-// ReadFrames tries to satisfy [off, off+len(dest)) purely from cached 64 KiB frames.
+// PutBlobWithKind stores a full decrypted blob according to its Hollow S3-GDSF admission class.
+func (s *Store) PutBlobWithKind(hash string, data []byte, kind PutKind) error {
+	return s.putEntry(s.blobRel(hash), hash, data, kind)
+}
+
+// ReadFrames tries to satisfy [off, off+len(dest)) purely from cached 64 KiB frames (RAM or SSD).
 func (s *Store) ReadFrames(hash string, off int64, dest []byte) (int, bool, error) {
 	if len(dest) == 0 {
 		return 0, true, nil
@@ -207,15 +613,39 @@ func (s *Store) ReadFrames(hash string, off int64, dest []byte) (int, bool, erro
 	curOff := off
 	for fidx := sf; fidx <= ef; fidx++ {
 		rel := s.frameRel(hash, fidx)
-		p := filepath.Join(s.cacheDir, rel)
-		b, err := os.ReadFile(p)
-		if err != nil {
-			if os.IsNotExist(err) {
+		var b []byte
+
+		s.mu.Lock()
+		if el, ok := s.mDram[rel]; ok {
+			s.dram.MoveToFront(el)
+			b = el.Value.(*ramEntry).data
+			s.touchSSDIfPresentLocked(rel)
+			s.mu.Unlock()
+			s.ramHits.Add(1)
+		} else {
+			_, onSSD := s.touchSSDIfPresentLocked(rel)
+			s.mu.Unlock()
+			if !onSSD {
 				return 0, false, nil
 			}
-			return 0, false, err
+			var err error
+			b, err = os.ReadFile(filepath.Join(s.cacheDir, rel))
+			if err != nil {
+				if os.IsNotExist(err) {
+					s.removeFromSSDIndex(rel)
+					return 0, false, nil
+				}
+				return 0, false, err
+			}
+			s.ssdHits.Add(1)
+			// Mirror hot 64 KiB frame into DRAM!
+			if int64(len(b)) <= ramMirrorMaxBytes {
+				s.mu.Lock()
+				s.putDRAMLocked(rel, b)
+				s.mu.Unlock()
+			}
 		}
-		s.touch(rel)
+
 		inFrameOff := int(curOff - int64(fidx)*crypto.FramePlainSize)
 		if inFrameOff >= len(b) {
 			break
@@ -230,15 +660,21 @@ func (s *Store) ReadFrames(hash string, off int64, dest []byte) (int, bool, erro
 	return written, true, nil
 }
 
-// PutFrames stores one or more consecutive decrypted 64 KiB frames starting at startFrame.
+// PutFrames stores one or more consecutive decrypted 64 KiB frames using KindNormal.
 func (s *Store) PutFrames(hash string, startFrame uint64, plain []byte) error {
+	return s.PutFramesWithKind(hash, startFrame, plain, KindNormal)
+}
+
+// PutFramesWithKind stores consecutive decrypted 64 KiB frames with an explicit PutKind
+// (e.g. KindHeadTail for frame 0 / tail frame of large media/documents).
+func (s *Store) PutFramesWithKind(hash string, startFrame uint64, plain []byte, kind PutKind) error {
 	idx := startFrame
 	for pos := 0; pos < len(plain); pos += crypto.FramePlainSize {
 		end := pos + crypto.FramePlainSize
 		if end > len(plain) {
 			end = len(plain)
 		}
-		if err := s.putAtomic(s.frameRel(hash, idx), plain[pos:end]); err != nil {
+		if err := s.putEntry(s.frameRel(hash, idx), hash, plain[pos:end], kind); err != nil {
 			return err
 		}
 		idx++
@@ -246,28 +682,55 @@ func (s *Store) PutFrames(hash string, startFrame uint64, plain []byte) error {
 	return nil
 }
 
-// EvictBlob removes cached blob and any cached frames for hash.
+// EvictBlob removes cached blob and any cached frames for hash from RAM, SSD, and Ghost.
 func (s *Store) EvictBlob(hash string) int64 {
 	var freed int64
 	rel := s.blobRel(hash)
 	freed += s.removeRel(rel)
 
-	// Remove any frames for this hash in its shard dir.
+	// Remove any frames for this hash in RAM or on disk.
 	shard := "00"
 	if len(hash) >= 2 {
 		shard = hash[:2]
 	}
+	prefix := filepath.Join("frames", shard, hash+".")
+	s.mu.Lock()
+	var frameRels []string
+	for k := range s.mDram {
+		if strings.HasPrefix(k, prefix) {
+			frameRels = append(frameRels, k)
+		}
+	}
+	for k := range s.mSmall {
+		if strings.HasPrefix(k, prefix) {
+			frameRels = append(frameRels, k)
+		}
+	}
+	for k := range s.mMain {
+		if strings.HasPrefix(k, prefix) {
+			frameRels = append(frameRels, k)
+		}
+	}
+	s.mu.Unlock()
+
+	seen := make(map[string]bool, len(frameRels))
+	for _, r := range frameRels {
+		if !seen[r] {
+			seen[r] = true
+			freed += s.removeRel(r)
+		}
+	}
 	dir := filepath.Join(s.cacheDir, "frames", shard)
 	matches, _ := filepath.Glob(filepath.Join(dir, hash+".*"))
 	for _, m := range matches {
-		if r, err := filepath.Rel(s.cacheDir, m); err == nil {
+		if r, err := filepath.Rel(s.cacheDir, m); err == nil && !seen[r] {
 			freed += s.removeRel(r)
 		}
 	}
 	return freed
 }
 
-// ClearCleanCache removes all clean cached blobs and frames (never touches staging).
+// ClearCleanCache removes all clean cached blobs and frames from RAM, SSD, Ghost, and disk (never touches staging).
 func (s *Store) ClearCleanCache() error {
 	s.mu.Lock()
 	defer s.mu.Unlock()
@@ -278,30 +741,245 @@ func (s *Store) ClearCleanCache() error {
 			return err
 		}
 	}
-	s.lru.Init()
-	s.entries = make(map[string]*list.Element)
-	s.curBytes = 0
+	_ = os.Remove(s.indexPath())
+	s.small.Init()
+	s.mSmall = make(map[string]*list.Element)
+	s.smallB = 0
+	s.mainH = nil
+	s.mMain = make(map[string]*gdsfItem)
+	s.mainB = 0
+	s.L = 0
+	s.ghost.Init()
+	s.mGhost = make(map[string]*list.Element)
+	s.ghostB = 0
+	s.dram.Init()
+	s.mDram = make(map[string]*list.Element)
+	s.dramB = 0
+	s.indexDirty = false
 	return nil
 }
 
+// CacheBytes returns total clean cache bytes currently held on SSD + RAM.
 func (s *Store) CacheBytes() int64 {
 	s.mu.Lock()
 	defer s.mu.Unlock()
-	return s.curBytes
+	return s.smallB + s.mainB + s.dramB
 }
 
-func (s *Store) putAtomic(rel string, data []byte) error {
+func (s *Store) Stats() CacheStats {
+	s.mu.Lock()
+	st := CacheStats{
+		Policy:        "s3-gdsf+ghostbig+seqbypass",
+		SSDBytes:      s.smallB + s.mainB,
+		SSDMaxBytes:   s.maxBytes,
+		RAMBytes:      s.dramB,
+		RAMMaxBytes:   s.ramCap,
+		SmallBytes:    s.smallB,
+		MainBytes:     s.mainB,
+		GhostBytes:    s.ghostB,
+		SmallCount:    s.small.Len(),
+		MainCount:     len(s.mainH),
+		GhostCount:    s.ghost.Len(),
+		RAMCount:      s.dram.Len(),
+		RAMHits:       s.ramHits.Load(),
+		SSDHits:       s.ssdHits.Load(),
+		SmallEvicts:   s.smallEvicts.Load(),
+		MainEvicts:    s.mainEvicts.Load(),
+		GhostPromotes: s.ghostPromotes.Load(),
+		SeqBypasses:   s.seqBypasses.Load(),
+		SSDWriteBytes: s.ssdWriteBytes.Load(),
+	}
+	s.mu.Unlock()
+	return st
+}
+
+func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
+	sz := int64(len(data))
+
+	s.mu.Lock()
+	pinned := s.isPinned != nil && s.isPinned(hash)
+
+	// Already on SSD -> just refresh hotness (and RAM mirror if small).
+	if _, exists := s.mMain[rel]; exists {
+		s.touchSSDIfPresentLocked(rel)
+		if sz <= ramMirrorMaxBytes {
+			s.putDRAMLocked(rel, append([]byte(nil), data...))
+		}
+		s.mu.Unlock()
+		return nil
+	}
+	if _, exists := s.mSmall[rel]; exists {
+		s.touchSSDIfPresentLocked(rel)
+		if sz <= ramMirrorMaxBytes {
+			s.putDRAMLocked(rel, append([]byte(nil), data...))
+		}
+		s.mu.Unlock()
+		return nil
+	}
+
+	// Already sitting in DRAM as a bypassed streaming/large blob (e.g. concurrent single-blob + whole-pack fetch):
+	// refresh its DRAM position and return without falsely treating its fresh Ghost entry as a 2nd-touch promotion!
+	if el, inDRAM := s.mDram[rel]; inDRAM {
+		re := el.Value.(*ramEntry)
+		if re.bypassed && (kind == KindSeqStream || sz >= bigAdmissionThreshold) && !pinned {
+			s.dram.MoveToFront(el)
+			s.mu.Unlock()
+			return nil
+		}
+	}
+
+	inGhost := false
+	if kind != KindPrefetch {
+		if gel, ok := s.mGhost[rel]; ok {
+			inGhost = true
+			git := gel.Value.(*ghostEntry)
+			s.ghost.Remove(gel)
+			delete(s.mGhost, git.key)
+			s.ghostB -= git.size
+			s.ghostPromotes.Add(1)
+		}
+	}
+
+	// Admission Filter 1: Speculatively unpacked pack neighbors (KindPrefetch) live in DRAM FIRST
+	// with ZERO SSD writes until the user actually reads them (prevents unread neighbors in a 32 MiB pack
+	// from overflowing SSD Small and evicting genuinely hot files!).
+	if kind == KindPrefetch && !pinned && s.ramCap >= sz {
+		s.putDRAMEntryLocked(rel, append([]byte(nil), data...), false, true)
+		s.mu.Unlock()
+		return nil
+	}
+
+	// Admission Filter 2: Sequential streaming chunks OR >= 1 MiB blobs on 1st touch bypass SSD completely
+	// and live ONLY in the DRAM Ring Buffer + Ghost (0 SSD writes, 0 hot cache pollution!).
+	// On 2nd access (Ghost hit!) or if explicitly pinned, promote to SSD Main pool!
+	// If data doesn't fit in DRAM ring (e.g. --ram-cache-mb 0), fall back to SSD so callers still hit.
+	shouldBypassSSD := !pinned && !inGhost && (kind == KindSeqStream || sz >= bigAdmissionThreshold) && s.ramCap >= sz
+	if shouldBypassSSD {
+		s.putDRAMEntryLocked(rel, append([]byte(nil), data...), true, false)
+		s.pushGhostLocked(rel, sz)
+		s.indexDirty = true
+		s.mu.Unlock()
+		s.seqBypasses.Add(1)
+		return nil
+	}
+	s.mu.Unlock()
+
+	// Write atomically to SSD cache directory.
+	if err := s.writeFileAtomic(rel, data); err != nil {
+		return err
+	}
+	s.ssdWriteBytes.Add(sz)
+
+	cost := cloudCost(sz, kind)
+	s.mu.Lock()
+	// Recheck in case a concurrent goroutine inserted rel while we wrote to disk.
+	if _, ok := s.mMain[rel]; !ok {
+		if _, ok2 := s.mSmall[rel]; !ok2 {
+			if pinned || inGhost || kind == KindHeadTail {
+				initFreq := 2.0
+				if kind == KindHeadTail && !inGhost && !pinned {
+					initFreq = 1.5
+				}
+				s.insertMainLocked(rel, sz, cost, initFreq)
+			} else {
+				el := s.small.PushFront(&smallEntry{
+					key:         rel,
+					size:        sz,
+					cost:        cost,
+					freq:        0,
+					speculative: kind == KindPrefetch,
+				})
+				s.mSmall[rel] = el
+				s.smallB += sz
+			}
+		}
+	}
+	if sz <= ramMirrorMaxBytes {
+		s.putDRAMLocked(rel, append([]byte(nil), data...))
+	}
+	s.indexDirty = true
+	s.evictSSDLocked()
+	s.mu.Unlock()
+	return nil
+}
+
+// TouchBlob records a file-level open/access signal (e.g. when the OS kernel page cache serves
+// repeated reads without invoking FUSE Read) so hot files still promote from Small -> Main!
+func (s *Store) TouchBlob(hash string) {
+	rel := s.blobRel(hash)
+	s.mu.Lock()
+	_, onSSD := s.touchSSDIfPresentLocked(rel)
+	var promoteData []byte
+	promoteToMain := false
+	if !onSSD {
+		if el, ok := s.mDram[rel]; ok {
+			s.dram.MoveToFront(el)
+			re := el.Value.(*ramEntry)
+			if !re.bypassed {
+				if re.specPrefetch {
+					re.specPrefetch = false
+					promoteData = re.data
+					if gel, inG := s.mGhost[rel]; inG {
+						git := gel.Value.(*ghostEntry)
+						s.ghost.Remove(gel)
+						delete(s.mGhost, git.key)
+						s.ghostB -= git.size
+						s.ghostPromotes.Add(1)
+						promoteToMain = true
+					}
+				} else if gel, inG := s.mGhost[rel]; inG {
+					git := gel.Value.(*ghostEntry)
+					s.ghost.Remove(gel)
+					delete(s.mGhost, git.key)
+					s.ghostB -= git.size
+					s.ghostPromotes.Add(1)
+					promoteData = re.data
+					promoteToMain = true
+				}
+			}
+		}
+	}
+	s.mu.Unlock()
+	if promoteData != nil {
+		_ = s.admitDRAMToSSD(rel, promoteData, promoteToMain)
+	}
+}
+
+func (s *Store) admitDRAMToSSD(rel string, data []byte, toMain bool) error {
+	if err := s.writeFileAtomic(rel, data); err != nil {
+		return err
+	}
+	sz := int64(len(data))
+	s.ssdWriteBytes.Add(sz)
+	cost := cloudCost(sz, KindNormal)
+	s.mu.Lock()
+	if _, ok := s.mMain[rel]; !ok {
+		if _, ok2 := s.mSmall[rel]; !ok2 {
+			if toMain {
+				s.insertMainLocked(rel, sz, cost, 2.0)
+			} else {
+				el := s.small.PushFront(&smallEntry{key: rel, size: sz, cost: cost, freq: 0})
+				s.mSmall[rel] = el
+				s.smallB += sz
+			}
+			s.indexDirty = true
+			s.evictSSDLocked()
+		}
+	}
+	s.mu.Unlock()
+	return nil
+}
+
+func (s *Store) writeFileAtomic(rel string, data []byte) error {
 	p := filepath.Join(s.cacheDir, rel)
 	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
 		return err
 	}
-	tmp := fmt.Sprintf("%s.tmp.%d", p, os.Getpid())
-	// Unique temp file to avoid collisions across goroutines.
 	f, err := os.CreateTemp(filepath.Dir(p), ".tmp_*")
 	if err != nil {
 		return err
 	}
-	tmp = f.Name()
+	tmp := f.Name()
 	_, werr := f.Write(data)
 	cerr := f.Close()
 	if werr != nil {
@@ -316,32 +994,112 @@ func (s *Store) putAtomic(rel string, data []byte) error {
 		_ = os.Remove(tmp)
 		return err
 	}
-	s.mu.Lock()
-	s.trackLocked(rel, int64(len(data)))
-	s.evictLocked()
-	s.mu.Unlock()
 	return nil
 }
 
-func (s *Store) touch(rel string) {
-	s.mu.Lock()
-	if el, ok := s.entries[rel]; ok {
-		s.lru.MoveToFront(el)
+func (s *Store) touchSSDIfPresentLocked(rel string) (size int64, present bool) {
+	if it, ok := s.mMain[rel]; ok {
+		it.freq++
+		it.prio = s.L + (it.freq*it.cost)/float64(max(int64(1), it.size))
+		heap.Fix(&s.mainH, it.index)
+		s.indexDirty = true
+		return it.size, true
 	}
-	s.mu.Unlock()
+	if el, ok := s.mSmall[rel]; ok {
+		it := el.Value.(*smallEntry)
+		if it.speculative {
+			// First real user read of a speculatively prefetched neighbor -> graduate to real 1-hit item!
+			it.speculative = false
+			s.indexDirty = true
+		} else if it.freq < 4 {
+			it.freq++
+			s.indexDirty = true
+		}
+		return it.size, true
+	}
+	return 0, false
 }
 
-func (s *Store) trackLocked(rel string, size int64) {
-	if el, ok := s.entries[rel]; ok {
-		e := el.Value.(*lruEntry)
-		s.curBytes += size - e.size
-		e.size = size
-		s.lru.MoveToFront(el)
+func (s *Store) insertMainLocked(key string, size int64, cost, freq float64) {
+	it := &gdsfItem{
+		key:  key,
+		size: size,
+		freq: freq,
+		cost: cost,
+		prio: s.L + (freq*cost)/float64(max(int64(1), size)),
+	}
+	heap.Push(&s.mainH, it)
+	s.mMain[key] = it
+	s.mainB += size
+}
+
+func (s *Store) pushGhostLocked(key string, size int64) {
+	if _, ok := s.mGhost[key]; ok {
 		return
 	}
-	el := s.lru.PushFront(&lruEntry{key: rel, size: size})
-	s.entries[rel] = el
-	s.curBytes += size
+	s.mGhost[key] = s.ghost.PushFront(&ghostEntry{key: key, size: size})
+	s.ghostB += size
+	for s.ghostB > s.ghostCap && s.ghost.Len() > 0 {
+		back := s.ghost.Back()
+		it := back.Value.(*ghostEntry)
+		s.ghost.Remove(back)
+		delete(s.mGhost, it.key)
+		s.ghostB -= it.size
+	}
+}
+
+func (s *Store) putDRAMLocked(key string, data []byte) {
+	s.putDRAMEntryLocked(key, data, false, false)
+}
+
+func (s *Store) putDRAMEntryLocked(key string, data []byte, bypassed, specPrefetch bool) {
+	if s.ramCap <= 0 || int64(len(data)) > s.ramCap {
+		return
+	}
+	if el, ok := s.mDram[key]; ok {
+		e := el.Value.(*ramEntry)
+		s.dramB += int64(len(data)) - int64(len(e.data))
+		e.data = data
+		e.bypassed = bypassed
+		e.specPrefetch = specPrefetch
+		s.dram.MoveToFront(el)
+		s.trimDRAMLocked()
+		return
+	}
+	el := s.dram.PushFront(&ramEntry{key: key, data: data, bypassed: bypassed, specPrefetch: specPrefetch})
+	s.mDram[key] = el
+	s.dramB += int64(len(data))
+	s.trimDRAMLocked()
+}
+
+func (s *Store) trimDRAMLocked() {
+	for s.dramB > s.ramCap && s.dram.Len() > 0 {
+		back := s.dram.Back()
+		e := back.Value.(*ramEntry)
+		s.dram.Remove(back)
+		delete(s.mDram, e.key)
+		n := int64(len(e.data))
+		s.dramB -= n
+		s.evictedBytes.Add(n)
+	}
+}
+
+func (s *Store) removeFromSSDIndex(rel string) {
+	s.mu.Lock()
+	if el, ok := s.mSmall[rel]; ok {
+		it := el.Value.(*smallEntry)
+		s.small.Remove(el)
+		delete(s.mSmall, rel)
+		s.smallB -= it.size
+		s.indexDirty = true
+	}
+	if it, ok := s.mMain[rel]; ok {
+		heap.Remove(&s.mainH, it.index)
+		delete(s.mMain, rel)
+		s.mainB -= it.size
+		s.indexDirty = true
+	}
+	s.mu.Unlock()
 }
 
 func (s *Store) removeRel(rel string) int64 {
@@ -351,12 +1109,36 @@ func (s *Store) removeRel(rel string) int64 {
 		freed = fi.Size()
 	}
 	_ = os.Remove(p)
+
 	s.mu.Lock()
-	if el, ok := s.entries[rel]; ok {
-		e := el.Value.(*lruEntry)
-		s.curBytes -= e.size
-		s.lru.Remove(el)
-		delete(s.entries, rel)
+	if el, ok := s.mDram[rel]; ok {
+		e := el.Value.(*ramEntry)
+		if freed == 0 {
+			freed = int64(len(e.data))
+		}
+		s.dram.Remove(el)
+		delete(s.mDram, rel)
+		s.dramB -= int64(len(e.data))
+	}
+	if el, ok := s.mSmall[rel]; ok {
+		it := el.Value.(*smallEntry)
+		s.small.Remove(el)
+		delete(s.mSmall, rel)
+		s.smallB -= it.size
+		s.indexDirty = true
+	}
+	if it, ok := s.mMain[rel]; ok {
+		heap.Remove(&s.mainH, it.index)
+		delete(s.mMain, rel)
+		s.mainB -= it.size
+		s.indexDirty = true
+	}
+	if el, ok := s.mGhost[rel]; ok {
+		git := el.Value.(*ghostEntry)
+		s.ghost.Remove(el)
+		delete(s.mGhost, rel)
+		s.ghostB -= git.size
+		s.indexDirty = true
 	}
 	s.mu.Unlock()
 	return freed
@@ -384,27 +1166,85 @@ func (s *Store) needsFreeSpaceLocked() bool {
 	return s.cachedFreeByte > 0 && s.cachedFreeByte < s.minFreeBytes
 }
 
-func (s *Store) evictLocked() {
+func (s *Store) evictSSDLocked() {
 	lowDisk := s.needsFreeSpaceLocked()
-	if s.curBytes <= s.maxBytes && !lowDisk {
-		return
-	}
-	// Walk from oldest (Back) towards newest, skipping pinned blobs.
-	for el := s.lru.Back(); el != nil && (s.curBytes > s.maxBytes || lowDisk); {
-		prev := el.Prev()
-		e := el.Value.(*lruEntry)
-		if s.isPinned != nil && s.isPinned(blobHashFromRel(e.key)) {
-			el = prev
-			continue
+	for (s.smallB+s.mainB > s.maxBytes || lowDisk) && (s.small.Len()+len(s.mainH)) > 0 {
+		var freed int64
+		if s.smallB >= s.smallCap && s.small.Len() > 0 {
+			freed = s.evictSmallOneLocked()
+		} else if len(s.mainH) > 0 {
+			freed = s.evictMainOneLocked()
+		} else if s.small.Len() > 0 {
+			freed = s.evictSmallOneLocked()
 		}
-		s.lru.Remove(el)
-		delete(s.entries, e.key)
-		s.curBytes -= e.size
-		_ = os.Remove(filepath.Join(s.cacheDir, e.key))
+		if freed == 0 {
+			// All remaining entries are pinned -> stop cleanly without spinning.
+			break
+		}
 		if lowDisk {
-			s.cachedFreeByte += e.size
+			s.cachedFreeByte += freed
 			lowDisk = s.cachedFreeByte < s.minFreeBytes
 		}
-		el = prev
 	}
+}
+
+func (s *Store) evictSmallOneLocked() int64 {
+	for s.small.Len() > 0 {
+		back := s.small.Back()
+		it := back.Value.(*smallEntry)
+		s.small.Remove(back)
+		delete(s.mSmall, it.key)
+		s.smallB -= it.size
+
+		pinned := s.isPinned != nil && s.isPinned(blobHashFromRel(it.key))
+		if it.freq > 0 || pinned {
+			// Accessed >= 2 times while in S (or pinned) -> promote to Main GDSF pool!
+			s.insertMainLocked(it.key, it.size, it.cost, float64(it.freq+1))
+			mainCap := s.maxBytes - s.smallCap
+			if s.mainB > mainCap {
+				return s.evictMainOneLocked()
+			}
+			continue
+		}
+
+		// One-hit wonder -> evict immediately to Ghost (only real user reads enter G, never unread prefetch neighbors!).
+		_ = os.Remove(filepath.Join(s.cacheDir, it.key))
+		if !it.speculative {
+			s.pushGhostLocked(it.key, it.size)
+		}
+		s.smallEvicts.Add(1)
+		s.evictedBytes.Add(it.size)
+		s.indexDirty = true
+		return it.size
+	}
+	// If every item in Small promoted to Main (leaving Small empty), fall back to Main so lowDisk can still free space.
+	if len(s.mainH) > 0 {
+		return s.evictMainOneLocked()
+	}
+	return 0
+}
+
+func (s *Store) evictMainOneLocked() int64 {
+	var skippedPinned []*gdsfItem
+	defer func() {
+		for _, p := range skippedPinned {
+			heap.Push(&s.mainH, p)
+		}
+	}()
+	for len(s.mainH) > 0 {
+		ev := heap.Pop(&s.mainH).(*gdsfItem)
+		if s.isPinned != nil && s.isPinned(blobHashFromRel(ev.key)) {
+			skippedPinned = append(skippedPinned, ev)
+			continue
+		}
+		s.L = ev.prio
+		delete(s.mMain, ev.key)
+		s.mainB -= ev.size
+		_ = os.Remove(filepath.Join(s.cacheDir, ev.key))
+		s.mainEvicts.Add(1)
+		s.evictedBytes.Add(ev.size)
+		s.indexDirty = true
+		return ev.size
+	}
+	return 0
 }

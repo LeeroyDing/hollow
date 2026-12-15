@@ -12,14 +12,16 @@ import (
 	"path/filepath"
 	"time"
 
+	"github.com/zan/hollow/internal/cache"
 	"github.com/zan/hollow/internal/meta"
 	"github.com/zan/hollow/internal/vfs"
 )
 
 type StatusResponse struct {
-	MountPoint       string          `json:"mount_point"`
-	CacheBytes       int64           `json:"cache_bytes"`
-	ActiveUploads    int64           `json:"active_uploads"`
+	MountPoint       string           `json:"mount_point"`
+	CacheBytes       int64            `json:"cache_bytes"`
+	Cache            cache.CacheStats `json:"cache"`
+	ActiveUploads    int64            `json:"active_uploads"`
 	Vault            meta.VaultStats `json:"vault"`
 	LocalHits        int64           `json:"local_hits"`
 	FrameFetches     int64           `json:"frame_fetches"`
@@ -171,6 +173,7 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	resp := StatusResponse{
 		MountPoint:       s.mountPoint,
 		CacheBytes:       s.hfs.Cache().CacheBytes(),
+		Cache:            s.hfs.Cache().Stats(),
 		ActiveUploads:    s.hfs.Packer().ActiveUploads(),
 		Vault:            *vs,
 		LocalHits:        s.hfs.Metrics.LocalHits.Load(),

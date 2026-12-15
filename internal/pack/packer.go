@@ -617,7 +617,7 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	}
 
 	for _, sb := range toCache {
-		_ = p.cache.PutBlob(sb.hash, sb.raw)
+		_ = p.cache.PutBlobWithKind(sb.hash, sb.raw, cache.KindWriteBack)
 	}
 
 	committed, err := p.meta.CommitPack(uploadedPack, newBlobs, fileCommits)
@@ -785,7 +785,7 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) error 
 				seenGlobal[hHex] = true
 			}
 			if keepLocal {
-				_ = p.cache.PutBlob(hHex, chunk)
+				_ = p.cache.PutBlobWithKind(hHex, chunk, cache.KindWriteBack)
 			}
 			extents = append(extents, meta.Extent{
 				FileOffset: fileOff,

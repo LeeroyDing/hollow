@@ -466,14 +466,13 @@ func (f *FS) PurgePath(ctx context.Context, relPath string, permanent bool) (rem
 
 func (f *FS) invalidateAllCaches() {
 	f.extMu.Lock()
-	f.extCache = make(map[int64][]meta.ExtentWithBlob)
+	f.extCache = make(map[int64]extCacheEntry)
 	f.extMu.Unlock()
 	f.packInfoMu.Lock()
 	f.packBlobs = make(map[string][]meta.Blob)
 	f.packInfoMu.Unlock()
 	f.hitMu.Lock()
 	f.packHits = make(map[string]*packHitRecord)
-	f.packCached = make(map[string]bool)
 	f.hitMu.Unlock()
 	f.refreshPinnedBlobs()
 }
@@ -704,6 +703,7 @@ func (f *FS) startMaintenance(ctx context.Context) {
 		ticker := time.NewTicker(15 * time.Second)
 		defer ticker.Stop()
 		lastAutoGC := time.Now()
+		lastIndexSave := time.Now()
 
 		for {
 			select {
@@ -730,6 +730,11 @@ func (f *FS) startMaintenance(ctx context.Context) {
 							log.Printf("auto-snapshot uploaded %s (%.1f KiB)", name, float64(encB)/1024)
 						}
 					}
+				}
+				// 1b. Periodically persist S3-GDSF cache index so hotness survives daemon restarts/crashes.
+				if time.Since(lastIndexSave) >= 60*time.Second {
+					lastIndexSave = time.Now()
+					_ = f.cache.SaveIndex()
 				}
 				// 2. Gear-1 Safe Auto-GC: reclaim 0%-live dead packs only (0 bandwidth!) after GracePeriod.
 				if f.cfg.AutoGCInterval > 0 && time.Since(lastAutoGC) >= f.cfg.AutoGCInterval && f.packer.ActiveUploads() == 0 {

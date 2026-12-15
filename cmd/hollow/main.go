@@ -246,7 +246,8 @@ func runMount(args []string) error {
 	fs := flag.NewFlagSet("mount", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault metadata & staging directory")
 	cacheDir := fs.String("cache-dir", "", "custom fast cache directory (defaults to <data-dir>/cache)")
-	cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB")
+	cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB (SSD S3-GDSF tier)")
+	ramCacheMB := fs.Int64("ram-cache-mb", -1, "in-memory hot/sequential ring buffer in MiB (-1 = auto up to 192 MiB; 0 = disabled)")
 	minFreeMB := fs.Int64("min-free-mb", 10240, "minimum free disk space floor in MiB before aggressively trimming clean cache")
 	mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 	volName := fs.String("volname", "Hollow", "volume label in Finder / Explorer")
@@ -294,6 +295,9 @@ func runMount(args []string) error {
 	c, err := cache.New(filepath.Join(*dataDir, "staging"), cDir, *cacheMaxMB*1024*1024)
 	if err != nil {
 		return err
+	}
+	if *ramCacheMB >= 0 {
+		c.SetRAMCap(*ramCacheMB * 1024 * 1024)
 	}
 	if *minFreeMB > 0 {
 		c.SetMinFreeBytes(*minFreeMB * 1024 * 1024)
@@ -417,8 +421,14 @@ func runStatus(args []string) error {
 	fmt.Printf("Packs:      %d packs (%.1f MiB), %d deduped blobs (%.1f MiB raw)\n",
 		st.Vault.PackCount, float64(st.Vault.PackBytes)/(1<<20),
 		st.Vault.BlobCount, float64(st.Vault.BlobRawBytes)/(1<<20))
-	fmt.Printf("LocalCache: %.1f MiB | ActiveUploads: %d | ActiveJobs: %d\n",
-		float64(st.CacheBytes)/(1<<20), st.ActiveUploads, st.ActiveJobs)
+	fmt.Printf("LocalCache: SSD=%.1f/%.0f MiB (S=%.1f M=%.1f G=%.1f) | RAM=%.1f/%.0f MiB | ActiveUploads=%d Jobs=%d\n",
+		float64(st.Cache.SSDBytes)/(1<<20), float64(st.Cache.SSDMaxBytes)/(1<<20),
+		float64(st.Cache.SmallBytes)/(1<<20), float64(st.Cache.MainBytes)/(1<<20), float64(st.Cache.GhostBytes)/(1<<20),
+		float64(st.Cache.RAMBytes)/(1<<20), float64(st.Cache.RAMMaxBytes)/(1<<20),
+		st.ActiveUploads, st.ActiveJobs)
+	fmt.Printf("CacheStats: policy=%s ram_hits=%d ssd_hits=%d seq_bypass=%d ghost_promotes=%d ssd_written=%.1f MiB\n",
+		st.Cache.Policy, st.Cache.RAMHits, st.Cache.SSDHits, st.Cache.SeqBypasses, st.Cache.GhostPromotes,
+		float64(st.Cache.SSDWriteBytes)/(1<<20))
 	fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d\n",
 		st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches)
 	fmt.Printf("Backend:    GETs=%d (%.1f MiB) | PUTs=%d (%.1f MiB) | retries=%d\n",
