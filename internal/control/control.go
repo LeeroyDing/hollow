@@ -1,0 +1,402 @@
+package control
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"os"
+	"path/filepath"
+	"time"
+
+	"github.com/zan/hollow/internal/meta"
+	"github.com/zan/hollow/internal/vfs"
+)
+
+type StatusResponse struct {
+	MountPoint       string          `json:"mount_point"`
+	CacheBytes       int64           `json:"cache_bytes"`
+	ActiveUploads    int64           `json:"active_uploads"`
+	Vault            meta.VaultStats `json:"vault"`
+	LocalHits        int64           `json:"local_hits"`
+	FrameFetches     int64           `json:"frame_fetches"`
+	BlobFetches      int64           `json:"blob_fetches"`
+	WholePackFetches int64           `json:"whole_pack_fetches"`
+	BackendGets      int64           `json:"backend_gets"`
+	BackendGetBytes  int64           `json:"backend_get_bytes"`
+	BackendPuts      int64           `json:"backend_puts"`
+	BackendPutBytes  int64           `json:"backend_put_bytes"`
+	BackendRetries   int64           `json:"backend_retries"`
+	SnapshotCount    int             `json:"snapshot_count"`
+	GCDeadPacks      int             `json:"gc_dead_packs"`
+	GCSparsePacks    int             `json:"gc_sparse_packs"`
+	GCReclaimBytes   int64           `json:"gc_reclaimable_bytes"`
+}
+
+type GCReq struct {
+	DryRun           bool    `json:"dry_run"`
+	MinLiveRatio     float64 `json:"min_live_ratio"`
+	Permanent        bool    `json:"permanent"`
+	AllowRepack      bool    `json:"allow_repack"`
+	ScanCloudOrphans bool    `json:"scan_cloud_orphans"`
+}
+
+type PurgeReq struct {
+	Path      string `json:"path"`
+	Permanent bool   `json:"permanent"`
+}
+
+type PurgeResp struct {
+	RemovedNodes int           `json:"removed_nodes"`
+	GC           *vfs.GCReport `json:"gc"`
+}
+
+type SnapReq struct {
+	Name string `json:"name"`
+	Note string `json:"note,omitempty"`
+}
+
+type PathReq struct {
+	Path      string `json:"path"`
+	VaultPath string `json:"vault_path,omitempty"`
+	Pinned    bool   `json:"pinned,omitempty"`
+	Hydrate   bool   `json:"hydrate,omitempty"`
+}
+
+type SnapshotResp struct {
+	Name     string `json:"name"`
+	RemoteID string `json:"remote_id"`
+	RawBytes int64  `json:"raw_bytes"`
+	EncBytes int64  `json:"enc_bytes"`
+}
+
+type EvictResp struct {
+	EvictedFiles int   `json:"evicted_files"`
+	FreedBytes   int64 `json:"freed_bytes"`
+}
+
+type OffloadResp struct {
+	Files int   `json:"files"`
+	Bytes int64 `json:"bytes"`
+}
+
+type Server struct {
+	sockPath   string
+	mountPoint string
+	hfs        *vfs.FS
+	srv        *http.Server
+	ln         net.Listener
+}
+
+func StartServer(sockPath, mountPoint string, hfs *vfs.FS) (*Server, error) {
+	if err := os.MkdirAll(filepath.Dir(sockPath), 0o700); err != nil {
+		return nil, err
+	}
+	_ = os.Remove(sockPath)
+	ln, err := net.Listen("unix", sockPath)
+	if err != nil {
+		return nil, err
+	}
+	_ = os.Chmod(sockPath, 0o600)
+
+	s := &Server{sockPath: sockPath, mountPoint: mountPoint, hfs: hfs, ln: ln}
+	mux := http.NewServeMux()
+	mux.HandleFunc("/status", s.handleStatus)
+	mux.HandleFunc("/flush", s.handleFlush)
+	mux.HandleFunc("/evict", s.handleEvict)
+	mux.HandleFunc("/pin", s.handlePin)
+	mux.HandleFunc("/offload", s.handleOffload)
+	mux.HandleFunc("/restore", s.handleRestore)
+	mux.HandleFunc("/snapshot", s.handleSnapshot)
+	mux.HandleFunc("/gc", s.handleGC)
+	mux.HandleFunc("/purge", s.handlePurge)
+	mux.HandleFunc("/snap/create", s.handleSnapCreate)
+	mux.HandleFunc("/snap/list", s.handleSnapList)
+	mux.HandleFunc("/snap/delete", s.handleSnapDelete)
+
+	s.srv = &http.Server{Handler: mux}
+	go func() { _ = s.srv.Serve(ln) }()
+	return s, nil
+}
+
+func (s *Server) Close() {
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	_ = s.srv.Shutdown(ctx)
+	_ = os.Remove(s.sockPath)
+}
+
+func writeJSON(w http.ResponseWriter, v any) {
+	w.Header().Set("Content-Type", "application/json")
+	_ = json.NewEncoder(w).Encode(v)
+}
+
+func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
+	vs, err := s.hfs.Meta().Stats()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	bs := s.hfs.Backend().Stats()
+	snaps, _ := s.hfs.Meta().ListSnapshots()
+	gcDry, _ := s.hfs.RunGC(r.Context(), vfs.GCOptions{DryRun: true, AllowRepack: true, MinLiveRatio: 0.60})
+	resp := StatusResponse{
+		MountPoint:       s.mountPoint,
+		CacheBytes:       s.hfs.Cache().CacheBytes(),
+		ActiveUploads:    s.hfs.Packer().ActiveUploads(),
+		Vault:            *vs,
+		LocalHits:        s.hfs.Metrics.LocalHits.Load(),
+		FrameFetches:     s.hfs.Metrics.FrameFetches.Load(),
+		BlobFetches:      s.hfs.Metrics.BlobFetches.Load(),
+		WholePackFetches: s.hfs.Metrics.WholePackFetches.Load(),
+		BackendGets:      bs.GetRequests.Load(),
+		BackendGetBytes:  bs.GetBytes.Load(),
+		BackendPuts:      bs.PutRequests.Load(),
+		BackendPutBytes:  bs.PutBytes.Load(),
+		BackendRetries:   bs.Retries.Load(),
+		SnapshotCount:    len(snaps),
+	}
+	if gcDry != nil {
+		resp.GCDeadPacks = gcDry.DeadPacks
+		resp.GCSparsePacks = gcDry.SparsePacks
+		resp.GCReclaimBytes = gcDry.ReclaimableBytes
+	}
+	writeJSON(w, resp)
+}
+
+func (s *Server) handleFlush(w http.ResponseWriter, r *http.Request) {
+	if err := s.hfs.FlushAll(r.Context()); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "ok"})
+}
+
+func (s *Server) handleEvict(w http.ResponseWriter, r *http.Request) {
+	var req PathReq
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	if req.Path == "" {
+		req.Path = "/"
+	}
+	cnt, freed, err := s.hfs.Evict(req.Path)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, EvictResp{EvictedFiles: cnt, FreedBytes: freed})
+}
+
+func (s *Server) handlePin(w http.ResponseWriter, r *http.Request) {
+	var req PathReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	cnt, err := s.hfs.Pin(r.Context(), req.Path, req.Pinned, req.Hydrate)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, map[string]int{"updated": cnt})
+}
+
+func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
+	name, rid, rawB, encB, err := s.hfs.SnapshotMeta(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, SnapshotResp{Name: name, RemoteID: rid, RawBytes: rawB, EncBytes: encB})
+}
+
+func (s *Server) handleOffload(w http.ResponseWriter, r *http.Request) {
+	var req PathReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	cnt, sz, err := s.hfs.OffloadLocalDir(req.Path, s.mountPoint, req.VaultPath)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, OffloadResp{Files: cnt, Bytes: sz})
+}
+
+func (s *Server) handleRestore(w http.ResponseWriter, r *http.Request) {
+	var req PathReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	cnt, sz, err := s.hfs.RestoreLocalDir(r.Context(), req.Path)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, OffloadResp{Files: cnt, Bytes: sz})
+}
+
+func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
+	var req GCReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	rep, err := s.hfs.RunGC(r.Context(), vfs.GCOptions{
+		DryRun:           req.DryRun,
+		MinLiveRatio:     req.MinLiveRatio,
+		Permanent:        req.Permanent,
+		AllowRepack:      req.AllowRepack,
+		ScanCloudOrphans: req.ScanCloudOrphans,
+	})
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, rep)
+}
+
+func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
+	var req PurgeReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	removed, rep, err := s.hfs.PurgePath(r.Context(), req.Path, req.Permanent)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, PurgeResp{RemovedNodes: removed, GC: rep})
+}
+
+func (s *Server) handleSnapCreate(w http.ResponseWriter, r *http.Request) {
+	var req SnapReq
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	rec, err := s.hfs.Meta().CreateSnapshot(req.Name, req.Note)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, rec)
+}
+
+func (s *Server) handleSnapList(w http.ResponseWriter, r *http.Request) {
+	list, err := s.hfs.Meta().ListSnapshots()
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, list)
+}
+
+func (s *Server) handleSnapDelete(w http.ResponseWriter, r *http.Request) {
+	var req SnapReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil || req.Name == "" {
+		http.Error(w, "snapshot name required", 400)
+		return
+	}
+	if err := s.hfs.Meta().DeleteSnapshot(req.Name); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, map[string]string{"deleted": req.Name})
+}
+
+// Client talks to a running hollow mount daemon over its Unix domain socket.
+type Client struct {
+	hc *http.Client
+}
+
+func NewClient(sockPath string) *Client {
+	return &Client{
+		hc: &http.Client{
+			Transport: &http.Transport{
+				DialContext: func(ctx context.Context, _, _ string) (net.Conn, error) {
+					return (&net.Dialer{}).DialContext(ctx, "unix", sockPath)
+				},
+			},
+		},
+	}
+}
+
+func (c *Client) call(method, endpoint string, reqBody, respOut any) error {
+	var body io.Reader
+	if reqBody != nil {
+		b, err := json.Marshal(reqBody)
+		if err != nil {
+			return err
+		}
+		body = bytes.NewReader(b)
+	}
+	req, err := http.NewRequest(method, "http://hollow"+endpoint, body)
+	if err != nil {
+		return err
+	}
+	if reqBody != nil {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	resp, err := c.hc.Do(req)
+	if err != nil {
+		return err
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode >= 300 {
+		msg, _ := io.ReadAll(resp.Body)
+		return fmt.Errorf("daemon error (%d): %s", resp.StatusCode, string(bytes.TrimSpace(msg)))
+	}
+	if respOut != nil {
+		return json.NewDecoder(resp.Body).Decode(respOut)
+	}
+	return nil
+}
+
+func (c *Client) Status() (*StatusResponse, error) {
+	var out StatusResponse
+	return &out, c.call(http.MethodGet, "/status", nil, &out)
+}
+func (c *Client) Flush() error { return c.call(http.MethodPost, "/flush", nil, nil) }
+func (c *Client) Evict(p string) (*EvictResp, error) {
+	var out EvictResp
+	return &out, c.call(http.MethodPost, "/evict", PathReq{Path: p}, &out)
+}
+func (c *Client) Pin(p string, pinned bool, hydrate bool) (int, error) {
+	var out map[string]int
+	err := c.call(http.MethodPost, "/pin", PathReq{Path: p, Pinned: pinned, Hydrate: hydrate}, &out)
+	return out["updated"], err
+}
+func (c *Client) Snapshot() (*SnapshotResp, error) {
+	var out SnapshotResp
+	return &out, c.call(http.MethodPost, "/snapshot", nil, &out)
+}
+func (c *Client) Offload(localPath, vaultPath string) (*OffloadResp, error) {
+	var out OffloadResp
+	return &out, c.call(http.MethodPost, "/offload", PathReq{Path: localPath, VaultPath: vaultPath}, &out)
+}
+func (c *Client) Restore(origPath string) (*OffloadResp, error) {
+	var out OffloadResp
+	return &out, c.call(http.MethodPost, "/restore", PathReq{Path: origPath}, &out)
+}
+func (c *Client) GC(req GCReq) (*vfs.GCReport, error) {
+	var out vfs.GCReport
+	return &out, c.call(http.MethodPost, "/gc", req, &out)
+}
+func (c *Client) Purge(p string, permanent bool) (*PurgeResp, error) {
+	var out PurgeResp
+	return &out, c.call(http.MethodPost, "/purge", PurgeReq{Path: p, Permanent: permanent}, &out)
+}
+func (c *Client) SnapCreate(name, note string) (*meta.SnapshotRecord, error) {
+	var out meta.SnapshotRecord
+	return &out, c.call(http.MethodPost, "/snap/create", SnapReq{Name: name, Note: note}, &out)
+}
+func (c *Client) SnapList() ([]meta.SnapshotRecord, error) {
+	var out []meta.SnapshotRecord
+	return out, c.call(http.MethodGet, "/snap/list", nil, &out)
+}
+func (c *Client) SnapDelete(name string) error {
+	return c.call(http.MethodPost, "/snap/delete", SnapReq{Name: name}, nil)
+}

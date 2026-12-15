@@ -1,0 +1,8 @@
+/bin/
+/hollow
+/hollowd
+*.db
+*.db-wal
+*.db-shm
+*.hpk
+.DS_Store

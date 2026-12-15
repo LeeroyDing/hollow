@@ -1,0 +1,1510 @@
+package meta
+
+import (
+	"database/sql"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"strings"
+	"time"
+
+	_ "modernc.org/sqlite"
+)
+
+type InodeKind int
+
+const (
+	KindFile    InodeKind = 1
+	KindDir     InodeKind = 2
+	KindSymlink InodeKind = 3
+)
+
+type InodeState int
+
+const (
+	StateLocalDirty  InodeState = 0
+	StateCachedClean InodeState = 1
+	StateCloudOnly   InodeState = 2
+	StateLocalOnly   InodeState = 3 // ignored patterns like target/, node_modules/
+)
+
+func (s InodeState) String() string {
+	switch s {
+	case StateLocalDirty:
+		return "dirty"
+	case StateCachedClean:
+		return "cached"
+	case StateCloudOnly:
+		return "cloud"
+	case StateLocalOnly:
+		return "local-only"
+	default:
+		return "unknown"
+	}
+}
+
+var (
+	ErrNotFound = errors.New("not found")
+	ErrExists   = errors.New("already exists")
+	ErrNotEmpty = errors.New("directory not empty")
+	ErrNotDir   = errors.New("not a directory")
+	ErrIsDir    = errors.New("is a directory")
+	ErrReadOnly = errors.New("read-only filesystem")
+)
+
+type SnapshotRecord struct {
+	SnapID    int64
+	Name      string
+	CreatedNS int64
+	Note      string
+	FileCount int64
+	TotalSize int64
+}
+
+type PackGCInfo struct {
+	Pack      Pack
+	LiveBlobs []Blob
+	DeadBlobs []Blob
+	LiveBytes int64
+	DeadBytes int64
+	LiveRatio float64
+}
+
+type BlobMove struct {
+	Hash      string
+	NewPackID string
+	NewOffset int64
+}
+
+type Inode struct {
+	Ino        int64
+	Kind       InodeKind
+	Mode       uint32
+	Size       int64
+	MtimeNS    int64
+	CtimeNS    int64
+	State      InodeState
+	Pinned     bool
+	Target     string
+	LocalPath  string // optional direct path in staging for zero-copy offload imports
+	DirtyGen   int64  // incremented on every write so packer won't overwrite newer edits
+	ClosedAtNS int64  // last close time for quiescence packing
+}
+
+type DirEntry struct {
+	Name  string
+	Inode Inode
+}
+
+type Pack struct {
+	PackID    string
+	RemoteID  string
+	Size      int64
+	BlobCount int
+	CreatedNS int64
+}
+
+type Blob struct {
+	Hash       string
+	PackID     string
+	RemoteID   string
+	PackOffset int64
+	EncLen     int64
+	RawLen     int64
+	Flags      uint8
+}
+
+type Extent struct {
+	FileOffset int64
+	Length     int64
+	BlobHash   string
+}
+
+type ExtentWithBlob struct {
+	FileOffset int64
+	Length     int64
+	Blob       Blob
+}
+
+type DirtyFile struct {
+	ParentIno     int64
+	ParentMtimeNS int64
+	Name          string
+	Inode         Inode
+}
+
+type FileExtentCommit struct {
+	Ino         int64
+	ExpectedGen int64
+	Size        int64
+	Extents     []Extent
+	NewState    InodeState
+}
+
+type OffloadRecord struct {
+	ID        int64
+	OrigPath  string
+	RootIno   int64
+	CreatedNS int64
+}
+
+type VaultStats struct {
+	TotalFiles   int64
+	TotalDirs    int64
+	DirtyFiles   int64
+	DirtyBytes   int64
+	CachedFiles  int64
+	CachedBytes  int64
+	CloudFiles   int64
+	CloudBytes   int64
+	PackCount    int64
+	PackBytes    int64
+	BlobCount    int64
+	BlobRawBytes int64
+}
+
+type Store struct {
+	path string
+	wdb  *sql.DB
+	rdb  *sql.DB
+}
+
+const schemaSQL = `
+CREATE TABLE IF NOT EXISTS kv (
+	key   TEXT PRIMARY KEY,
+	value TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS inodes (
+	ino          INTEGER PRIMARY KEY AUTOINCREMENT,
+	kind         INTEGER NOT NULL,
+	mode         INTEGER NOT NULL,
+	size         INTEGER NOT NULL DEFAULT 0,
+	mtime_ns     INTEGER NOT NULL,
+	ctime_ns     INTEGER NOT NULL,
+	state        INTEGER NOT NULL DEFAULT 0,
+	pinned       INTEGER NOT NULL DEFAULT 0,
+	target       TEXT NOT NULL DEFAULT '',
+	local_path   TEXT NOT NULL DEFAULT '',
+	dirty_gen    INTEGER NOT NULL DEFAULT 0,
+	closed_at_ns INTEGER NOT NULL DEFAULT 0
+);
+
+CREATE TABLE IF NOT EXISTS dents (
+	parent_ino INTEGER NOT NULL,
+	name       TEXT NOT NULL,
+	child_ino  INTEGER NOT NULL,
+	PRIMARY KEY (parent_ino, name)
+);
+CREATE INDEX IF NOT EXISTS idx_dents_child ON dents(child_ino);
+
+CREATE TABLE IF NOT EXISTS packs (
+	pack_id    TEXT PRIMARY KEY,
+	remote_id  TEXT NOT NULL,
+	size       INTEGER NOT NULL,
+	blob_count INTEGER NOT NULL,
+	created_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS blobs (
+	hash        TEXT PRIMARY KEY,
+	pack_id     TEXT NOT NULL REFERENCES packs(pack_id),
+	pack_offset INTEGER NOT NULL,
+	enc_len     INTEGER NOT NULL,
+	raw_len     INTEGER NOT NULL,
+	flags       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_blobs_pack ON blobs(pack_id, pack_offset);
+
+CREATE TABLE IF NOT EXISTS extents (
+	ino         INTEGER NOT NULL REFERENCES inodes(ino) ON DELETE CASCADE,
+	file_offset INTEGER NOT NULL,
+	length      INTEGER NOT NULL,
+	blob_hash   TEXT NOT NULL REFERENCES blobs(hash),
+	PRIMARY KEY (ino, file_offset)
+);
+CREATE INDEX IF NOT EXISTS idx_extents_blob ON extents(blob_hash);
+
+CREATE TABLE IF NOT EXISTS offloads (
+	id         INTEGER PRIMARY KEY AUTOINCREMENT,
+	orig_path  TEXT UNIQUE NOT NULL,
+	root_ino   INTEGER NOT NULL,
+	created_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshots (
+	snap_id    INTEGER PRIMARY KEY AUTOINCREMENT,
+	name       TEXT UNIQUE NOT NULL,
+	created_ns INTEGER NOT NULL,
+	note       TEXT NOT NULL DEFAULT ''
+);
+
+CREATE TABLE IF NOT EXISTS snap_inodes (
+	snap_id  INTEGER NOT NULL REFERENCES snapshots(snap_id) ON DELETE CASCADE,
+	ino      INTEGER NOT NULL,
+	kind     INTEGER NOT NULL,
+	mode     INTEGER NOT NULL,
+	size     INTEGER NOT NULL,
+	mtime_ns INTEGER NOT NULL,
+	ctime_ns INTEGER NOT NULL,
+	target   TEXT NOT NULL DEFAULT '',
+	PRIMARY KEY (snap_id, ino)
+);
+
+CREATE TABLE IF NOT EXISTS snap_dents (
+	snap_id    INTEGER NOT NULL REFERENCES snapshots(snap_id) ON DELETE CASCADE,
+	parent_ino INTEGER NOT NULL,
+	name       TEXT NOT NULL,
+	child_ino  INTEGER NOT NULL,
+	PRIMARY KEY (snap_id, parent_ino, name)
+);
+CREATE INDEX IF NOT EXISTS idx_snap_dents_child ON snap_dents(snap_id, child_ino);
+
+CREATE TABLE IF NOT EXISTS snap_extents (
+	snap_id     INTEGER NOT NULL REFERENCES snapshots(snap_id) ON DELETE CASCADE,
+	ino         INTEGER NOT NULL,
+	file_offset INTEGER NOT NULL,
+	length      INTEGER NOT NULL,
+	blob_hash   TEXT NOT NULL REFERENCES blobs(hash),
+	PRIMARY KEY (snap_id, ino, file_offset)
+);
+CREATE INDEX IF NOT EXISTS idx_snap_extents_blob ON snap_extents(blob_hash);
+`
+
+func Open(dbPath string) (*Store, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, err
+	}
+	wdsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	wdb, err := sql.Open("sqlite", wdsn)
+	if err != nil {
+		return nil, err
+	}
+	wdb.SetMaxOpenConns(1)
+	if _, err := wdb.Exec(schemaSQL); err != nil {
+		_ = wdb.Close()
+		return nil, fmt.Errorf("init schema: %w", err)
+	}
+	now := time.Now().UnixNano()
+	if _, err := wdb.Exec(`INSERT OR IGNORE INTO inodes (ino, kind, mode, size, mtime_ns, ctime_ns, state) VALUES (1, ?, ?, 0, ?, ?, ?)`,
+		KindDir, 0o755, now, now, StateCachedClean); err != nil {
+		_ = wdb.Close()
+		return nil, err
+	}
+
+	rdsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=query_only(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	rdb, err := sql.Open("sqlite", rdsn)
+	if err != nil {
+		_ = wdb.Close()
+		return nil, err
+	}
+	rdb.SetMaxOpenConns(16)
+	return &Store{path: dbPath, wdb: wdb, rdb: rdb}, nil
+}
+
+func (s *Store) Close() error {
+	e1 := s.rdb.Close()
+	e2 := s.wdb.Close()
+	if e1 != nil {
+		return e1
+	}
+	return e2
+}
+
+func (s *Store) GetKV(key string) (string, error) {
+	var v string
+	err := s.rdb.QueryRow(`SELECT value FROM kv WHERE key = ?`, key).Scan(&v)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", ErrNotFound
+	}
+	return v, err
+}
+
+func (s *Store) SetKV(key, value string) error {
+	_, err := s.wdb.Exec(`INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+	return err
+}
+
+type rowScanner interface {
+	Scan(dest ...any) error
+}
+
+func scanInode(sc rowScanner) (Inode, error) {
+	var ino Inode
+	var pinned int
+	err := sc.Scan(&ino.Ino, &ino.Kind, &ino.Mode, &ino.Size, &ino.MtimeNS, &ino.CtimeNS,
+		&ino.State, &pinned, &ino.Target, &ino.LocalPath, &ino.DirtyGen, &ino.ClosedAtNS)
+	ino.Pinned = pinned != 0
+	return ino, err
+}
+
+const inodeCols = `ino, kind, mode, size, mtime_ns, ctime_ns, state, pinned, target, local_path, dirty_gen, closed_at_ns`
+
+func (s *Store) GetInode(ino int64) (*Inode, error) {
+	row := s.rdb.QueryRow(`SELECT `+inodeCols+` FROM inodes WHERE ino = ?`, ino)
+	n, err := scanInode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (s *Store) Lookup(parentIno int64, name string) (*Inode, error) {
+	row := s.rdb.QueryRow(`
+		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM dents d JOIN inodes i ON d.child_ino = i.ino
+		WHERE d.parent_ino = ? AND d.name = ?`, parentIno, name)
+	n, err := scanInode(row)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &n, nil
+}
+
+func (s *Store) LookupPath(relPath string) (*Inode, error) {
+	clean := path.Clean("/" + relPath)
+	if clean == "/" {
+		return s.GetInode(1)
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	cur := int64(1)
+	var node *Inode
+	var err error
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		node, err = s.Lookup(cur, p)
+		if err != nil {
+			return nil, err
+		}
+		cur = node.Ino
+	}
+	return node, nil
+}
+
+func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
+	rows, err := s.rdb.Query(`
+		SELECT d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM dents d JOIN inodes i ON d.child_ino = i.ino
+		WHERE d.parent_ino = ?
+		ORDER BY d.name`, parentIno)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirEntry
+	for rows.Next() {
+		var name string
+		var n Inode
+		var pinned int
+		if err := rows.Scan(&name, &n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS,
+			&n.State, &pinned, &n.Target, &n.LocalPath, &n.DirtyGen, &n.ClosedAtNS); err != nil {
+			return nil, err
+		}
+		n.Pinned = pinned != 0
+		out = append(out, DirEntry{Name: name, Inode: n})
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) CreateNode(parentIno int64, name string, kind InodeKind, mode uint32, state InodeState, size int64, mtimeNS int64, target string, localPath string) (*Inode, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
+		return nil, fmt.Errorf("invalid name %q", name)
+	}
+	now := time.Now().UnixNano()
+	if mtimeNS == 0 {
+		mtimeNS = now
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var pKind InodeKind
+	if err := tx.QueryRow(`SELECT kind FROM inodes WHERE ino = ?`, parentIno).Scan(&pKind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if pKind != KindDir {
+		return nil, ErrNotDir
+	}
+	var existing int64
+	if err := tx.QueryRow(`SELECT child_ino FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name).Scan(&existing); err == nil {
+		return nil, ErrExists
+	}
+
+	dirtyGen := int64(0)
+	if state == StateLocalDirty {
+		dirtyGen = 1
+	}
+	res, err := tx.Exec(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, target, local_path, dirty_gen, closed_at_ns)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		kind, mode, size, mtimeNS, now, state, target, localPath, dirtyGen, now)
+	if err != nil {
+		return nil, err
+	}
+	ino, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`INSERT INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`, parentIno, name, ino); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno); err != nil {
+		return nil, err
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &Inode{
+		Ino:        ino,
+		Kind:       kind,
+		Mode:       mode,
+		Size:       size,
+		MtimeNS:    mtimeNS,
+		CtimeNS:    now,
+		State:      state,
+		Target:     target,
+		LocalPath:  localPath,
+		DirtyGen:   dirtyGen,
+		ClosedAtNS: now,
+	}, nil
+}
+
+func (s *Store) CreateFile(parentIno int64, name string, mode uint32) (*Inode, error) {
+	return s.CreateNode(parentIno, name, KindFile, mode, StateLocalDirty, 0, 0, "", "")
+}
+
+func (s *Store) Mkdir(parentIno int64, name string, mode uint32) (*Inode, error) {
+	return s.CreateNode(parentIno, name, KindDir, mode, StateCachedClean, 0, 0, "", "")
+}
+
+func (s *Store) MkdirAll(relPath string, mode uint32) (*Inode, error) {
+	clean := path.Clean("/" + relPath)
+	if clean == "/" {
+		return s.GetInode(1)
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	cur := int64(1)
+	var node *Inode
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		n, err := s.Lookup(cur, p)
+		if errors.Is(err, ErrNotFound) {
+			n, err = s.Mkdir(cur, p, mode)
+			if errors.Is(err, ErrExists) {
+				n, err = s.Lookup(cur, p)
+			}
+		}
+		if err != nil {
+			return nil, err
+		}
+		if n.Kind != KindDir {
+			return nil, ErrNotDir
+		}
+		cur = n.Ino
+		node = n
+	}
+	return node, nil
+}
+
+func (s *Store) Symlink(parentIno int64, name string, target string) (*Inode, error) {
+	return s.CreateNode(parentIno, name, KindSymlink, 0o777, StateCachedClean, int64(len(target)), 0, target, "")
+}
+
+func (s *Store) MarkDirty(ino int64, size int64, mtimeNS int64, localPath string) (int64, error) {
+	now := time.Now().UnixNano()
+	if mtimeNS == 0 {
+		mtimeNS = now
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	if localPath != "" {
+		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, local_path = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
+			size, mtimeNS, now, StateLocalDirty, localPath, ino)
+	} else {
+		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
+			size, mtimeNS, now, StateLocalDirty, ino)
+	}
+	if err != nil {
+		return 0, err
+	}
+	var gen int64
+	if err := tx.QueryRow(`SELECT dirty_gen FROM inodes WHERE ino = ?`, ino).Scan(&gen); err != nil {
+		return 0, err
+	}
+	return gen, tx.Commit()
+}
+
+func (s *Store) MarkClosed(ino int64) error {
+	now := time.Now().UnixNano()
+	_, err := s.wdb.Exec(`UPDATE inodes SET closed_at_ns = ? WHERE ino = ?`, now, ino)
+	return err
+}
+
+func (s *Store) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
+	now := time.Now().UnixNano()
+	if mode != nil && mtimeNS != nil {
+		_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mode, *mtimeNS, now, ino)
+		return err
+	}
+	if mode != nil {
+		_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, ctime_ns = ? WHERE ino = ?`, *mode, now, ino)
+		return err
+	}
+	if mtimeNS != nil {
+		_, err := s.wdb.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mtimeNS, now, ino)
+		return err
+	}
+	return nil
+}
+
+func (s *Store) SetState(ino int64, state InodeState) error {
+	_, err := s.wdb.Exec(`UPDATE inodes SET state = ? WHERE ino = ?`, state, ino)
+	return err
+}
+
+func (s *Store) SetPinned(ino int64, pinned bool) error {
+	p := 0
+	if pinned {
+		p = 1
+	}
+	_, err := s.wdb.Exec(`UPDATE inodes SET pinned = ? WHERE ino = ?`, p, ino)
+	return err
+}
+
+func (s *Store) Unlink(parentIno int64, name string) (int64, error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var child int64
+	var kind InodeKind
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		parentIno, name).Scan(&child, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	if kind == KindDir {
+		return 0, ErrIsDir
+	}
+	if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name); err != nil {
+		return 0, err
+	}
+	if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, child); err != nil {
+		return 0, err
+	}
+	now := time.Now().UnixNano()
+	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	return child, tx.Commit()
+}
+
+func (s *Store) Rmdir(parentIno int64, name string) error {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var child int64
+	var kind InodeKind
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		parentIno, name).Scan(&child, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return ErrNotFound
+	}
+	if err != nil {
+		return err
+	}
+	if kind != KindDir {
+		return ErrNotDir
+	}
+	var cnt int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE parent_ino = ?`, child).Scan(&cnt); err != nil {
+		return err
+	}
+	if cnt > 0 {
+		return ErrNotEmpty
+	}
+	if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, child); err != nil {
+		return err
+	}
+	now := time.Now().UnixNano()
+	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	return tx.Commit()
+}
+
+func (s *Store) Rename(oldParent int64, oldName string, newParent int64, newName string) (replacedIno int64, err error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return 0, err
+	}
+	defer tx.Rollback()
+	var child int64
+	var kind InodeKind
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		oldParent, oldName).Scan(&child, &kind)
+	if errors.Is(err, sql.ErrNoRows) {
+		return 0, ErrNotFound
+	}
+	if err != nil {
+		return 0, err
+	}
+	// Check destination
+	var dstIno int64
+	var dstKind InodeKind
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		newParent, newName).Scan(&dstIno, &dstKind)
+	if err == nil {
+		if dstIno == child {
+			return 0, nil
+		}
+		if dstKind == KindDir {
+			var cnt int
+			_ = tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE parent_ino = ?`, dstIno).Scan(&cnt)
+			if cnt > 0 {
+				return 0, ErrNotEmpty
+			}
+		}
+		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, newParent, newName); err != nil {
+			return 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dstIno); err != nil {
+			return 0, err
+		}
+		replacedIno = dstIno
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return 0, err
+	}
+
+	if _, err := tx.Exec(`UPDATE dents SET parent_ino = ?, name = ? WHERE parent_ino = ? AND name = ?`,
+		newParent, newName, oldParent, oldName); err != nil {
+		return 0, err
+	}
+	now := time.Now().UnixNano()
+	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino IN (?, ?)`, now, now, oldParent, newParent)
+	return replacedIno, tx.Commit()
+}
+
+func (s *Store) GetBlob(hash string) (*Blob, error) {
+	var b Blob
+	err := s.rdb.QueryRow(`
+		SELECT b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		FROM blobs b JOIN packs p ON b.pack_id = p.pack_id
+		WHERE b.hash = ?`, hash).Scan(&b.Hash, &b.PackID, &b.RemoteID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &b, nil
+}
+
+func (s *Store) GetPackBlobs(packID string) ([]Blob, string, error) {
+	var remoteID string
+	err := s.rdb.QueryRow(`SELECT remote_id FROM packs WHERE pack_id = ?`, packID).Scan(&remoteID)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, "", ErrNotFound
+	}
+	if err != nil {
+		return nil, "", err
+	}
+	rows, err := s.rdb.Query(`
+		SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags
+		FROM blobs WHERE pack_id = ? ORDER BY pack_offset`, packID)
+	if err != nil {
+		return nil, "", err
+	}
+	defer rows.Close()
+	var out []Blob
+	for rows.Next() {
+		var b Blob
+		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
+			return nil, "", err
+		}
+		b.RemoteID = remoteID
+		out = append(out, b)
+	}
+	return out, remoteID, rows.Err()
+}
+
+func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
+	rows, err := s.rdb.Query(`
+		SELECT e.file_offset, e.length, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		FROM extents e
+		JOIN blobs b ON e.blob_hash = b.hash
+		JOIN packs p ON b.pack_id = p.pack_id
+		WHERE e.ino = ?
+		ORDER BY e.file_offset`, ino)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExtentWithBlob
+	for rows.Next() {
+		var e ExtentWithBlob
+		if err := rows.Scan(&e.FileOffset, &e.Length,
+			&e.Blob.Hash, &e.Blob.PackID, &e.Blob.RemoteID,
+			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, error) {
+	if limit <= 0 {
+		limit = 4000
+	}
+	rows, err := s.rdb.Query(`
+		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM inodes i
+		JOIN dents d ON d.child_ino = i.ino
+		JOIN inodes p ON p.ino = d.parent_ino
+		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ?
+		ORDER BY d.parent_ino, d.name
+		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, limit)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirtyFile
+	for rows.Next() {
+		var df DirtyFile
+		var pinned int
+		if err := rows.Scan(&df.ParentIno, &df.ParentMtimeNS, &df.Name, &df.Inode.Ino, &df.Inode.Kind, &df.Inode.Mode,
+			&df.Inode.Size, &df.Inode.MtimeNS, &df.Inode.CtimeNS, &df.Inode.State, &pinned,
+			&df.Inode.Target, &df.Inode.LocalPath, &df.Inode.DirtyGen, &df.Inode.ClosedAtNS); err != nil {
+			return nil, err
+		}
+		df.Inode.Pinned = pinned != 0
+		out = append(out, df)
+	}
+	return out, rows.Err()
+}
+
+// CommitPack atomically records an uploaded pack (if pack.PackID != ""), its blobs,
+// and updates extents/state for files whose dirty_gen still matches ExpectedGen.
+// Returns the list of inode numbers that were successfully committed.
+func (s *Store) CommitPack(pack *Pack, blobs []Blob, files []FileExtentCommit) ([]int64, error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	if pack != nil && pack.PackID != "" {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`,
+			pack.PackID, pack.RemoteID, pack.Size, pack.BlobCount, pack.CreatedNS); err != nil {
+			return nil, err
+		}
+	}
+	for _, b := range blobs {
+		if _, err := tx.Exec(`INSERT OR IGNORE INTO blobs (hash, pack_id, pack_offset, enc_len, raw_len, flags) VALUES (?, ?, ?, ?, ?, ?)`,
+			b.Hash, b.PackID, b.PackOffset, b.EncLen, b.RawLen, b.Flags); err != nil {
+			return nil, err
+		}
+	}
+
+	var committed []int64
+	for _, f := range files {
+		var curGen int64
+		err := tx.QueryRow(`SELECT dirty_gen FROM inodes WHERE ino = ?`, f.Ino).Scan(&curGen)
+		if errors.Is(err, sql.ErrNoRows) {
+			continue // file was deleted while uploading
+		}
+		if err != nil {
+			return nil, err
+		}
+		if curGen != f.ExpectedGen {
+			continue // file was modified again while uploading; skip and let next pass pick it up
+		}
+		if _, err := tx.Exec(`DELETE FROM extents WHERE ino = ?`, f.Ino); err != nil {
+			return nil, err
+		}
+		for _, ex := range f.Extents {
+			if _, err := tx.Exec(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`,
+				f.Ino, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+				return nil, err
+			}
+		}
+		if _, err := tx.Exec(`UPDATE inodes SET state = ?, size = ?, local_path = '' WHERE ino = ?`,
+			f.NewState, f.Size, f.Ino); err != nil {
+			return nil, err
+		}
+		committed = append(committed, f.Ino)
+	}
+	return committed, tx.Commit()
+}
+
+func (s *Store) ListSubtreeInodes(rootIno int64) ([]Inode, error) {
+	rows, err := s.rdb.Query(`
+		WITH RECURSIVE tree(ino) AS (
+			SELECT ?
+			UNION ALL
+			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+		)
+		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Inode
+	for rows.Next() {
+		n, err := scanInode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) AddOffload(origPath string, rootIno int64) error {
+	_, err := s.wdb.Exec(`INSERT INTO offloads (orig_path, root_ino, created_ns) VALUES (?, ?, ?)`,
+		origPath, rootIno, time.Now().UnixNano())
+	return err
+}
+
+func (s *Store) RemoveOffload(origPath string) error {
+	_, err := s.wdb.Exec(`DELETE FROM offloads WHERE orig_path = ?`, origPath)
+	return err
+}
+
+func (s *Store) ListOffloads() ([]OffloadRecord, error) {
+	rows, err := s.rdb.Query(`SELECT id, orig_path, root_ino, created_ns FROM offloads ORDER BY id`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []OffloadRecord
+	for rows.Next() {
+		var r OffloadRecord
+		if err := rows.Scan(&r.ID, &r.OrigPath, &r.RootIno, &r.CreatedNS); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) Stats() (*VaultStats, error) {
+	var st VaultStats
+	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM inodes WHERE kind = ?`, KindFile).Scan(&st.TotalFiles)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM inodes WHERE kind = ?`, KindDir).Scan(&st.TotalDirs)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateLocalDirty).Scan(&st.DirtyFiles, &st.DirtyBytes)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateCachedClean).Scan(&st.CachedFiles, &st.CachedBytes)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateCloudOnly).Scan(&st.CloudFiles, &st.CloudBytes)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM packs`).Scan(&st.PackCount, &st.PackBytes)
+	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(raw_len),0) FROM blobs`).Scan(&st.BlobCount, &st.BlobRawBytes)
+	return &st, nil
+}
+
+// BackupTo writes a consistent standalone SQLite snapshot using VACUUM INTO (safe during live WAL traffic).
+func (s *Store) BackupTo(destPath string) error {
+	_ = os.Remove(destPath)
+	_, err := s.wdb.Exec(`VACUUM INTO ?`, destPath)
+	return err
+}
+
+// IntegrityCheck verifies the SQLite database structure with PRAGMA quick_check.
+func (s *Store) IntegrityCheck() error {
+	var res string
+	if err := s.rdb.QueryRow(`PRAGMA quick_check`).Scan(&res); err != nil {
+		return err
+	}
+	if res != "ok" {
+		return fmt.Errorf("sqlite quick_check failed: %s", res)
+	}
+	return nil
+}
+
+// ResetAllCachedToCloud marks all CACHED_CLEAN files as CLOUD_ONLY (used after recovering on a fresh machine).
+func (s *Store) ResetAllCachedToCloud() (int64, error) {
+	res, err := s.wdb.Exec(`UPDATE inodes SET state = ?, local_path = '' WHERE kind = ? AND state = ?`,
+		StateCloudOnly, KindFile, StateCachedClean)
+	if err != nil {
+		return 0, err
+	}
+	return res.RowsAffected()
+}
+
+// ListPinnedBlobHashes returns every blob hash referenced by any pinned file inode.
+func (s *Store) ListPinnedBlobHashes() (map[string]bool, error) {
+	rows, err := s.rdb.Query(`
+		SELECT DISTINCT e.blob_hash
+		FROM extents e JOIN inodes i ON e.ino = i.ino
+		WHERE i.pinned = 1`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	out := make(map[string]bool)
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out[h] = true
+	}
+	return out, rows.Err()
+}
+
+// ListAllDirtyInodes returns all file inodes currently marked LOCAL_DIRTY (for startup crash recovery).
+func (s *Store) ListAllDirtyInodes() ([]Inode, error) {
+	rows, err := s.rdb.Query(`SELECT `+inodeCols+` FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateLocalDirty)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []Inode
+	for rows.Next() {
+		n, err := scanInode(rows)
+		if err != nil {
+			return nil, err
+		}
+		out = append(out, n)
+	}
+	return out, rows.Err()
+}
+
+// CreateSnapshot captures an atomic point-in-time read-only copy of all clean/cloud inodes, dents, and extents.
+func (s *Store) CreateSnapshot(name, note string) (*SnapshotRecord, error) {
+	now := time.Now().UTC()
+	if name == "" {
+		name = now.Format("2006-01-02_150405")
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	res, err := tx.Exec(`INSERT INTO snapshots (name, created_ns, note) VALUES (?, ?, ?)`, name, now.UnixNano(), note)
+	if err != nil {
+		return nil, err
+	}
+	snapID, err := res.LastInsertId()
+	if err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO snap_inodes (snap_id, ino, kind, mode, size, mtime_ns, ctime_ns, target)
+		SELECT ?, ino, kind, mode, size, mtime_ns, ctime_ns, target
+		FROM inodes
+		WHERE kind != ? OR state IN (?, ?)`, snapID, KindFile, StateCachedClean, StateCloudOnly); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO snap_dents (snap_id, parent_ino, name, child_ino)
+		SELECT ?, d.parent_ino, d.name, d.child_ino
+		FROM dents d
+		JOIN snap_inodes si ON si.snap_id = ? AND si.ino = d.child_ino`, snapID, snapID); err != nil {
+		return nil, err
+	}
+	if _, err := tx.Exec(`
+		INSERT INTO snap_extents (snap_id, ino, file_offset, length, blob_hash)
+		SELECT ?, e.ino, e.file_offset, e.length, e.blob_hash
+		FROM extents e
+		JOIN snap_inodes si ON si.snap_id = ? AND si.ino = e.ino`, snapID, snapID); err != nil {
+		return nil, err
+	}
+	var fileCnt, totalSz int64
+	_ = tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM snap_inodes WHERE snap_id = ? AND kind = ?`, snapID, KindFile).Scan(&fileCnt, &totalSz)
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &SnapshotRecord{
+		SnapID:    snapID,
+		Name:      name,
+		CreatedNS: now.UnixNano(),
+		Note:      note,
+		FileCount: fileCnt,
+		TotalSize: totalSz,
+	}, nil
+}
+
+func (s *Store) ListSnapshots() ([]SnapshotRecord, error) {
+	rows, err := s.rdb.Query(`
+		SELECT s.snap_id, s.name, s.created_ns, s.note,
+		       COALESCE((SELECT COUNT(*) FROM snap_inodes si WHERE si.snap_id = s.snap_id AND si.kind = ?), 0),
+		       COALESCE((SELECT SUM(size) FROM snap_inodes si WHERE si.snap_id = s.snap_id AND si.kind = ?), 0)
+		FROM snapshots s
+		ORDER BY s.created_ns DESC, s.snap_id DESC`, KindFile, KindFile)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []SnapshotRecord
+	for rows.Next() {
+		var r SnapshotRecord
+		if err := rows.Scan(&r.SnapID, &r.Name, &r.CreatedNS, &r.Note, &r.FileCount, &r.TotalSize); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) GetSnapshotByName(name string) (*SnapshotRecord, error) {
+	var r SnapshotRecord
+	err := s.rdb.QueryRow(`SELECT snap_id, name, created_ns, note FROM snapshots WHERE name = ?`, name).
+		Scan(&r.SnapID, &r.Name, &r.CreatedNS, &r.Note)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	return &r, nil
+}
+
+func (s *Store) DeleteSnapshot(name string) error {
+	res, err := s.wdb.Exec(`DELETE FROM snapshots WHERE name = ?`, name)
+	if err != nil {
+		return err
+	}
+	n, _ := res.RowsAffected()
+	if n == 0 {
+		return ErrNotFound
+	}
+	return nil
+}
+
+func (s *Store) SnapGetInode(snapID, origIno int64) (*Inode, error) {
+	var n Inode
+	err := s.rdb.QueryRow(`SELECT ino, kind, mode, size, mtime_ns, ctime_ns, target FROM snap_inodes WHERE snap_id = ? AND ino = ?`,
+		snapID, origIno).Scan(&n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS, &n.Target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.Mode &= 0o555
+	n.State = StateCloudOnly
+	return &n, nil
+}
+
+func (s *Store) SnapLookup(snapID, parentIno int64, name string) (*Inode, error) {
+	var n Inode
+	err := s.rdb.QueryRow(`
+		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.target
+		FROM snap_dents d JOIN snap_inodes i ON i.snap_id = d.snap_id AND i.ino = d.child_ino
+		WHERE d.snap_id = ? AND d.parent_ino = ? AND d.name = ?`, snapID, parentIno, name).
+		Scan(&n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS, &n.Target)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	n.Mode &= 0o555
+	n.State = StateCloudOnly
+	return &n, nil
+}
+
+func (s *Store) SnapListDir(snapID, parentIno int64) ([]DirEntry, error) {
+	rows, err := s.rdb.Query(`
+		SELECT d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.target
+		FROM snap_dents d JOIN snap_inodes i ON i.snap_id = d.snap_id AND i.ino = d.child_ino
+		WHERE d.snap_id = ? AND d.parent_ino = ?
+		ORDER BY d.name`, snapID, parentIno)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []DirEntry
+	for rows.Next() {
+		var name string
+		var n Inode
+		if err := rows.Scan(&name, &n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS, &n.Target); err != nil {
+			return nil, err
+		}
+		n.Mode &= 0o555
+		n.State = StateCloudOnly
+		out = append(out, DirEntry{Name: name, Inode: n})
+	}
+	return out, rows.Err()
+}
+
+func (s *Store) SnapGetExtents(snapID, origIno int64) ([]ExtentWithBlob, error) {
+	rows, err := s.rdb.Query(`
+		SELECT e.file_offset, e.length, b.hash, b.pack_id, p.remote_id, b.pack_offset, b.enc_len, b.raw_len, b.flags
+		FROM snap_extents e
+		JOIN blobs b ON e.blob_hash = b.hash
+		JOIN packs p ON b.pack_id = p.pack_id
+		WHERE e.snap_id = ? AND e.ino = ?
+		ORDER BY e.file_offset`, snapID, origIno)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []ExtentWithBlob
+	for rows.Next() {
+		var e ExtentWithBlob
+		if err := rows.Scan(&e.FileOffset, &e.Length,
+			&e.Blob.Hash, &e.Blob.PackID, &e.Blob.RemoteID,
+			&e.Blob.PackOffset, &e.Blob.EncLen, &e.Blob.RawLen, &e.Blob.Flags); err != nil {
+			return nil, err
+		}
+		out = append(out, e)
+	}
+	return out, rows.Err()
+}
+
+// PurgePath removes a file or subtree from BOTH the active tree AND every historical snapshot,
+// returning affected pack IDs for immediate targeted GC.
+func (s *Store) PurgePath(relPath string) (removedNodes int, affectedPacks map[string]bool, err error) {
+	clean := path.Clean("/" + relPath)
+	if clean == "/" {
+		return 0, nil, errors.New("refusing to purge root /")
+	}
+	parts := strings.Split(strings.TrimPrefix(clean, "/"), "/")
+	affectedPacks = make(map[string]bool)
+
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return 0, nil, err
+	}
+	defer tx.Rollback()
+
+	cur := int64(1)
+	parentIno := int64(1)
+	foundCur := true
+	for i, p := range parts {
+		var child int64
+		qerr := tx.QueryRow(`SELECT child_ino FROM dents WHERE parent_ino = ? AND name = ?`, cur, p).Scan(&child)
+		if errors.Is(qerr, sql.ErrNoRows) {
+			foundCur = false
+			break
+		}
+		if qerr != nil {
+			return 0, nil, qerr
+		}
+		if i == len(parts)-1 {
+			parentIno = cur
+		}
+		cur = child
+	}
+	if foundCur {
+		rows, err := tx.Query(`
+			WITH RECURSIVE tree(ino) AS (
+				SELECT ?
+				UNION ALL
+				SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+			)
+			SELECT ino FROM tree`, cur)
+		if err != nil {
+			return 0, nil, err
+		}
+		var inos []int64
+		for rows.Next() {
+			var id int64
+			_ = rows.Scan(&id)
+			inos = append(inos, id)
+		}
+		rows.Close()
+
+		for _, id := range inos {
+			prows, err := tx.Query(`SELECT DISTINCT b.pack_id FROM extents e JOIN blobs b ON e.blob_hash = b.hash WHERE e.ino = ?`, id)
+			if err == nil {
+				for prows.Next() {
+					var pid string
+					_ = prows.Scan(&pid)
+					affectedPacks[pid] = true
+				}
+				prows.Close()
+			}
+		}
+		_, _ = tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, parts[len(parts)-1])
+		for _, id := range inos {
+			_, _ = tx.Exec(`DELETE FROM dents WHERE parent_ino = ?`, id)
+			_, _ = tx.Exec(`DELETE FROM inodes WHERE ino = ?`, id)
+		}
+		removedNodes += len(inos)
+	}
+
+	snapRows, err := tx.Query(`SELECT snap_id FROM snapshots`)
+	if err != nil {
+		return 0, nil, err
+	}
+	var snapIDs []int64
+	for snapRows.Next() {
+		var sid int64
+		_ = snapRows.Scan(&sid)
+		snapIDs = append(snapIDs, sid)
+	}
+	snapRows.Close()
+
+	for _, sid := range snapIDs {
+		scur := int64(1)
+		sparent := int64(1)
+		sfound := true
+		for i, p := range parts {
+			var child int64
+			qerr := tx.QueryRow(`SELECT child_ino FROM snap_dents WHERE snap_id = ? AND parent_ino = ? AND name = ?`, sid, scur, p).Scan(&child)
+			if errors.Is(qerr, sql.ErrNoRows) {
+				sfound = false
+				break
+			}
+			if qerr != nil {
+				return 0, nil, qerr
+			}
+			if i == len(parts)-1 {
+				sparent = scur
+			}
+			scur = child
+		}
+		if !sfound {
+			continue
+		}
+		rows, err := tx.Query(`
+			WITH RECURSIVE tree(ino) AS (
+				SELECT ?
+				UNION ALL
+				SELECT d.child_ino FROM snap_dents d JOIN tree t ON d.parent_ino = t.ino WHERE d.snap_id = ?
+			)
+			SELECT ino FROM tree`, scur, sid)
+		if err != nil {
+			return 0, nil, err
+		}
+		var sinos []int64
+		for rows.Next() {
+			var id int64
+			_ = rows.Scan(&id)
+			sinos = append(sinos, id)
+		}
+		rows.Close()
+		for _, id := range sinos {
+			prows, err := tx.Query(`SELECT DISTINCT b.pack_id FROM snap_extents e JOIN blobs b ON e.blob_hash = b.hash WHERE e.snap_id = ? AND e.ino = ?`, sid, id)
+			if err == nil {
+				for prows.Next() {
+					var pid string
+					_ = prows.Scan(&pid)
+					affectedPacks[pid] = true
+				}
+				prows.Close()
+			}
+			_, _ = tx.Exec(`DELETE FROM snap_extents WHERE snap_id = ? AND ino = ?`, sid, id)
+			_, _ = tx.Exec(`DELETE FROM snap_dents WHERE snap_id = ? AND parent_ino = ?`, sid, id)
+			_, _ = tx.Exec(`DELETE FROM snap_inodes WHERE snap_id = ? AND ino = ?`, sid, id)
+		}
+		_, _ = tx.Exec(`DELETE FROM snap_dents WHERE snap_id = ? AND parent_ino = ? AND name = ?`, sid, sparent, parts[len(parts)-1])
+		removedNodes += len(sinos)
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, nil, err
+	}
+	return removedNodes, affectedPacks, nil
+}
+
+// AnalyzeGC computes every pack's live/dead blobs purely from local SQLite (0 network requests).
+func (s *Store) AnalyzeGC() ([]PackGCInfo, error) {
+	liveSet := make(map[string]bool)
+	rows, err := s.rdb.Query(`SELECT blob_hash FROM extents UNION SELECT blob_hash FROM snap_extents`)
+	if err != nil {
+		return nil, err
+	}
+	for rows.Next() {
+		var h string
+		_ = rows.Scan(&h)
+		liveSet[h] = true
+	}
+	rows.Close()
+
+	packRows, err := s.rdb.Query(`SELECT pack_id, remote_id, size, blob_count, created_ns FROM packs ORDER BY created_ns`)
+	if err != nil {
+		return nil, err
+	}
+	var packs []Pack
+	for packRows.Next() {
+		var p Pack
+		if err := packRows.Scan(&p.PackID, &p.RemoteID, &p.Size, &p.BlobCount, &p.CreatedNS); err != nil {
+			packRows.Close()
+			return nil, err
+		}
+		packs = append(packs, p)
+	}
+	packRows.Close()
+
+	out := make([]PackGCInfo, 0, len(packs))
+	for _, p := range packs {
+		brows, err := s.rdb.Query(`SELECT hash, pack_id, pack_offset, enc_len, raw_len, flags FROM blobs WHERE pack_id = ? ORDER BY pack_offset`, p.PackID)
+		if err != nil {
+			return nil, err
+		}
+		info := PackGCInfo{Pack: p}
+		for brows.Next() {
+			var b Blob
+			if err := brows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags); err != nil {
+				brows.Close()
+				return nil, err
+			}
+			b.RemoteID = p.RemoteID
+			if liveSet[b.Hash] {
+				info.LiveBlobs = append(info.LiveBlobs, b)
+				info.LiveBytes += b.EncLen
+			} else {
+				info.DeadBlobs = append(info.DeadBlobs, b)
+				info.DeadBytes += b.EncLen
+			}
+		}
+		brows.Close()
+		if p.Size > 0 {
+			info.LiveRatio = float64(info.LiveBytes) / float64(p.Size)
+		}
+		if p.Size > info.LiveBytes {
+			info.DeadBytes = p.Size - info.LiveBytes
+		}
+		out = append(out, info)
+	}
+	return out, nil
+}
+
+// BlobLocalityKeys returns a (parent_ino, name, offset) sort key for live blobs so GC repacking
+// re-clusters sibling directory files into contiguous packs.
+func (s *Store) BlobLocalityKeys(hashes []string) (map[string]string, error) {
+	out := make(map[string]string, len(hashes))
+	if len(hashes) == 0 {
+		return out, nil
+	}
+	rows, err := s.rdb.Query(`
+		SELECT e.blob_hash, d.parent_ino, d.name, e.file_offset
+		FROM extents e JOIN dents d ON d.child_ino = e.ino`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	want := make(map[string]bool, len(hashes))
+	for _, h := range hashes {
+		want[h] = true
+	}
+	for rows.Next() {
+		var h, name string
+		var pIno, off int64
+		if err := rows.Scan(&h, &pIno, &name, &off); err == nil && want[h] {
+			if _, exists := out[h]; !exists {
+				out[h] = fmt.Sprintf("%012d/%s/%016d", pIno, name, off)
+			}
+		}
+	}
+	return out, rows.Err()
+}
+
+// CommitGC atomically inserts newly repacked packs, redirects live blobs, deletes dead blobs,
+// and deletes obsolete pack records. Foreign keys enforce that no referenced blob/pack can be removed.
+// Returns the subset of oldPackIDs actually removed from DB (skips any pack re-referenced concurrently).
+func (s *Store) CommitGC(newPacks []Pack, moves []BlobMove, deadBlobHashes []string, oldPackIDs []string) (removedPackIDs []string, err error) {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	for _, p := range newPacks {
+		if _, err := tx.Exec(`INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`,
+			p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
+			return nil, fmt.Errorf("insert new pack %s: %w", p.PackID, err)
+		}
+	}
+	for _, m := range moves {
+		if _, err := tx.Exec(`UPDATE blobs SET pack_id = ?, pack_offset = ? WHERE hash = ?`,
+			m.NewPackID, m.NewOffset, m.Hash); err != nil {
+			return nil, fmt.Errorf("move blob %s: %w", m.Hash, err)
+		}
+	}
+	for _, h := range deadBlobHashes {
+		var refCnt int
+		_ = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM extents WHERE blob_hash=?) + (SELECT COUNT(*) FROM snap_extents WHERE blob_hash=?)`, h, h).Scan(&refCnt)
+		if refCnt > 0 {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM blobs WHERE hash = ?`, h); err != nil {
+			return nil, fmt.Errorf("delete dead blob %s: %w", h, err)
+		}
+	}
+	for _, pid := range oldPackIDs {
+		var rem int
+		_ = tx.QueryRow(`SELECT COUNT(*) FROM blobs WHERE pack_id = ?`, pid).Scan(&rem)
+		if rem > 0 {
+			continue
+		}
+		if _, err := tx.Exec(`DELETE FROM packs WHERE pack_id = ?`, pid); err != nil {
+			return nil, fmt.Errorf("delete old pack %s: %w", pid, err)
+		}
+		removedPackIDs = append(removedPackIDs, pid)
+	}
+	return removedPackIDs, tx.Commit()
+}
+
+func (s *Store) GetOffload(origPath string) (*OffloadRecord, error) {
+	var r OffloadRecord
+	err := s.rdb.QueryRow(`SELECT id, orig_path, root_ino, created_ns FROM offloads WHERE orig_path = ?`, origPath).
+		Scan(&r.ID, &r.OrigPath, &r.RootIno, &r.CreatedNS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	return &r, err
+}
+
+func (s *Store) DeleteSubtree(rootIno int64) error {
+	if rootIno == 1 {
+		return errors.New("cannot delete root")
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	rows, err := tx.Query(`
+		WITH RECURSIVE tree(ino) AS (
+			SELECT ?
+			UNION ALL
+			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+		)
+		SELECT ino FROM tree`, rootIno)
+	if err != nil {
+		return err
+	}
+	var inos []int64
+	for rows.Next() {
+		var id int64
+		_ = rows.Scan(&id)
+		inos = append(inos, id)
+	}
+	rows.Close()
+	_, _ = tx.Exec(`DELETE FROM dents WHERE child_ino = ?`, rootIno)
+	for _, id := range inos {
+		_, _ = tx.Exec(`DELETE FROM dents WHERE parent_ino = ?`, id)
+		_, _ = tx.Exec(`DELETE FROM inodes WHERE ino = ?`, id)
+	}
+	return tx.Commit()
+}

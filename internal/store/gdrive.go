@@ -1,0 +1,654 @@
+package store
+
+import (
+	"bufio"
+	"bytes"
+	"context"
+	"crypto/tls"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"io"
+	"math/rand/v2"
+	"mime/multipart"
+	"net/http"
+	"net/textproto"
+	"net/url"
+	"os"
+	"strings"
+	"sync"
+	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
+)
+
+const (
+	driveFilesAPI       = "https://www.googleapis.com/drive/v3/files"
+	driveUploadAPI      = "https://www.googleapis.com/upload/drive/v3/files"
+	driveFolderMime     = "application/vnd.google-apps.folder"
+	resumableChunkBytes = 16 * 1024 * 1024 // 16 MiB chunks: avoids timeouts on 30-50 Mbps uplinks
+)
+
+type GDriveConfig struct {
+	ClientID     string       `json:"client_id"`
+	ClientSecret string       `json:"client_secret"`
+	Token        oauth2.Token `json:"token"`
+	VaultFolder  string       `json:"vault_folder"` // e.g. "hollow-vault"
+	ProxyURL     string       `json:"proxy_url"`    // optional; falls back to env HTTPS_PROXY
+	RPSLimit     float64      `json:"rps_limit"`    // default 24 req/s
+}
+
+// LoadRcloneGDriveConfig parses client_id, client_secret, and token from an rclone.conf section.
+func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfig, error) {
+	f, err := os.Open(confPath)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+
+	cfg := &GDriveConfig{VaultFolder: vaultFolder, RPSLimit: 24}
+	inSec := false
+	header := "[" + section + "]"
+	sc := bufio.NewScanner(f)
+	for sc.Scan() {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" || strings.HasPrefix(line, "#") || strings.HasPrefix(line, ";") {
+			continue
+		}
+		if strings.HasPrefix(line, "[") && strings.HasSuffix(line, "]") {
+			inSec = (line == header)
+			continue
+		}
+		if !inSec {
+			continue
+		}
+		k, v, ok := strings.Cut(line, "=")
+		if !ok {
+			continue
+		}
+		k = strings.TrimSpace(k)
+		v = strings.TrimSpace(v)
+		switch k {
+		case "client_id":
+			cfg.ClientID = v
+		case "client_secret":
+			cfg.ClientSecret = v
+		case "token":
+			if err := json.Unmarshal([]byte(v), &cfg.Token); err != nil {
+				return nil, fmt.Errorf("parse rclone token json: %w", err)
+			}
+		}
+	}
+	if err := sc.Err(); err != nil {
+		return nil, err
+	}
+	if cfg.Token.RefreshToken == "" && cfg.Token.AccessToken == "" {
+		return nil, fmt.Errorf("section %q in %s missing OAuth token", section, confPath)
+	}
+	if cfg.VaultFolder == "" {
+		cfg.VaultFolder = "hollow-vault"
+	}
+	return cfg, nil
+}
+
+type GDrive struct {
+	cfg      GDriveConfig
+	httpCli  *http.Client
+	ts       oauth2.TokenSource
+	limiter  *rate.Limiter
+	stats    Stats
+
+	folderMu sync.Mutex
+	folders  map[string]string // "parentID/name" -> folderID
+	rootID   string            // vault root folder ID
+	packsID  string            // vault/packs folder ID
+	metaID   string            // vault/meta folder ID
+}
+
+func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
+	if cfg.RPSLimit <= 0 {
+		cfg.RPSLimit = 24
+	}
+	if cfg.VaultFolder == "" {
+		cfg.VaultFolder = "hollow-vault"
+	}
+	proxyFn := http.ProxyFromEnvironment
+	if cfg.ProxyURL != "" {
+		pu, err := url.Parse(cfg.ProxyURL)
+		if err != nil {
+			return nil, fmt.Errorf("invalid proxy url: %w", err)
+		}
+		proxyFn = http.ProxyURL(pu)
+	}
+	// Use HTTP/1.1 keep-alive connection pool rather than HTTP/2 multiplexing:
+	// over high-RTT (~220ms) proxies, Go's single-connection HTTP/2 flow-control window
+	// severely throttles concurrent uploads/downloads compared to per-stream TCP windows.
+	tr := &http.Transport{
+		Proxy:                 proxyFn,
+		ForceAttemptHTTP2:     false,
+		TLSNextProto:          make(map[string]func(authority string, c *tls.Conn) http.RoundTripper),
+		MaxIdleConns:          64,
+		MaxIdleConnsPerHost:   64,
+		MaxConnsPerHost:       64,
+		IdleConnTimeout:       90 * time.Second,
+		TLSHandshakeTimeout:   20 * time.Second,
+		ResponseHeaderTimeout: 90 * time.Second,
+	}
+	baseCli := &http.Client{Transport: tr}
+	oauthCfg := &oauth2.Config{
+		ClientID:     cfg.ClientID,
+		ClientSecret: cfg.ClientSecret,
+		Endpoint: oauth2.Endpoint{
+			AuthURL:  "https://accounts.google.com/o/oauth2/auth",
+			TokenURL: "https://oauth2.googleapis.com/token",
+		},
+	}
+	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, baseCli)
+	ts := oauthCfg.TokenSource(tsCtx, &cfg.Token)
+
+	g := &GDrive{
+		cfg:     cfg,
+		httpCli: baseCli,
+		ts:      ts,
+		limiter: rate.NewLimiter(rate.Limit(cfg.RPSLimit), 32),
+		folders: make(map[string]string),
+	}
+	// Ensure vault root, packs/, meta/ folders exist.
+	rootID, err := g.ensurePath(ctx, "root", strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
+	if err != nil {
+		return nil, fmt.Errorf("ensure vault folder %q: %w", cfg.VaultFolder, err)
+	}
+	packsID, err := g.ensureFolder(ctx, rootID, "packs")
+	if err != nil {
+		return nil, err
+	}
+	metaID, err := g.ensureFolder(ctx, rootID, "meta")
+	if err != nil {
+		return nil, err
+	}
+	g.rootID = rootID
+	g.packsID = packsID
+	g.metaID = metaID
+	return g, nil
+}
+
+func (g *GDrive) Stats() *Stats { return &g.stats }
+
+func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
+	const maxAttempts = 6
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		if err := g.limiter.Wait(ctx); err != nil {
+			return nil, err
+		}
+		tok, err := g.ts.Token()
+		if err != nil {
+			return nil, fmt.Errorf("oauth token: %w", err)
+		}
+		req, err := buildReq()
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Authorization", "Bearer "+tok.AccessToken)
+
+		resp, err := g.httpCli.Do(req)
+		if err == nil {
+			if resp.StatusCode >= 200 && resp.StatusCode < 300 || resp.StatusCode == 308 {
+				return resp, nil
+			}
+			body, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+			_ = resp.Body.Close()
+			retryable := resp.StatusCode == 429 || resp.StatusCode >= 500 ||
+				(resp.StatusCode == 403 && (strings.Contains(string(body), "RateLimit") || strings.Contains(string(body), "rateLimit") || strings.Contains(string(body), "userRateLimitExceeded")))
+			lastErr = fmt.Errorf("gdrive HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			if !retryable {
+				return nil, lastErr
+			}
+		} else {
+			if ctx.Err() != nil {
+				return nil, ctx.Err()
+			}
+			lastErr = err
+		}
+		g.stats.Retries.Add(1)
+		backoff := time.Duration(300<<attempt)*time.Millisecond + time.Duration(rand.IntN(250))*time.Millisecond
+		if backoff > 10*time.Second {
+			backoff = 10 * time.Second
+		}
+		t := time.NewTimer(backoff)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
+	}
+	return nil, fmt.Errorf("gdrive retries exhausted: %w", lastErr)
+}
+
+func (g *GDrive) ensurePath(ctx context.Context, parentID string, parts []string) (string, error) {
+	cur := parentID
+	for _, p := range parts {
+		if p == "" {
+			continue
+		}
+		var err error
+		cur, err = g.ensureFolder(ctx, cur, p)
+		if err != nil {
+			return "", err
+		}
+	}
+	return cur, nil
+}
+
+func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (string, error) {
+	key := parentID + "/" + name
+	g.folderMu.Lock()
+	if id, ok := g.folders[key]; ok {
+		g.folderMu.Unlock()
+		return id, nil
+	}
+	g.folderMu.Unlock()
+
+	// Search first
+	q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
+		strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
+	u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	})
+	if err != nil {
+		return "", err
+	}
+	var listRes struct {
+		Files []struct{ ID string `json:"id"` } `json:"files"`
+	}
+	err = json.NewDecoder(resp.Body).Decode(&listRes)
+	_ = resp.Body.Close()
+	if err != nil {
+		return "", err
+	}
+	if len(listRes.Files) > 0 {
+		id := listRes.Files[0].ID
+		g.folderMu.Lock()
+		g.folders[key] = id
+		g.folderMu.Unlock()
+		return id, nil
+	}
+
+	// Create folder
+	metaBody, _ := json.Marshal(map[string]any{
+		"name":     name,
+		"mimeType": driveFolderMime,
+		"parents":  []string{parentID},
+	})
+	resp, err = g.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveFilesAPI+"?fields=id", bytes.NewReader(metaBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	var createRes struct{ ID string `json:"id"` }
+	err = json.NewDecoder(resp.Body).Decode(&createRes)
+	_ = resp.Body.Close()
+	if err != nil {
+		return "", err
+	}
+	g.folderMu.Lock()
+	g.folders[key] = createRes.ID
+	g.folderMu.Unlock()
+	return createRes.ID, nil
+}
+
+func (g *GDrive) PutPack(ctx context.Context, packID string, data []byte) (string, error) {
+	shard := "00"
+	if len(packID) >= 2 {
+		shard = packID[len(packID)-2:]
+	}
+	parentID, err := g.ensureFolder(ctx, g.packsID, shard)
+	if err != nil {
+		return "", err
+	}
+	return g.uploadBytes(ctx, parentID, packID+".hpk", data)
+}
+
+func (g *GDrive) PutSnapshot(ctx context.Context, name string, r io.Reader, size int64) (string, error) {
+	data, err := io.ReadAll(r)
+	if err != nil {
+		return "", err
+	}
+	return g.uploadBytes(ctx, g.metaID, name, data)
+}
+
+func (g *GDrive) uploadBytes(ctx context.Context, parentID, filename string, data []byte) (string, error) {
+	if len(data) <= 5*1024*1024 {
+		return g.uploadMultipart(ctx, parentID, filename, data)
+	}
+	return g.uploadResumable(ctx, parentID, filename, data)
+}
+
+func (g *GDrive) uploadMultipart(ctx context.Context, parentID, filename string, data []byte) (string, error) {
+	var body bytes.Buffer
+	mw := multipart.NewWriter(&body)
+
+	h1 := make(textproto.MIMEHeader)
+	h1.Set("Content-Type", "application/json; charset=UTF-8")
+	p1, err := mw.CreatePart(h1)
+	if err != nil {
+		return "", err
+	}
+	_ = json.NewEncoder(p1).Encode(map[string]any{
+		"name":    filename,
+		"parents": []string{parentID},
+	})
+
+	h2 := make(textproto.MIMEHeader)
+	h2.Set("Content-Type", "application/octet-stream")
+	p2, err := mw.CreatePart(h2)
+	if err != nil {
+		return "", err
+	}
+	if _, err := p2.Write(data); err != nil {
+		return "", err
+	}
+	if err := mw.Close(); err != nil {
+		return "", err
+	}
+
+	raw := body.Bytes()
+	ct := "multipart/related; boundary=" + mw.Boundary()
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveUploadAPI+"?uploadType=multipart&fields=id,size", bytes.NewReader(raw))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", ct)
+		return req, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	defer resp.Body.Close()
+	var res struct {
+		ID string `json:"id"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+		return "", err
+	}
+	if res.ID == "" {
+		return "", errors.New("gdrive multipart upload returned empty id")
+	}
+	g.stats.PutRequests.Add(1)
+	g.stats.PutBytes.Add(int64(len(data)))
+	return res.ID, nil
+}
+
+func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string, data []byte) (string, error) {
+	metaBody, _ := json.Marshal(map[string]any{
+		"name":    filename,
+		"parents": []string{parentID},
+	})
+	initResp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveUploadAPI+"?uploadType=resumable&fields=id,size", bytes.NewReader(metaBody))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
+		req.Header.Set("X-Upload-Content-Type", "application/octet-stream")
+		req.Header.Set("X-Upload-Content-Length", fmt.Sprintf("%d", len(data)))
+		return req, nil
+	})
+	if err != nil {
+		return "", err
+	}
+	uploadURI := initResp.Header.Get("Location")
+	_ = initResp.Body.Close()
+	if uploadURI == "" {
+		return "", errors.New("gdrive resumable init missing Location header")
+	}
+
+	total := len(data)
+	for off := 0; off < total; {
+		end := off + resumableChunkBytes
+		if end > total {
+			end = total
+		}
+		chunk := data[off:end]
+		cr := fmt.Sprintf("bytes %d-%d/%d", off, end-1, total)
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURI, bytes.NewReader(chunk))
+			if err != nil {
+				return nil, err
+			}
+			req.Header.Set("Content-Type", "application/octet-stream")
+			req.Header.Set("Content-Range", cr)
+			req.ContentLength = int64(len(chunk))
+			return req, nil
+		})
+		if err != nil {
+			return "", fmt.Errorf("resumable chunk %s: %w", cr, err)
+		}
+		if resp.StatusCode == 308 {
+			_ = resp.Body.Close()
+			off = end
+			continue
+		}
+		defer resp.Body.Close()
+		var res struct {
+			ID string `json:"id"`
+		}
+		if err := json.NewDecoder(resp.Body).Decode(&res); err != nil {
+			return "", err
+		}
+		if res.ID == "" {
+			return "", errors.New("gdrive resumable upload returned empty id")
+		}
+		g.stats.PutRequests.Add(1)
+		g.stats.PutBytes.Add(int64(total))
+		return res.ID, nil
+	}
+	return "", errors.New("resumable upload loop exited without completion")
+}
+
+func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error) {
+	u := driveFilesAPI + "/" + url.PathEscape(remoteID) + "?alt=media"
+	const maxAttempts = 5
+	var lastErr error
+	for attempt := 0; attempt < maxAttempts; attempt++ {
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			req, err := http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			if err != nil {
+				return nil, err
+			}
+			if length >= 0 {
+				req.Header.Set("Range", fmt.Sprintf("bytes=%d-%d", offset, offset+length-1))
+			}
+			return req, nil
+		})
+		if err != nil {
+			return nil, err
+		}
+		var b []byte
+		if length >= 0 {
+			buf := bytes.NewBuffer(make([]byte, 0, length))
+			_, err = io.Copy(buf, resp.Body)
+			b = buf.Bytes()
+		} else {
+			b, err = io.ReadAll(resp.Body)
+		}
+		_ = resp.Body.Close()
+		if err == nil && (length < 0 || int64(len(b)) == length) {
+			g.stats.GetRequests.Add(1)
+			g.stats.GetBytes.Add(int64(len(b)))
+			return b, nil
+		}
+		if err == nil {
+			lastErr = fmt.Errorf("short read from gdrive %s: got %d want %d", remoteID, len(b), length)
+		} else {
+			lastErr = err
+		}
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		g.stats.Retries.Add(1)
+		time.Sleep(time.Duration(250<<attempt) * time.Millisecond)
+	}
+	return nil, lastErr
+}
+
+func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
+	u := driveFilesAPI + "/" + url.PathEscape(remoteID)
+	body := []byte(`{"trashed":true}`)
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(body))
+		if err != nil {
+			return nil, err
+		}
+		req.Header.Set("Content-Type", "application/json")
+		return req, nil
+	})
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
+	u := driveFilesAPI + "/" + url.PathEscape(remoteID)
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
+	})
+	if err != nil {
+		return err
+	}
+	_ = resp.Body.Close()
+	return nil
+}
+
+func (g *GDrive) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
+	q := fmt.Sprintf("'%s' in parents and trashed=false", g.metaID)
+	u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=files(id,name,size,modifiedTime)&pageSize=50"
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+	})
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	var listRes struct {
+		Files []struct {
+			ID           string `json:"id"`
+			Name         string `json:"name"`
+			Size         int64  `json:"size,string"`
+			ModifiedTime string `json:"modifiedTime"`
+		} `json:"files"`
+	}
+	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
+		return nil, err
+	}
+	out := make([]SnapshotInfo, 0, len(listRes.Files))
+	for _, f := range listRes.Files {
+		mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+		out = append(out, SnapshotInfo{
+			Name:     f.Name,
+			RemoteID: f.ID,
+			Size:     f.Size,
+			ModTime:  mt,
+		})
+	}
+	return out, nil
+}
+
+// ListPacks enumerates all non-trashed .hpk files across all shard folders under packs/.
+func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
+	var shardIDs []string
+	pageToken := ""
+	for {
+		q := fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime)
+		u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id)&pageSize=500"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			NextPageToken string                `json:"nextPageToken"`
+			Files         []struct{ ID string } `json:"files"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range res.Files {
+			shardIDs = append(shardIDs, f.ID)
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+
+	var out []SnapshotInfo
+	for _, sid := range shardIDs {
+		pt := ""
+		for {
+			q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
+			u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
+			if pt != "" {
+				u += "&pageToken=" + url.QueryEscape(pt)
+			}
+			resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+				return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			})
+			if err != nil {
+				return nil, err
+			}
+			var res struct {
+				NextPageToken string `json:"nextPageToken"`
+				Files         []struct {
+					ID           string `json:"id"`
+					Name         string `json:"name"`
+					Size         int64  `json:"size,string"`
+					ModifiedTime string `json:"modifiedTime"`
+				} `json:"files"`
+			}
+			err = json.NewDecoder(resp.Body).Decode(&res)
+			_ = resp.Body.Close()
+			if err != nil {
+				return nil, err
+			}
+			for _, f := range res.Files {
+				if !strings.HasSuffix(f.Name, ".hpk") {
+					continue
+				}
+				mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+				out = append(out, SnapshotInfo{
+					Name:     f.Name,
+					RemoteID: f.ID,
+					Size:     f.Size,
+					ModTime:  mt,
+				})
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			pt = res.NextPageToken
+		}
+	}
+	return out, nil
+}
+
+// VaultRootID returns the Drive folder ID of the vault root (for cleanup/inspection).
+func (g *GDrive) VaultRootID() string { return g.rootID }

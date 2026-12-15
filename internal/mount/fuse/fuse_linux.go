@@ -1,0 +1,364 @@
+//go:build linux && !cgofuse
+
+package fusemount
+
+import (
+	"context"
+	"errors"
+	"io"
+	"os"
+	"syscall"
+	"time"
+
+	"github.com/hanwen/go-fuse/v2/fs"
+	"github.com/hanwen/go-fuse/v2/fuse"
+	"github.com/zan/hollow/internal/meta"
+	"github.com/zan/hollow/internal/vfs"
+)
+
+type Server struct {
+	srv *fuse.Server
+}
+
+func Available() bool { return true }
+
+func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
+	var err error
+	mountPoint, err = prepareMountPoint(mountPoint)
+	if err != nil {
+		return nil, err
+	}
+	root := &node{hfs: hfs, ino: 1}
+	attrTO := 5 * time.Second
+	entryTO := 5 * time.Second
+	opts := &fs.Options{
+		MountOptions: fuse.MountOptions{
+			AllowOther:          opt.AllowOther,
+			FsName:              "hollow",
+			Name:                "hollow",
+			MaxWrite:            1 << 20,
+			MaxBackground:       64,
+			CongestionThreshold: 48,
+			Options:             opt.ExtraOpts,
+		},
+		AttrTimeout:  &attrTO,
+		EntryTimeout: &entryTO,
+	}
+	srv, err := fs.Mount(mountPoint, root, opts)
+	if err != nil {
+		return nil, err
+	}
+	waitMountVisible(mountPoint, 5*time.Second)
+	return &Server{srv: srv}, nil
+}
+
+func (s *Server) Wait()          { s.srv.Wait() }
+func (s *Server) Unmount() error { return s.srv.Unmount() }
+
+type node struct {
+	fs.Inode
+	hfs *vfs.FS
+	ino int64
+}
+
+var (
+	_ fs.NodeLookuper   = (*node)(nil)
+	_ fs.NodeGetattrer  = (*node)(nil)
+	_ fs.NodeReaddirer  = (*node)(nil)
+	_ fs.NodeOpener     = (*node)(nil)
+	_ fs.NodeCreater    = (*node)(nil)
+	_ fs.NodeMkdirer    = (*node)(nil)
+	_ fs.NodeUnlinker   = (*node)(nil)
+	_ fs.NodeRmdirer    = (*node)(nil)
+	_ fs.NodeRenamer    = (*node)(nil)
+	_ fs.NodeSymlinker  = (*node)(nil)
+	_ fs.NodeReadlinker = (*node)(nil)
+	_ fs.NodeSetattrer  = (*node)(nil)
+	_ fs.NodeStatfser   = (*node)(nil)
+)
+
+func toErrno(err error) syscall.Errno {
+	if err == nil {
+		return 0
+	}
+	switch {
+	case errors.Is(err, meta.ErrNotFound), errors.Is(err, os.ErrNotExist):
+		return syscall.ENOENT
+	case errors.Is(err, meta.ErrExists), errors.Is(err, os.ErrExist):
+		return syscall.EEXIST
+	case errors.Is(err, meta.ErrNotEmpty):
+		return syscall.ENOTEMPTY
+	case errors.Is(err, meta.ErrNotDir):
+		return syscall.ENOTDIR
+	case errors.Is(err, meta.ErrIsDir):
+		return syscall.EISDIR
+	case errors.Is(err, meta.ErrReadOnly):
+		return syscall.EROFS
+	default:
+		return syscall.EIO
+	}
+}
+
+func fillAttr(n *meta.Inode, out *fuse.Attr) {
+	out.Ino = uint64(n.Ino)
+	out.Size = uint64(n.Size)
+	out.Blocks = (uint64(n.Size) + 511) / 512
+	out.Blksize = 65536
+	mt := time.Unix(0, n.MtimeNS)
+	ct := time.Unix(0, n.CtimeNS)
+	out.SetTimes(&mt, &mt, &ct)
+	out.Uid = uint32(os.Getuid())
+	out.Gid = uint32(os.Getgid())
+	switch n.Kind {
+	case meta.KindDir:
+		out.Mode = syscall.S_IFDIR | (n.Mode & 0o7777)
+		out.Nlink = 2
+	case meta.KindSymlink:
+		out.Mode = syscall.S_IFLNK | 0o777
+		out.Nlink = 1
+	default:
+		out.Mode = syscall.S_IFREG | (n.Mode & 0o7777)
+		out.Nlink = 1
+	}
+}
+
+func fuseFileMode(kind meta.InodeKind) uint32 {
+	switch kind {
+	case meta.KindDir:
+		return syscall.S_IFDIR
+	case meta.KindSymlink:
+		return syscall.S_IFLNK
+	default:
+		return syscall.S_IFREG
+	}
+}
+
+func (n *node) newChild(ctx context.Context, m *meta.Inode) *fs.Inode {
+	stable := fs.StableAttr{
+		Mode: fuseFileMode(m.Kind),
+		Ino:  uint64(m.Ino),
+	}
+	return n.NewInode(ctx, &node{hfs: n.hfs, ino: m.Ino}, stable)
+}
+
+func (n *node) Getattr(ctx context.Context, f fs.FileHandle, out *fuse.AttrOut) syscall.Errno {
+	m, err := n.hfs.GetAttr(n.ino)
+	if err != nil {
+		return toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return 0
+}
+
+func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	m, err := n.hfs.Lookup(n.ino, name)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return n.newChild(ctx, m), 0
+}
+
+func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	entries, err := n.hfs.ReadDir(n.ino)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	list := make([]fuse.DirEntry, 0, len(entries))
+	for _, e := range entries {
+		list = append(list, fuse.DirEntry{
+			Mode: fuseFileMode(e.Inode.Kind),
+			Name: e.Name,
+			Ino:  uint64(e.Inode.Ino),
+		})
+	}
+	return fs.NewListDirStream(list), 0
+}
+
+func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
+	writable := (flags & (syscall.O_WRONLY | syscall.O_RDWR | syscall.O_APPEND | syscall.O_TRUNC)) != 0
+	if flags&syscall.O_TRUNC != 0 {
+		if err := n.hfs.Truncate(ctx, n.ino, 0); err != nil {
+			return nil, 0, toErrno(err)
+		}
+	}
+	fh := &fileHandle{hfs: n.hfs, ino: n.ino, writable: writable}
+	if writable {
+		wh, err := n.hfs.OpenWrite(ctx, n.ino)
+		if err != nil {
+			return nil, 0, toErrno(err)
+		}
+		fh.wh = wh
+	}
+	return fh, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+func (n *node) Create(ctx context.Context, name string, flags uint32, mode uint32, out *fuse.EntryOut) (*fs.Inode, fs.FileHandle, uint32, syscall.Errno) {
+	m, err := n.hfs.CreateFile(n.ino, name, mode&0o7777)
+	if errors.Is(err, meta.ErrExists) && flags&syscall.O_EXCL == 0 {
+		m, err = n.hfs.Lookup(n.ino, name)
+		if err == nil && flags&syscall.O_TRUNC != 0 {
+			_ = n.hfs.Truncate(ctx, m.Ino, 0)
+			m.Size = 0
+		}
+	}
+	if err != nil {
+		return nil, nil, 0, toErrno(err)
+	}
+	wh, err := n.hfs.OpenWrite(ctx, m.Ino)
+	if err != nil {
+		return nil, nil, 0, toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	fh := &fileHandle{hfs: n.hfs, ino: m.Ino, writable: true, wh: wh}
+	return n.newChild(ctx, m), fh, fuse.FOPEN_KEEP_CACHE, 0
+}
+
+func (n *node) Mkdir(ctx context.Context, name string, mode uint32, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	m, err := n.hfs.Mkdir(n.ino, name, mode&0o7777)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return n.newChild(ctx, m), 0
+}
+
+func (n *node) Unlink(ctx context.Context, name string) syscall.Errno {
+	return toErrno(n.hfs.Unlink(n.ino, name))
+}
+
+func (n *node) Rmdir(ctx context.Context, name string) syscall.Errno {
+	return toErrno(n.hfs.Rmdir(n.ino, name))
+}
+
+func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedder, newName string, flags uint32) syscall.Errno {
+	np, ok := newParent.(*node)
+	if !ok {
+		return syscall.EINVAL
+	}
+	return toErrno(n.hfs.Rename(n.ino, name, np.ino, newName))
+}
+
+func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	m, err := n.hfs.Symlink(n.ino, name, target)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return n.newChild(ctx, m), 0
+}
+
+func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
+	m, err := n.hfs.GetAttr(n.ino)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	return []byte(m.Target), 0
+}
+
+func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
+	if sz, ok := in.GetSize(); ok {
+		if fh, isFH := f.(*fileHandle); isFH && fh != nil && fh.wh != nil {
+			if err := fh.wh.Truncate(int64(sz)); err != nil {
+				return toErrno(err)
+			}
+		} else if err := n.hfs.Truncate(ctx, n.ino, int64(sz)); err != nil {
+			return toErrno(err)
+		}
+	}
+	var modePtr *uint32
+	if m, ok := in.GetMode(); ok {
+		v := m & 0o7777
+		modePtr = &v
+	}
+	var mtimePtr *int64
+	if mt, ok := in.GetMTime(); ok {
+		v := mt.UnixNano()
+		mtimePtr = &v
+	}
+	if modePtr != nil || mtimePtr != nil {
+		if err := n.hfs.SetAttr(n.ino, modePtr, mtimePtr); err != nil {
+			return toErrno(err)
+		}
+	}
+	m, err := n.hfs.GetAttr(n.ino)
+	if err != nil {
+		return toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return 0
+}
+
+func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
+	const blockSize = 65536
+	const totalBytes = 30 * 1024 * 1024 * 1024 * 1024 // 30 TiB virtual capacity
+	out.Bsize = blockSize
+	out.Frsize = blockSize
+	out.Blocks = totalBytes / blockSize
+	out.Bfree = (26 * 1024 * 1024 * 1024 * 1024) / blockSize
+	out.Bavail = out.Bfree
+	out.Files = 1_000_000_000
+	out.Ffree = 999_000_000
+	out.NameLen = 255
+	return 0
+}
+
+type fileHandle struct {
+	hfs      *vfs.FS
+	ino      int64
+	writable bool
+	wh       *vfs.WriteHandle
+}
+
+var (
+	_ fs.FileReader   = (*fileHandle)(nil)
+	_ fs.FileWriter   = (*fileHandle)(nil)
+	_ fs.FileFlusher  = (*fileHandle)(nil)
+	_ fs.FileReleaser = (*fileHandle)(nil)
+)
+
+func (fh *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
+	if fh.wh != nil {
+		n, err := fh.wh.ReadAt(dest, off)
+		if err != nil && !errors.Is(err, io.EOF) {
+			return nil, toErrno(err)
+		}
+		return fuse.ReadResultData(dest[:n]), 0
+	}
+	n, err := fh.hfs.ReadAt(ctx, fh.ino, dest, off)
+	if err != nil && !errors.Is(err, io.EOF) {
+		return nil, toErrno(err)
+	}
+	return fuse.ReadResultData(dest[:n]), 0
+}
+
+func (fh *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
+	if fh.wh != nil {
+		n, err := fh.wh.WriteAt(data, off)
+		if err != nil {
+			return uint32(n), toErrno(err)
+		}
+		return uint32(n), 0
+	}
+	n, err := fh.hfs.WriteAt(ctx, fh.ino, data, off)
+	if err != nil {
+		return uint32(n), toErrno(err)
+	}
+	return uint32(n), 0
+}
+
+func (fh *fileHandle) Flush(ctx context.Context) syscall.Errno {
+	if fh.wh != nil {
+		return toErrno(fh.wh.Flush())
+	}
+	return 0
+}
+
+func (fh *fileHandle) Release(ctx context.Context) syscall.Errno {
+	if fh.wh != nil {
+		err := fh.wh.Close()
+		fh.wh = nil
+		return toErrno(err)
+	}
+	return 0
+}

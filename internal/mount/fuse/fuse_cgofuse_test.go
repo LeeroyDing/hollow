@@ -1,0 +1,122 @@
+//go:build windows || ((darwin || linux) && cgo && cgofuse)
+
+package fusemount
+
+import (
+	"bytes"
+	"context"
+	"path/filepath"
+	"testing"
+
+	"github.com/winfsp/cgofuse/fuse"
+	"github.com/zan/hollow/internal/cache"
+	"github.com/zan/hollow/internal/crypto"
+	"github.com/zan/hollow/internal/meta"
+	"github.com/zan/hollow/internal/pack"
+	"github.com/zan/hollow/internal/store"
+	"github.com/zan/hollow/internal/vfs"
+)
+
+func TestCgoFUSEOperationsEndToEnd(t *testing.T) {
+	base := t.TempDir()
+	m, err := meta.Open(filepath.Join(base, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(base, "staging"), filepath.Join(base, "cache"), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.NewLocalDir(filepath.Join(base, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 11
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	hfs := vfs.New(vfs.DefaultConfig(), pcfg, mk, m, c, b)
+	cfs := newCgoFS(hfs)
+
+	var sfs fuse.Statfs_t
+	if rc := cfs.Statfs("/", &sfs); rc != 0 || sfs.Blocks == 0 {
+		t.Fatalf("Statfs failed rc=%d blocks=%d", rc, sfs.Blocks)
+	}
+	if rc := cfs.Mkdir("/photos", 0o755); rc != 0 {
+		t.Fatalf("Mkdir failed: %d", rc)
+	}
+	rc, fh := cfs.Create("/photos/a.jpg", fuse.O_RDWR|fuse.O_CREAT, 0o644)
+	if rc != 0 {
+		t.Fatalf("Create failed: %d", rc)
+	}
+	payload, _ := crypto.RandomBytes(128 * 1024)
+	if n := cfs.Write("/photos/a.jpg", payload, 0, fh); n != len(payload) {
+		t.Fatalf("Write returned %d want %d", n, len(payload))
+	}
+	var st fuse.Stat_t
+	if rc := cfs.Getattr("/photos/a.jpg", &st, fh); rc != 0 || st.Size != int64(len(payload)) {
+		t.Fatalf("live Getattr rc=%d size=%d", rc, st.Size)
+	}
+	if rc := cfs.Flush("/photos/a.jpg", fh); rc != 0 {
+		t.Fatalf("Flush failed: %d", rc)
+	}
+	if rc := cfs.Release("/photos/a.jpg", fh); rc != 0 {
+		t.Fatalf("Release failed: %d", rc)
+	}
+
+	rc, dfh := cfs.Opendir("/photos")
+	if rc != 0 {
+		t.Fatalf("Opendir failed: %d", rc)
+	}
+	seen := map[string]int64{}
+	cfs.Readdir("/photos", func(name string, st *fuse.Stat_t, ofst int64) bool {
+		seen[name] = st.Size
+		return true
+	}, 0, dfh)
+	cfs.Releasedir("/photos", dfh)
+	if seen["a.jpg"] != int64(len(payload)) {
+		t.Fatalf("ReaddirPlus missing/wrong size for a.jpg: %+v", seen)
+	}
+
+	if err := hfs.FlushAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hfs.Evict("/"); err != nil {
+		t.Fatal(err)
+	}
+	rc, rfh := cfs.Open("/photos/a.jpg", fuse.O_RDONLY)
+	if rc != 0 {
+		t.Fatalf("Open failed: %d", rc)
+	}
+	got := make([]byte, len(payload))
+	if n := cfs.Read("/photos/a.jpg", got, 0, rfh); n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("cold Read mismatch n=%d", n)
+	}
+	cfs.Release("/photos/a.jpg", rfh)
+
+	if rc := cfs.Rename("/photos/a.jpg", "/photos/b.jpg"); rc != 0 {
+		t.Fatalf("Rename failed: %d", rc)
+	}
+	if rc := cfs.Symlink("b.jpg", "/photos/link.jpg"); rc != 0 {
+		t.Fatalf("Symlink failed: %d", rc)
+	}
+	if rc, tgt := cfs.Readlink("/photos/link.jpg"); rc != 0 || tgt != "b.jpg" {
+		t.Fatalf("Readlink rc=%d tgt=%q", rc, tgt)
+	}
+	if rc := cfs.Truncate("/photos/b.jpg", 1024, ^uint64(0)); rc != 0 {
+		t.Fatalf("Truncate failed: %d", rc)
+	}
+	if rc := cfs.Getattr("/photos/b.jpg", &st, ^uint64(0)); rc != 0 || st.Size != 1024 {
+		t.Fatalf("post-truncate Getattr rc=%d size=%d", rc, st.Size)
+	}
+	if rc := cfs.Unlink("/photos/b.jpg"); rc != 0 {
+		t.Fatalf("Unlink b.jpg failed: %d", rc)
+	}
+	if rc := cfs.Unlink("/photos/link.jpg"); rc != 0 {
+		t.Fatalf("Unlink link.jpg failed: %d", rc)
+	}
+	if rc := cfs.Rmdir("/photos"); rc != 0 {
+		t.Fatalf("Rmdir failed: %d", rc)
+	}
+}
