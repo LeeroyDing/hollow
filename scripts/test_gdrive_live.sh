@@ -147,7 +147,8 @@ def sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 def hcli(cmd, *args):
-    return subprocess.check_output([hbin, cmd, "--data-dir", data_dir, *args], text=True)
+    parts = cmd.split()
+    return subprocess.check_output([hbin, *parts, "--data-dir", data_dir, *args], text=True)
 
 # --- G1: 8-way concurrent writers (24 small + 3 oversized 2.5 MiB files) ---
 os.makedirs(os.path.join(mnt, "batch"), exist_ok=True)
@@ -171,11 +172,11 @@ manifest = {}
 with concurrent.futures.ThreadPoolExecutor(max_workers=8) as ex:
     for rel, h in ex.map(write_one, files.items()):
         manifest[rel] = h
-hcli("flush")
+hcli("cloud flush")
 print(f"[G1 PASS] 8-way wrote {len(files)} files (~{sum(len(v) for v in files.values())/(1<<20):.1f} MiB) & flushed to Google Drive in {time.time()-t0:.1f}s")
 
 # --- G2: Evict("/") + 16-way cold thundering herd read from real Google Drive ---
-hcli("evict", "/")
+hcli("cloud evict", "/")
 t1 = time.time()
 herd_targets = list(manifest.items()) * 2  # 54 concurrent cold reads hitting same packs!
 def read_verify(item):
@@ -202,7 +203,7 @@ for i in [1, 3, 5]:
         f.write(raw)
     manifest[rel] = sha256(raw)
 
-hcli("flush")
+hcli("cloud flush")
 gc_out = hcli("gc", "--min-live", "0.60", "--min-pack-mb", "2", "--permanent", "--json")
 gc_rep = json.loads(gc_out)
 print(f"[G3 PASS] Churn + live Google Drive GC complete: reclaimed={gc_rep.get('reclaimed_bytes', 0)/(1<<20):.2f} MiB new_packs={gc_rep.get('new_packs', 0)}")

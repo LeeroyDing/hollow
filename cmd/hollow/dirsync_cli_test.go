@@ -46,13 +46,13 @@ func TestCLISyncDirAndBackupEndToEnd(t *testing.T) {
 	run("init", "--data-dir", dataA, "--backend", "localdir", "--local-dir", cloud, "--master-key", mkHex)
 	run("init", "--data-dir", dataB, "--backend", "localdir", "--local-dir", cloud, "--master-key", mkHex)
 
-	// 2. Register bidirectional sync-dir on both peers + one-way backup on peer A
-	run("sync-dir", "add", "--data-dir", dataA, notesA, "/notes")
-	run("sync-dir", "add", "--data-dir", dataB, notesB, "/notes")
+	// 2. Register bidirectional sync folder on both peers + one-way backup on peer A
+	run("sync", "add", "--data-dir", dataA, notesA, "/notes")
+	run("sync", "add", "--data-dir", dataB, notesB, "/notes")
 	run("backup", "add", "--data-dir", dataA, "--policy", "mirror", "--snapshot=true", bkpSrc, "/backups/src")
 
 	// Verify list JSON
-	listOut := run("sync-dir", "list", "--data-dir", dataA, "--all", "--json")
+	listOut := run("sync", "list", "--data-dir", dataA, "--all", "--json")
 	var regs []dirsync.FolderConfig
 	if err := json.Unmarshal([]byte(listOut), &regs); err != nil || len(regs) != 2 {
 		t.Fatalf("expected 2 registered folders, got %q (err=%v)", listOut, err)
@@ -62,8 +62,8 @@ func TestCLISyncDirAndBackupEndToEnd(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(notesA, "todo.md"), []byte("v0"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	run("sync-dir", "once", "--data-dir", dataA, "--device-id", "cli-a")
-	run("sync-dir", "once", "--data-dir", dataB, "--device-id", "cli-b")
+	run("sync", "now", "--data-dir", dataA, "--device-id", "cli-a")
+	run("sync", "now", "--data-dir", dataB, "--device-id", "cli-b")
 	if got, _ := os.ReadFile(filepath.Join(notesB, "todo.md")); string(got) != "v0" {
 		t.Fatalf("expected v0 on B, got %q", string(got))
 	}
@@ -71,20 +71,20 @@ func TestCLISyncDirAndBackupEndToEnd(t *testing.T) {
 	// Divergent edits on both peers -> conflict
 	_ = os.WriteFile(filepath.Join(notesA, "todo.md"), []byte("edit-from-a"), 0o644)
 	_ = os.WriteFile(filepath.Join(notesB, "todo.md"), []byte("edit-from-b"), 0o644)
-	run("sync-dir", "once", "--data-dir", dataA)
-	run("sync-dir", "once", "--data-dir", dataB)
-	run("sync-dir", "once", "--data-dir", dataA)
+	run("sync", "now", "--data-dir", dataA)
+	run("sync", "now", "--data-dir", dataB)
+	run("sync", "now", "--data-dir", dataA)
 
-	confOut := run("sync-dir", "conflicts", "--data-dir", dataA, "--prefix", "/notes", "--json")
+	confOut := run("sync", "conflicts", "--data-dir", dataA, "--prefix", "/notes", "--json")
 	var confs []dirsync.ConflictEntry
 	if err := json.Unmarshal([]byte(confOut), &confs); err != nil || len(confs) != 1 {
 		t.Fatalf("expected 1 conflict, got %q (err=%v)", confOut, err)
 	}
-	run("sync-dir", "resolve", "--data-dir", dataA, confs[0].Path)
-	run("sync-dir", "once", "--data-dir", dataA)
-	run("sync-dir", "once", "--data-dir", dataB)
+	run("sync", "resolve", "--data-dir", dataA, confs[0].Path)
+	run("sync", "now", "--data-dir", dataA)
+	run("sync", "now", "--data-dir", dataB)
 
-	confAfter := run("sync-dir", "conflicts", "--data-dir", dataB, "--prefix", "/notes", "--json")
+	confAfter := run("sync", "conflicts", "--data-dir", dataB, "--prefix", "/notes", "--json")
 	var confs2 []dirsync.ConflictEntry
 	if err := json.Unmarshal([]byte(confAfter), &confs2); err != nil || len(confs2) != 0 {
 		t.Fatalf("expected 0 conflicts after resolve, got %q", confAfter)
@@ -119,12 +119,12 @@ func TestCLISyncDirAndBackupEndToEnd(t *testing.T) {
 		t.Fatalf("restored v1 content mismatch: %q", string(got))
 	}
 
-	// 5. Status, devices, checkpoint, delete-snapshot, GC, remove
-	run("sync-dir", "status", "--data-dir", dataA, "--pull", "--json")
-	run("sync-dir", "devices", "--data-dir", dataA, "--json")
-	run("sync-dir", "checkpoint", "--data-dir", dataA, "--json")
-	run("backup", "delete-snapshot", "--data-dir", dataA, snapID)
-	run("sync-dir", "gc", "--data-dir", dataA, "--dry-run", "--json")
-	run("sync-dir", "remove", "--data-dir", dataA, "notes")
+	// 5. Unified status, devices, checkpoint, backup delete, unified gc, remove
+	run("status", "--data-dir", dataA, "--pull", "--json")
+	run("sync", "devices", "--data-dir", dataA, "--json")
+	run("sync", "checkpoint", "--data-dir", dataA, "--json")
+	run("backup", "delete", "--data-dir", dataA, snapID)
+	run("gc", "--data-dir", dataA, "--dry-run", "--json")
+	run("sync", "remove", "--data-dir", dataA, "notes")
 	run("backup", "remove", "--data-dir", dataA, "backups-src")
 }

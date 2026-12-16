@@ -12,9 +12,20 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/wspl/hollow/internal/control"
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/dirsync"
 )
+
+func vfsSockAlive(dataDir string) bool {
+	_, err := os.Stat(sockPath(dataDir))
+	return err == nil
+}
+
+func dirsyncDBExists(dataDir string) bool {
+	_, err := os.Stat(filepath.Join(dataDir, "dirsync", "dirsync.db"))
+	return err == nil
+}
 
 type stringSliceFlag []string
 
@@ -98,22 +109,20 @@ func unregisterFolder(dataDir, target string, onlyMode dirsync.Mode) (*dirsync.F
 	return removed, nil
 }
 
-func runSyncDir(args []string) error {
-	if len(args) == 0 {
-		fmt.Println(`Usage: hollow sync-dir <subcommand> [flags]
+func runSync(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		fmt.Println(`Usage: hollow sync <subcommand> [flags]
 
 Subcommands:
   add        Register a native local folder for bidirectional CRDT sync
-  list       List registered sync folders
+  list       List registered sync folders (--all includes backup folders)
   remove     Unregister a sync folder (never deletes local files)
-  once       Run a single bidirectional sync pass (registered folders or ad-hoc <local-dir> [remote-prefix])
+  now        Run a single sync pass (registered folders, ad-hoc <dir>, or mounted VFS with --vfs)
   run        Run continuous background bidirectional sync (no FUSE/WinFsp needed)
-  status     Show dirsync engine stats
   devices    List active devices participating in vault sync
-  conflicts  List unresolved conflicts across the vault
-  resolve    Resolve a projected conflict by vault path
-  checkpoint Upload an encrypted compacted CRDT checkpoint
-  gc         Run multi-device safe two-phase GC (respecting backup snapshot pins)`)
+  conflicts  List unresolved conflict copies across the vault
+  resolve    Resolve a projected conflict copy by vault path
+  checkpoint Upload an encrypted compacted CRDT checkpoint`)
 		return nil
 	}
 	sub := args[0]
@@ -121,7 +130,7 @@ Subcommands:
 
 	switch sub {
 	case "add":
-		fs := flag.NewFlagSet("sync-dir add", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync add", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		id := fs.String("id", "", "optional folder ID (defaults to slug of remote prefix)")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "also exclude build artifacts (node_modules, target, .venv, etc.)")
@@ -130,7 +139,7 @@ Subcommands:
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(subArgs)
 		if fs.NArg() < 1 {
-			return errors.New("usage: hollow sync-dir add [flags] <local-dir> [remote-prefix]")
+			return errors.New("usage: hollow sync add [flags] <local-dir> [remote-prefix]")
 		}
 		localDir := fs.Arg(0)
 		remotePrefix := ""
@@ -157,11 +166,11 @@ Subcommands:
 		if *asJSON {
 			return printJSON(fc)
 		}
-		fmt.Printf("registered bidirectional sync folder %q: %s <-> %s\n", fc.ID, fc.LocalDir, fc.RemotePrefix)
+		fmt.Printf("registered sync folder %q: %s <-> %s\n", fc.ID, fc.LocalDir, fc.RemotePrefix)
 		return nil
 
 	case "list":
-		fs := flag.NewFlagSet("sync-dir list", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync list", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		all := fs.Bool("all", false, "include one-way backup folders as well")
 		asJSON := fs.Bool("json", false, "output JSON")
@@ -181,7 +190,7 @@ Subcommands:
 			return printJSON(out)
 		}
 		if len(out) == 0 {
-			fmt.Println("no sync folders registered (run 'hollow sync-dir add <local-dir> [remote-prefix]')")
+			fmt.Println("no sync folders registered (run 'hollow sync add <local-dir> [remote-prefix]')")
 			return nil
 		}
 		for _, fc := range out {
@@ -194,11 +203,11 @@ Subcommands:
 		return nil
 
 	case "remove":
-		fs := flag.NewFlagSet("sync-dir remove", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync remove", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		_ = fs.Parse(subArgs)
 		if fs.NArg() < 1 {
-			return errors.New("usage: hollow sync-dir remove [--data-dir ...] <id-or-local-dir>")
+			return errors.New("usage: hollow sync remove [--data-dir ...] <id-or-local-dir>")
 		}
 		rem, err := unregisterFolder(*dataDir, fs.Arg(0), dirsync.ModeBidirectional)
 		if err != nil {
@@ -207,9 +216,11 @@ Subcommands:
 		fmt.Printf("unregistered sync folder %q (%s; local files untouched)\n", rem.ID, rem.LocalDir)
 		return nil
 
-	case "once":
-		fs := flag.NewFlagSet("sync-dir once", flag.ExitOnError)
+	case "now":
+		fs := flag.NewFlagSet("sync now", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		vfsMode := fs.Bool("vfs", false, "sync the mounted virtual drive daemon instead of local sync folders")
+		noFlush := fs.Bool("no-flush", false, "skip flushing pending dirty files before syncing (VFS mode)")
 		folderID := fs.String("folder", "", "restrict sync to one registered folder ID")
 		deviceID := fs.String("device-id", "", "optional explicit device ID")
 		compression := fs.String("compression", "fast", "compression mode: off | fast | best")
@@ -217,11 +228,31 @@ Subcommands:
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(subArgs)
 
+		reg, _ := dirsync.LoadFolderRegistry(*dataDir)
+		hasSyncFolders := false
+		for _, fc := range reg {
+			if fc.Mode == dirsync.ModeBidirectional {
+				hasSyncFolders = true
+				break
+			}
+		}
+		if *vfsMode || (fs.NArg() == 0 && !hasSyncFolders && vfsSockAlive(*dataDir)) {
+			rep, err := control.NewClient(sockPath(*dataDir)).SyncNow(!*noFlush)
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(rep)
+			}
+			fmt.Printf("synced device=%s pulled=%d pushed=%d conflicts=%d active_devices=%d\n",
+				rep.DeviceID, rep.PulledOps, rep.PushedOps, rep.Conflicts, rep.ActiveDevs)
+			return nil
+		}
+
 		ctx := context.Background()
 		var folders []dirsync.FolderConfig
 		var opts dirsync.SyncOptions
 		opts.PublishHeartbt = true
-
 		if fs.NArg() >= 1 {
 			localDir := fs.Arg(0)
 			remotePrefix := "/" + filepath.Base(localDir)
@@ -235,17 +266,12 @@ Subcommands:
 				IgnoreDefaults: *ignoreDefaults,
 			}}
 		} else {
-			reg, err := dirsync.LoadFolderRegistry(*dataDir)
-			if err != nil {
-				return err
-			}
 			folders = reg
 			opts.OnlyMode = dirsync.ModeBidirectional
 			if *folderID != "" {
 				opts.FolderIDs = []string{*folderID}
 			}
 		}
-
 		mgr, err := openDirSyncManager(ctx, *dataDir, *deviceID, folders, *compression)
 		if err != nil {
 			return err
@@ -263,7 +289,7 @@ Subcommands:
 		return nil
 
 	case "run":
-		fs := flag.NewFlagSet("sync-dir run", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync run", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		deviceID := fs.String("device-id", "", "optional explicit device ID")
 		all := fs.Bool("all", false, "also run registered one-way backup folders")
@@ -324,7 +350,7 @@ Subcommands:
 		}
 		defer mgr.Close()
 
-		fmt.Printf("hollow sync-dir running (device=%s, folders=%d, scan=%s, sync=%s) — Ctrl-C to stop\n",
+		fmt.Printf("hollow sync running (device=%s, folders=%d, scan=%s, sync=%s) — Ctrl-C to stop\n",
 			mgr.DeviceID(), len(mgr.Folders()), dcfg.ScanInterval, dcfg.SyncInterval)
 		err = mgr.Run(ctx, opts, func(rep *dirsync.SyncReport) {
 			printDirSyncReport(rep)
@@ -334,39 +360,36 @@ Subcommands:
 		}
 		return err
 
-	case "status":
-		fs := flag.NewFlagSet("sync-dir status", flag.ExitOnError)
-		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-		pull := fs.Bool("pull", false, "pull latest cloud changes before reporting")
-		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
-
-		ctx := context.Background()
-		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
-		if err != nil {
-			return err
-		}
-		defer mgr.Close()
-		st, err := mgr.Status(ctx, *pull)
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(st)
-		}
-		fmt.Printf("Device:        %s\n", st.DeviceID)
-		fmt.Printf("Journal Seq:   batch=%d op=%d (pending_ops=%d pending_packs=%d)\n", st.BatchSeq, st.OpSeq, st.PendingOps, st.PendingPacks)
-		fmt.Printf("Packs:         known=%d tombstoned=%d\n", st.KnownPacks, st.TombstonedPack)
-		fmt.Printf("Conflicts:     %d\n", st.Conflicts)
-		fmt.Printf("Active Devs:   %d\n", len(st.ActiveDevices))
-		return nil
-
 	case "devices":
-		fs := flag.NewFlagSet("sync-dir devices", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync devices", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		vfsMode := fs.Bool("vfs", false, "query mounted virtual drive daemon")
 		pull := fs.Bool("pull", true, "pull latest heartbeats from cloud")
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(subArgs)
+
+		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
+			st, err := control.NewClient(sockPath(*dataDir)).SyncStatus()
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(st.ActiveDevices)
+			}
+			if len(st.ActiveDevices) == 0 {
+				fmt.Println("no active devices seen yet (run 'hollow sync now' first)")
+				return nil
+			}
+			for _, d := range st.ActiveDevices {
+				self := ""
+				if d.DeviceID == st.DeviceID {
+					self = " (this device)"
+				}
+				fmt.Printf("%-24s  os=%-8s  hb_seq=%-5d  seen=%s%s\n",
+					d.DeviceID, d.OS, d.Seq, time.Unix(0, d.SeenAtNS).Format("2006-01-02 15:04:05"), self)
+			}
+			return nil
+		}
 
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
@@ -396,11 +419,40 @@ Subcommands:
 		return nil
 
 	case "conflicts":
-		fs := flag.NewFlagSet("sync-dir conflicts", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync conflicts", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		vfsMode := fs.Bool("vfs", false, "query mounted virtual drive daemon")
 		prefix := fs.String("prefix", "", "optional vault prefix filter (e.g. /notes)")
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(subArgs)
+
+		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
+			list, err := control.NewClient(sockPath(*dataDir)).SyncConflicts()
+			if err != nil {
+				return err
+			}
+			if *prefix != "" {
+				norm, _ := dirsync.NormalizeRemotePrefix(*prefix)
+				filtered := list[:0]
+				for _, c := range list {
+					if _, inside := dirsync.StripVaultPrefix(norm, c.Path); inside {
+						filtered = append(filtered, c)
+					}
+				}
+				list = filtered
+			}
+			if *asJSON {
+				return printJSON(list)
+			}
+			if len(list) == 0 {
+				fmt.Println("no unresolved conflicts")
+				return nil
+			}
+			for _, c := range list {
+				fmt.Printf("[%-7s] %s  (primary=%s size=%d rev=%s)\n", c.Kind, c.Path, c.PrimaryPath, c.Size, c.RevID)
+			}
+			return nil
+		}
 
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
@@ -425,11 +477,19 @@ Subcommands:
 		return nil
 
 	case "resolve":
-		fs := flag.NewFlagSet("sync-dir resolve", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync resolve", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		vfsMode := fs.Bool("vfs", false, "resolve via mounted virtual drive daemon")
 		_ = fs.Parse(subArgs)
 		if fs.NArg() < 1 {
-			return errors.New("usage: hollow sync-dir resolve [--data-dir ...] <conflict-vault-path>")
+			return errors.New("usage: hollow sync resolve [--data-dir ...] [--vfs] <conflict-vault-path>")
+		}
+		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
+			if err := control.NewClient(sockPath(*dataDir)).SyncResolve(fs.Arg(0)); err != nil {
+				return err
+			}
+			fmt.Printf("resolved conflict %s\n", fs.Arg(0))
+			return nil
 		}
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
@@ -444,10 +504,23 @@ Subcommands:
 		return nil
 
 	case "checkpoint":
-		fs := flag.NewFlagSet("sync-dir checkpoint", flag.ExitOnError)
+		fs := flag.NewFlagSet("sync checkpoint", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+		vfsMode := fs.Bool("vfs", false, "checkpoint via mounted virtual drive daemon")
 		asJSON := fs.Bool("json", false, "output JSON")
 		_ = fs.Parse(subArgs)
+
+		if *vfsMode || (!dirsyncDBExists(*dataDir) && vfsSockAlive(*dataDir)) {
+			resp, err := control.NewClient(sockPath(*dataDir)).SyncCheckpoint()
+			if err != nil {
+				return err
+			}
+			if *asJSON {
+				return printJSON(resp)
+			}
+			fmt.Printf("uploaded encrypted sync checkpoint: %s\n", resp.Path)
+			return nil
+		}
 
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
@@ -465,37 +538,13 @@ Subcommands:
 		fmt.Printf("uploaded encrypted sync checkpoint: %s\n", p)
 		return nil
 
-	case "gc":
-		fs := flag.NewFlagSet("sync-dir gc", flag.ExitOnError)
-		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-		dryRun := fs.Bool("dry-run", false, "report reclaimable packs without deleting")
-		asJSON := fs.Bool("json", false, "output JSON")
-		_ = fs.Parse(subArgs)
-
-		ctx := context.Background()
-		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
-		if err != nil {
-			return err
-		}
-		defer mgr.Close()
-		rep, err := mgr.RunGC(ctx, *dryRun)
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(rep)
-		}
-		fmt.Printf("gc dry_run=%v tombstoned=%d hard_deleted=%d skipped_unsafe=%d pinned_by_backup=%d reclaimed=%dB\n",
-			rep.DryRun, rep.TombstonedPacks, rep.HardDeleted, rep.SkippedUnsafe, rep.PinnedByBackup, rep.ReclaimedBytes)
-		return nil
-
 	default:
-		return fmt.Errorf("unknown sync-dir subcommand %q", sub)
+		return fmt.Errorf("unknown sync subcommand %q (run 'hollow sync --help')", sub)
 	}
 }
 
 func runBackup(args []string) error {
-	if len(args) == 0 {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
 		fmt.Println(`Usage: hollow backup <subcommand> [flags]
 
 Subcommands:
@@ -505,7 +554,7 @@ Subcommands:
   run              Execute one-way backup (registered folders or ad-hoc <local-dir> [remote-prefix])
   snapshots        List encrypted point-in-time backup snapshots in the cloud vault
   restore          Restore a point-in-time backup snapshot bit-exact into <dest-dir>
-  delete-snapshot  Delete a backup snapshot manifest so GC can reclaim unreferenced packs`)
+  delete           Delete a backup snapshot manifest so GC can reclaim unreferenced packs`)
 		return nil
 	}
 	sub := args[0]
@@ -743,12 +792,12 @@ Subcommands:
 			rep.SnapshotID, rep.RemotePrefix, rep.DestDir, rep.RestoredFiles, rep.RestoredDirs, rep.RestoredBytes, rep.DownloadedBytes)
 		return nil
 
-	case "delete-snapshot":
-		fs := flag.NewFlagSet("backup delete-snapshot", flag.ExitOnError)
+	case "delete":
+		fs := flag.NewFlagSet("backup delete", flag.ExitOnError)
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		_ = fs.Parse(subArgs)
 		if fs.NArg() < 1 {
-			return errors.New("usage: hollow backup delete-snapshot [--data-dir ...] <snapshot-id>")
+			return errors.New("usage: hollow backup delete [--data-dir ...] <snapshot-id>")
 		}
 		ctx := context.Background()
 		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")

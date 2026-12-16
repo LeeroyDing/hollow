@@ -19,6 +19,7 @@ import (
 	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/control"
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/dirsync"
 	"github.com/wspl/hollow/internal/meta"
 	fusemount "github.com/wspl/hollow/internal/mount/fuse"
 	nfsmount "github.com/wspl/hollow/internal/mount/nfs"
@@ -107,50 +108,16 @@ func main() {
 		err = runInit(args)
 	case "mount":
 		err = runMount(args)
-	case "status":
-		err = runStatus(args)
-	case "flush":
-		err = runFlush(args)
-	case "evict":
-		err = runEvict(args)
-	case "pin":
-		err = runPin(args, true)
-	case "unpin":
-		err = runPin(args, false)
-	case "offload":
-		err = runOffload(args)
-	case "list":
-		err = runList(args)
-	case "jobs":
-		err = runJobs(args)
-	case "job":
-		err = runJob(args)
-	case "restore":
-		err = runRestore(args)
-	case "gc":
-		err = runGC(args)
-	case "rm":
-		err = runRemove(args)
-	case "purge":
-		err = runPurge(args)
-	case "snap":
-		err = runSnap(args)
+	case "cloud":
+		err = runCloud(args)
 	case "sync":
 		err = runSync(args)
-	case "devices":
-		err = runDevices(args)
-	case "conflicts":
-		err = runConflicts(args)
-	case "resolve":
-		err = runResolve(args)
-	case "sync-dir":
-		err = runSyncDir(args)
 	case "backup":
 		err = runBackup(args)
-	case "snapshot":
-		err = runSnapshot(args)
-	case "recover":
-		err = runRecover(args)
+	case "status":
+		err = runStatus(args)
+	case "gc":
+		err = runGC(args)
 	case "service":
 		err = runService(args)
 	case "-h", "--help", "help":
@@ -166,34 +133,90 @@ func main() {
 }
 
 func usage() {
-	fmt.Println(`Hollow - local-first cloud virtual filesystem
+	fmt.Println(`Hollow - local-first encrypted cloud storage (Cloud, Sync, & Backup)
 
 Commands:
-  init     Initialize a vault in --data-dir (default ~/.hollow)
-  mount    Mount the vault at a user-specified directory
-  status   Show cache, dirty queue, pack, and cloud transfer stats
-  flush    Pack & upload all pending dirty files now and wait
-  evict    Free local clean cache for a path (default /)
-  pin      Pin a file or directory to local cache (never evict)
-  unpin    Unpin a file or directory
-  offload  Zero-copy takeover of an existing local folder into Hollow (default: faithful upload + evict)
-  list     List all offloaded folders with local/cloud usage and sync state
-  jobs     Show background offload upload jobs, dedup savings, and live progress
-  job      Manage upload jobs (cancel [--restore] <job_id>)
-  restore  Hydrate an offloaded folder back into a real local directory
-  snap     Manage point-in-time filesystem snapshots (create | list | delete)
-  sync     Run serverless multi-device CRDT sync on a mounted VFS (now | status | checkpoint)
-  sync-dir Native local-folder bidirectional CRDT sync (no FUSE/WinFsp: add|list|remove|once|run|status|conflicts|resolve|devices|gc)
-  backup   One-way encrypted backup & point-in-time snapshots (add|list|remove|run|snapshots|restore|delete-snapshot)
-  devices  List active devices participating in multi-device sync
-  conflicts List projected conflict copies across the vault
-  resolve  Resolve a projected conflict copy by path
-  gc       Reclaim dead packs, compact sparse packs & merge tiny packs (zero-decrypt)
-  rm       Fast atomic delete of a file or subtree (bypasses FUSE IPC; use -r for dirs)
-  purge    Delete a path from active tree AND all snapshots, then scrub cloud packs
-  snapshot Upload an encrypted SQLite metadata backup to the cloud backend
-  recover  Restore a vault's metadata DB from the cloud onto a blank machine
-  service  Manage headless macOS LaunchAgent daemon (install | uninstall | status)`)
+  init     Initialize or join an encrypted vault (--master-key to join)
+  mount    Mount the virtual cloud drive (FSKit / FUSE3 / WinFsp / NFS)
+  cloud    Cloud mode operations (offload | restore | list | jobs | pin | unpin | evict | flush | rm | purge | snap | db)
+  sync     Sync mode & multi-device CRDT (add | list | remove | now | run | devices | conflicts | resolve | checkpoint)
+  backup   Backup mode one-way snapshots (add | list | remove | run | snapshots | restore | delete)
+  status   Show vault, cache, sync, and registered folder status
+  gc       Reclaim dead & sparse packs (multi-device & backup-snapshot safe)
+  service  Manage background system service (install | uninstall | status)`)
+}
+
+func cloudUsage() {
+	fmt.Println(`Usage: hollow cloud <subcommand> [flags]
+
+Subcommands:
+  offload   Zero-copy move of a local folder into cloud (replaces with symlink/junction)
+  restore   Hydrate an offloaded folder back into a real local directory
+  list      List offloaded folders with local/cloud usage and sync state
+  jobs      Show background offload jobs, or 'jobs cancel [--restore] <job_id>'
+  pin       Pin a file or directory to local cache (never evict)
+  unpin     Unpin a file or directory
+  evict     Free local clean cache for a path (default /)
+  flush     Pack & upload all pending dirty writes now and wait
+  rm        Fast atomic delete of a file or subtree (-r for directories)
+  purge     Delete a path from live tree AND all snapshots, then scrub cloud packs
+  snap      Manage instant read-only VFS snapshots (create | list | delete)
+  db        Cloud metadata disaster recovery (backup | recover)`)
+}
+
+func runCloud(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" || args[0] == "help" {
+		cloudUsage()
+		return nil
+	}
+	sub := args[0]
+	subArgs := args[1:]
+	switch sub {
+	case "offload":
+		return runOffload(subArgs)
+	case "restore":
+		return runRestore(subArgs)
+	case "list":
+		return runList(subArgs)
+	case "jobs":
+		if len(subArgs) > 0 && subArgs[0] == "cancel" {
+			return runJob(subArgs)
+		}
+		return runJobs(subArgs)
+	case "pin":
+		return runPin(subArgs, true)
+	case "unpin":
+		return runPin(subArgs, false)
+	case "evict":
+		return runEvict(subArgs)
+	case "flush":
+		return runFlush(subArgs)
+	case "rm":
+		return runRemove(subArgs)
+	case "purge":
+		return runPurge(subArgs)
+	case "snap":
+		return runSnap(subArgs)
+	case "db":
+		return runCloudDB(subArgs)
+	default:
+		return fmt.Errorf("unknown cloud subcommand %q (run 'hollow cloud --help')", sub)
+	}
+}
+
+func runCloudDB(args []string) error {
+	if len(args) == 0 || args[0] == "-h" || args[0] == "--help" {
+		fmt.Println("Usage: hollow cloud db <backup|recover> [flags]")
+		return nil
+	}
+	switch args[0] {
+	case "backup":
+		return runSnapshot(args[1:])
+	case "recover":
+		return runRecover(args[1:])
+	default:
+		return fmt.Errorf("unknown cloud db subcommand %q (expected backup|recover)", args[0])
+	}
 }
 
 func printJSON(v any) error {
@@ -455,40 +478,74 @@ func runMount(args []string) error {
 func runStatus(args []string) error {
 	fs := flag.NewFlagSet("status", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	vfsOnly := fs.Bool("vfs", false, "query mounted virtual drive status")
+	syncOnly := fs.Bool("sync", false, "query standalone sync/backup engine status")
+	pull := fs.Bool("pull", false, "pull latest cloud changes before reporting sync status")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
-	st, err := control.NewClient(sockPath(*dataDir)).Status()
+
+	if !*syncOnly && (*vfsOnly || vfsSockAlive(*dataDir)) {
+		st, err := control.NewClient(sockPath(*dataDir)).Status()
+		if err == nil {
+			if *asJSON {
+				return printJSON(st)
+			}
+			fmt.Printf("Mount:      %s (compression=%s)\n", st.MountPoint, st.Compression)
+			fmt.Printf("Files:      %d total (%d dirty / %.1f MiB, %d cached / %.1f MiB, %d cloud / %.1f MiB)\n",
+				st.Vault.TotalFiles,
+				st.Vault.DirtyFiles, float64(st.Vault.DirtyBytes)/(1<<20),
+				st.Vault.CachedFiles, float64(st.Vault.CachedBytes)/(1<<20),
+				st.Vault.CloudFiles, float64(st.Vault.CloudBytes)/(1<<20))
+			fmt.Printf("Packs:      %d packs (%.1f MiB), %d deduped blobs (%.1f MiB raw)\n",
+				st.Vault.PackCount, float64(st.Vault.PackBytes)/(1<<20),
+				st.Vault.BlobCount, float64(st.Vault.BlobRawBytes)/(1<<20))
+			fmt.Printf("LocalCache: SSD=%.1f/%.0f MiB (S=%.1f M=%.1f G=%.1f) | RAM=%.1f/%.0f MiB | ActiveUploads=%d Jobs=%d\n",
+				float64(st.Cache.SSDBytes)/(1<<20), float64(st.Cache.SSDMaxBytes)/(1<<20),
+				float64(st.Cache.SmallBytes)/(1<<20), float64(st.Cache.MainBytes)/(1<<20), float64(st.Cache.GhostBytes)/(1<<20),
+				float64(st.Cache.RAMBytes)/(1<<20), float64(st.Cache.RAMMaxBytes)/(1<<20),
+				st.ActiveUploads, st.ActiveJobs)
+			fmt.Printf("CacheStats: policy=%s ram_hits=%d ssd_hits=%d seq_bypass=%d ghost_promotes=%d ssd_written=%.1f MiB\n",
+				st.Cache.Policy, st.Cache.RAMHits, st.Cache.SSDHits, st.Cache.SeqBypasses, st.Cache.GhostPromotes,
+				float64(st.Cache.SSDWriteBytes)/(1<<20))
+			fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d\n",
+				st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches)
+			fmt.Printf("Backend:    GETs=%d (%.1f MiB) | PUTs=%d (%.1f MiB) | retries=%d\n",
+				st.BackendGets, float64(st.BackendGetBytes)/(1<<20),
+				st.BackendPuts, float64(st.BackendPutBytes)/(1<<20),
+				st.BackendRetries)
+			fmt.Printf("Snapshots:  %d | Reclaimable: %.1f MiB (%d dead, %d sparse, %d tiny packs)\n",
+				st.SnapshotCount, float64(st.GCReclaimBytes)/(1<<20), st.GCDeadPacks, st.GCSparsePacks, st.GCTinyPacks)
+			if reg, _ := dirsync.LoadFolderRegistry(*dataDir); len(reg) > 0 {
+				fmt.Printf("Folders:    %d registered (run 'hollow sync list --all' for details)\n", len(reg))
+			}
+			return nil
+		}
+		if *vfsOnly {
+			return err
+		}
+	}
+
+	ctx := context.Background()
+	mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
+	if err != nil {
+		return err
+	}
+	defer mgr.Close()
+	st, err := mgr.Status(ctx, *pull)
 	if err != nil {
 		return err
 	}
 	if *asJSON {
 		return printJSON(st)
 	}
-	fmt.Printf("Mount:      %s (compression=%s)\n", st.MountPoint, st.Compression)
-	fmt.Printf("Files:      %d total (%d dirty / %.1f MiB, %d cached / %.1f MiB, %d cloud / %.1f MiB)\n",
-		st.Vault.TotalFiles,
-		st.Vault.DirtyFiles, float64(st.Vault.DirtyBytes)/(1<<20),
-		st.Vault.CachedFiles, float64(st.Vault.CachedBytes)/(1<<20),
-		st.Vault.CloudFiles, float64(st.Vault.CloudBytes)/(1<<20))
-	fmt.Printf("Packs:      %d packs (%.1f MiB), %d deduped blobs (%.1f MiB raw)\n",
-		st.Vault.PackCount, float64(st.Vault.PackBytes)/(1<<20),
-		st.Vault.BlobCount, float64(st.Vault.BlobRawBytes)/(1<<20))
-	fmt.Printf("LocalCache: SSD=%.1f/%.0f MiB (S=%.1f M=%.1f G=%.1f) | RAM=%.1f/%.0f MiB | ActiveUploads=%d Jobs=%d\n",
-		float64(st.Cache.SSDBytes)/(1<<20), float64(st.Cache.SSDMaxBytes)/(1<<20),
-		float64(st.Cache.SmallBytes)/(1<<20), float64(st.Cache.MainBytes)/(1<<20), float64(st.Cache.GhostBytes)/(1<<20),
-		float64(st.Cache.RAMBytes)/(1<<20), float64(st.Cache.RAMMaxBytes)/(1<<20),
-		st.ActiveUploads, st.ActiveJobs)
-	fmt.Printf("CacheStats: policy=%s ram_hits=%d ssd_hits=%d seq_bypass=%d ghost_promotes=%d ssd_written=%.1f MiB\n",
-		st.Cache.Policy, st.Cache.RAMHits, st.Cache.SSDHits, st.Cache.SeqBypasses, st.Cache.GhostPromotes,
-		float64(st.Cache.SSDWriteBytes)/(1<<20))
-	fmt.Printf("Reads:      local=%d frames=%d blobs=%d whole_packs=%d\n",
-		st.LocalHits, st.FrameFetches, st.BlobFetches, st.WholePackFetches)
-	fmt.Printf("Backend:    GETs=%d (%.1f MiB) | PUTs=%d (%.1f MiB) | retries=%d\n",
-		st.BackendGets, float64(st.BackendGetBytes)/(1<<20),
-		st.BackendPuts, float64(st.BackendPutBytes)/(1<<20),
-		st.BackendRetries)
-	fmt.Printf("Snapshots:  %d | Reclaimable: %.1f MiB (%d dead, %d sparse, %d tiny packs)\n",
-		st.SnapshotCount, float64(st.GCReclaimBytes)/(1<<20), st.GCDeadPacks, st.GCSparsePacks, st.GCTinyPacks)
+	fmt.Printf("Device:        %s\n", st.DeviceID)
+	fmt.Printf("Journal Seq:   batch=%d op=%d (pending_ops=%d pending_packs=%d)\n", st.BatchSeq, st.OpSeq, st.PendingOps, st.PendingPacks)
+	fmt.Printf("Packs:         known=%d tombstoned=%d\n", st.KnownPacks, st.TombstonedPack)
+	fmt.Printf("Conflicts:     %d\n", st.Conflicts)
+	fmt.Printf("Active Devs:   %d\n", len(st.ActiveDevices))
+	if reg, _ := dirsync.LoadFolderRegistry(*dataDir); len(reg) > 0 {
+		fmt.Printf("Folders:       %d registered\n", len(reg))
+	}
 	return nil
 }
 
@@ -725,7 +782,7 @@ func runJobs(args []string) error {
 
 func runJob(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: hollow job cancel [--restore] [--json] <job_id>")
+		return errors.New("usage: hollow cloud jobs cancel [--restore] [--json] <job_id>")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -777,14 +834,46 @@ func runRestore(args []string) error {
 func runGC(args []string) error {
 	fs := flag.NewFlagSet("gc", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	target := fs.String("target", "auto", "gc target: auto | cloud | sync")
 	dryRun := fs.Bool("dry-run", false, "analyze reclaimable space without modifying cloud or DB")
-	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold")
-	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist (0 disables)")
+	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold (cloud mode)")
+	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist (cloud mode)")
 	deadOnly := fs.Bool("dead-only", false, "only remove 0%-live dead packs (0 bytes download/upload)")
 	scanOrphans := fs.Bool("scan-orphans", false, "also scan cloud packs/ for orphaned .hpk files left by crashes")
 	permanent := fs.Bool("permanent", false, "permanently delete old packs instead of moving to Drive Trash (30d safety)")
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
+
+	useCloud := false
+	switch strings.ToLower(*target) {
+	case "cloud", "vfs":
+		useCloud = true
+	case "sync", "dirsync":
+		useCloud = false
+	case "auto", "":
+		useCloud = vfsSockAlive(*dataDir)
+	default:
+		return fmt.Errorf("invalid --target %q (expected auto|cloud|sync)", *target)
+	}
+
+	if !useCloud {
+		ctx := context.Background()
+		mgr, err := openDirSyncManager(ctx, *dataDir, "", nil, "")
+		if err != nil {
+			return err
+		}
+		defer mgr.Close()
+		rep, err := mgr.RunGC(ctx, *dryRun)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("gc dry_run=%v tombstoned=%d hard_deleted=%d skipped_unsafe=%d pinned_by_backup=%d reclaimed=%dB\n",
+			rep.DryRun, rep.TombstonedPacks, rep.HardDeleted, rep.SkippedUnsafe, rep.PinnedByBackup, rep.ReclaimedBytes)
+		return nil
+	}
 
 	t0 := time.Now()
 	rep, err := control.NewClient(sockPath(*dataDir)).GC(control.GCReq{
@@ -814,7 +903,7 @@ func runGC(args []string) error {
 			rep.MovedBlobs, rep.DeletedBlobs)
 	} else {
 		fmt.Printf("  Result:  reclaimed %.2f MiB | %d new packs | downloaded %.2f MiB | uploaded %.2f MiB | cloud_snapshot=%v\n",
-			float64(rep.ReclaimedBytes)/(1<<20), rep.NewPacks, float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
+			float64(rep.ReclaimableBytes)/(1<<20), rep.NewPacks, float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
 			rep.SnapshotUploaded)
 	}
 	return nil
@@ -827,7 +916,7 @@ func runRemove(args []string) error {
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		return errors.New("usage: hollow rm [-r] [--json] <vault-path>")
+		return errors.New("usage: hollow cloud rm [-r] [--json] <vault-path>")
 	}
 	t0 := time.Now()
 	res, err := control.NewClient(sockPath(*dataDir)).Remove(fs.Arg(0), *recursive)
@@ -849,7 +938,7 @@ func runPurge(args []string) error {
 	asJSON := fs.Bool("json", false, "output structured JSON")
 	_ = fs.Parse(args)
 	if fs.NArg() < 1 {
-		return errors.New("usage: hollow purge [--permanent] <vault-path>")
+		return errors.New("usage: hollow cloud purge [--permanent] <vault-path>")
 	}
 	res, err := control.NewClient(sockPath(*dataDir)).Purge(fs.Arg(0), *permanent)
 	if err != nil {
@@ -865,7 +954,7 @@ func runPurge(args []string) error {
 
 func runSnap(args []string) error {
 	if len(args) < 1 {
-		return errors.New("usage: hollow snap <create|list|delete> [flags] [name]")
+		return errors.New("usage: hollow cloud snap <create|list|delete> [flags] [name]")
 	}
 	sub := args[0]
 	rest := args[1:]
@@ -921,125 +1010,3 @@ func runSnap(args []string) error {
 	}
 }
 
-func runSync(args []string) error {
-	sub := "now"
-	subArgs := args
-	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
-		sub = args[0]
-		subArgs = args[1:]
-	}
-	fs := flag.NewFlagSet("sync", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-	noFlush := fs.Bool("no-flush", false, "skip flushing pending dirty files before syncing")
-	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(subArgs)
-
-	cli := control.NewClient(sockPath(*dataDir))
-	switch sub {
-	case "now":
-		rep, err := cli.SyncNow(!*noFlush)
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(rep)
-		}
-		fmt.Printf("synced device=%s pulled=%d pushed=%d conflicts=%d active_devices=%d\n",
-			rep.DeviceID, rep.PulledOps, rep.PushedOps, rep.Conflicts, rep.ActiveDevs)
-		return nil
-	case "status":
-		st, err := cli.SyncStatus()
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(st)
-		}
-		fmt.Printf("Device:        %s\n", st.DeviceID)
-		fmt.Printf("Journal Seq:   batch=%d op=%d (pending_ops=%d pending_packs=%d)\n", st.BatchSeq, st.OpSeq, st.PendingOps, st.PendingPacks)
-		fmt.Printf("Packs:         known=%d tombstoned=%d\n", st.KnownPacks, st.TombstonedPack)
-		fmt.Printf("Conflicts:     %d\n", st.Conflicts)
-		fmt.Printf("Active Devs:   %d\n", len(st.ActiveDevices))
-		return nil
-	case "checkpoint":
-		resp, err := cli.SyncCheckpoint()
-		if err != nil {
-			return err
-		}
-		if *asJSON {
-			return printJSON(resp)
-		}
-		fmt.Printf("uploaded encrypted sync checkpoint: %s\n", resp.Path)
-		return nil
-	default:
-		return fmt.Errorf("unknown sync subcommand %q (expected now|status|checkpoint)", sub)
-	}
-}
-
-func runDevices(args []string) error {
-	fs := flag.NewFlagSet("devices", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
-
-	cli := control.NewClient(sockPath(*dataDir))
-	st, err := cli.SyncStatus()
-	if err != nil {
-		return err
-	}
-	if *asJSON {
-		return printJSON(st.ActiveDevices)
-	}
-	if len(st.ActiveDevices) == 0 {
-		fmt.Println("no active devices seen yet (run 'hollow sync' first)")
-		return nil
-	}
-	for _, d := range st.ActiveDevices {
-		self := ""
-		if d.DeviceID == st.DeviceID {
-			self = " (this device)"
-		}
-		fmt.Printf("%-20s  os=%-8s  hb_seq=%-5d  seen=%s%s\n",
-			d.DeviceID, d.OS, d.Seq, time.Unix(0, d.SeenAtNS).Format("2006-01-02 15:04:05"), self)
-	}
-	return nil
-}
-
-func runConflicts(args []string) error {
-	fs := flag.NewFlagSet("conflicts", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-	asJSON := fs.Bool("json", false, "output JSON")
-	_ = fs.Parse(args)
-
-	cli := control.NewClient(sockPath(*dataDir))
-	list, err := cli.SyncConflicts()
-	if err != nil {
-		return err
-	}
-	if *asJSON {
-		return printJSON(list)
-	}
-	if len(list) == 0 {
-		fmt.Println("no unresolved conflicts")
-		return nil
-	}
-	for _, c := range list {
-		fmt.Printf("[%-7s] %s  (primary=%s size=%d rev=%s)\n", c.Kind, c.Path, c.PrimaryPath, c.Size, c.RevID)
-	}
-	return nil
-}
-
-func runResolve(args []string) error {
-	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
-	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
-	_ = fs.Parse(args)
-	if fs.NArg() < 1 {
-		return errors.New("usage: hollow resolve [--data-dir ...] <conflict-vault-path>")
-	}
-	cli := control.NewClient(sockPath(*dataDir))
-	if err := cli.SyncResolve(fs.Arg(0)); err != nil {
-		return err
-	}
-	fmt.Printf("resolved conflict %s\n", fs.Arg(0))
-	return nil
-}

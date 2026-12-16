@@ -240,7 +240,7 @@ try {
     $shaB = Get-BytesSha256 $offB
     $shaGit = Get-BytesSha256 $gitObj
 
-    Invoke-HollowCli @("offload", "--data-dir", $DataDir, "--policy", "drop-caches", "--json", $offSrc) | Out-Null
+    Invoke-HollowCli @("cloud", "offload", "--data-dir", $DataDir, "--policy", "drop-caches", "--json", $offSrc) | Out-Null
     $offItem = Get-Item $offSrc -Force
     if (-not ($offItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
         throw "W3 expected $offSrc to become an NTFS Junction ReparsePoint, got $($offItem.Attributes)"
@@ -250,8 +250,8 @@ try {
     }
     # Flush + Evict("/") so reads through the NTFS Junction MUST come from cloud packs,
     # AND verify read-only .git/objects staging file was cleanly removed (0 staging leaks)!
-    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
-    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+    Invoke-HollowCli @("cloud", "flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("cloud", "evict", "--data-dir", $DataDir, "/") | Out-Null
     $w3Leaks = Get-ChildItem -Path (Join-Path $DataDir "staging") -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
     if ($w3Leaks) { throw "W3 read-only .git/objects or drop-caches leaked staging files: $($w3Leaks.FullName -join ', ')" }
 
@@ -264,13 +264,13 @@ try {
     $rng.NextBytes($offAEdited)
     [System.IO.File]::WriteAllBytes((Join-Path $offSrc "readme.bin"), $offAEdited)
     $shaA = Get-BytesSha256 $offAEdited
-    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
-    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+    Invoke-HollowCli @("cloud", "flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("cloud", "evict", "--data-dir", $DataDir, "/") | Out-Null
     if ((Get-FileSha256 (Join-Path $offSrc "readme.bin")) -ne $shaA) { throw "W3 CoW edit through NTFS Junction mismatch after evict!" }
     Write-Host "[W3 PASS] Windows zero-copy offload (spaces + read-only .git/objects + drop-caches + NTFS Junction CoW edit) verified with 0 staging leaks"
 
-    # --- W4: Real Windows 'hollow restore' (Junction -> real local NTFS directory) ---
-    Invoke-HollowCli @("restore", "--data-dir", $DataDir, $offSrc) | Out-Null
+    # --- W4: Real Windows 'hollow cloud restore' (Junction -> real local NTFS directory) ---
+    Invoke-HollowCli @("cloud", "restore", "--data-dir", $DataDir, $offSrc) | Out-Null
     $restItem = Get-Item $offSrc -Force
     if ($restItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
         throw "W4 expected $offSrc to be restored as a real NTFS directory, still ReparsePoint!"
@@ -278,19 +278,19 @@ try {
     if ((Get-FileSha256 (Join-Path $offSrc "readme.bin")) -ne $shaA) { throw "W4 restored readme.bin mismatch!" }
     if ((Get-FileSha256 (Join-Path $offSrc "assets\big.bin")) -ne $shaB) { throw "W4 restored big.bin mismatch!" }
     if ((Get-FileSha256 (Join-Path $offSrc ".git\objects\aa\deadbeef")) -ne $shaGit) { throw "W4 restored .git/objects mismatch!" }
-    Write-Host "[W4 PASS] Windows hollow restore (Junction -> real NTFS dir) 100% SHA-256 bit-exact"
+    Write-Host "[W4 PASS] Windows hollow cloud restore (Junction -> real NTFS dir) 100% SHA-256 bit-exact"
 
-    # --- W5: Fast atomic 'hollow rm -r' + 'hollow gc --dead-only --permanent' + 0 staging leaks ---
+    # --- W5: Fast atomic 'hollow cloud rm -r' + 'hollow gc --dead-only --permanent' + 0 staging leaks ---
     New-Item -ItemType Directory -Force -Path "$Drive\w5_rm\sub" | Out-Null
     for ($i = 0; $i -lt 20; $i++) {
         [System.IO.File]::WriteAllBytes("$Drive\w5_rm\sub\del_$i.bin", $smallBytes)
     }
-    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
-    Invoke-HollowCli @("rm", "--data-dir", $DataDir, "-r", "/w5_rm") | Out-Null
-    if (Test-Path "$Drive\w5_rm") { throw "W5 /w5_rm still visible after hollow rm -r!" }
+    Invoke-HollowCli @("cloud", "flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("cloud", "rm", "--data-dir", $DataDir, "-r", "/w5_rm") | Out-Null
+    if (Test-Path "$Drive\w5_rm") { throw "W5 /w5_rm still visible after hollow cloud rm -r!" }
     Invoke-HollowCli @("gc", "--data-dir", $DataDir, "--dead-only", "--permanent") | Out-Null
-    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
-    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+    Invoke-HollowCli @("cloud", "flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("cloud", "evict", "--data-dir", $DataDir, "/") | Out-Null
 
     $stJson = Invoke-HollowCli @("status", "--data-dir", $DataDir, "--json") | ConvertFrom-Json
     if ($stJson.vault.DirtyFiles -ne 0) { throw "W5 expected 0 DirtyFiles, got $($stJson.vault.DirtyFiles)" }
@@ -358,8 +358,8 @@ try {
         # 1. Create /shared/doc.txt on Drive A -> sync -> verify on Drive B!
         New-Item -ItemType Directory -Force -Path (Join-Path $probeA "shared") | Out-Null
         [System.IO.File]::WriteAllText((Join-Path $probeA "shared\doc.txt"), "base-v0")
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataA) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataB) | Out-Null
         if ([System.IO.File]::ReadAllText((Join-Path $probeB "shared\doc.txt")) -ne "base-v0") { throw "W8 initial sync mismatch!" }
 
         # 2. Divergent offline concurrent edits on BOTH WinFsp drives + Option A concurrent mkdir 'team'!
@@ -371,24 +371,24 @@ try {
         [System.IO.File]::WriteAllText((Join-Path $probeB "team\b.txt"), "beta")
 
         # Two sync rounds converge both drives
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataA) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataB) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataA) | Out-Null
 
         # Option A merged dir 'team' has BOTH a.txt and b.txt on BOTH WinFsp drives!
         if ([System.IO.File]::ReadAllText((Join-Path $probeA "team\b.txt")) -ne "beta") { throw "W8 Option A merge missing team\b.txt on A!" }
         if ([System.IO.File]::ReadAllText((Join-Path $probeB "team\a.txt")) -ne "alpha") { throw "W8 Option A merge missing team\a.txt on B!" }
 
         # Conflict preserved BOTH versions on BOTH drives; deleting conflict copy on Drive B resolves it on Drive A!
-        $confs = Invoke-HollowCli @("conflicts", "--data-dir", $SyncDataB, "--json") | ConvertFrom-Json
+        $confs = Invoke-HollowCli @("sync", "conflicts", "--data-dir", $SyncDataB, "--json") | ConvertFrom-Json
         if ($confs.Count -ne 1) { throw "W8 expected 1 conflict, got $($confs.Count)" }
         $confRel = $confs[0].path.TrimStart("/").Replace("/", "\")
         $confFullB = Join-Path $probeB $confRel
         if (-not (Test-Path $confFullB)) { throw "W8 conflict file not visible on WinFsp Drive B: $confFullB" }
         Remove-Item -Force $confFullB
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
-        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
-        $confsAfter = Invoke-HollowCli @("conflicts", "--data-dir", $SyncDataA, "--json") | ConvertFrom-Json
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataB) | Out-Null
+        Invoke-HollowCli @("sync", "now", "--data-dir", $SyncDataA) | Out-Null
+        $confsAfter = Invoke-HollowCli @("sync", "conflicts", "--data-dir", $SyncDataA, "--json") | ConvertFrom-Json
         if ($confsAfter.Count -ne 0) { throw "W8 conflict still present on Drive A after delete on Drive B!" }
 
         Write-Host "[W8 PASS] Live Dual-Device WinFsp CRDT Sync ($SyncDriveA <-> $SyncDriveB): concurrent edits, conflict delete resolution, & Option A dir merge 100% verified!"
@@ -410,16 +410,16 @@ try {
     $dirKey = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
     Invoke-HollowCli @("init", "--data-dir", $DirDataA, "--backend", "localdir", "--local-dir", $DirCloud, "--master-key", $dirKey) | Out-Null
     Invoke-HollowCli @("init", "--data-dir", $DirDataB, "--backend", "localdir", "--local-dir", $DirCloud, "--master-key", $dirKey) | Out-Null
-    Invoke-HollowCli @("sync-dir", "add", "--data-dir", $DirDataA, $NativeA, "/notes") | Out-Null
-    Invoke-HollowCli @("sync-dir", "add", "--data-dir", $DirDataB, $NativeB, "/notes") | Out-Null
+    Invoke-HollowCli @("sync", "add", "--data-dir", $DirDataA, $NativeA, "/notes") | Out-Null
+    Invoke-HollowCli @("sync", "add", "--data-dir", $DirDataB, $NativeB, "/notes") | Out-Null
     Invoke-HollowCli @("backup", "add", "--data-dir", $DirDataA, "--policy", "mirror", "--snapshot=true", $BackupSrc, "/backups/src") | Out-Null
 
     # 1. Native NTFS bidirectional sync + concurrent edit conflict + delete resolution + read-only replace
     [System.IO.File]::WriteAllText((Join-Path $NativeA "memo.md"), "win-base")
     New-Item -ItemType Directory -Force -Path (Join-Path $NativeA "sub") | Out-Null
     [System.IO.File]::WriteAllText((Join-Path $NativeA "sub\ro.txt"), "ro-v1")
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA, "--device-id", "win-ntfs-a") | Out-Null
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB, "--device-id", "win-ntfs-b") | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataA, "--device-id", "win-ntfs-a") | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataB, "--device-id", "win-ntfs-b") | Out-Null
     if ([System.IO.File]::ReadAllText((Join-Path $NativeB "memo.md")) -ne "win-base") { throw "W9 initial native sync mismatch!" }
 
     # Mark sub\ro.txt read-only on B, update on A + create concurrent edit on memo.md + hold an exclusive lock on locked.txt!
@@ -428,33 +428,33 @@ try {
     [System.IO.File]::WriteAllText((Join-Path $NativeA "memo.md"), "win-edit-a")
     [System.IO.File]::WriteAllText((Join-Path $NativeB "memo.md"), "win-edit-b")
     [System.IO.File]::WriteAllText((Join-Path $NativeA "locked.txt"), "locked-v1")
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataA) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataB) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataA) | Out-Null
 
     if ([System.IO.File]::ReadAllText((Join-Path $NativeB "sub\ro.txt")) -ne "ro-v2") { throw "W9 NTFS read-only replace failed!" }
 
     # Hold exclusive lock on locked.txt on B while A updates it -> B must defer cleanly without failing sync, then converge on unlock!
     [System.IO.File]::WriteAllText((Join-Path $NativeA "locked.txt"), "locked-v2")
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataA) | Out-Null
     $lockStream = [System.IO.File]::Open((Join-Path $NativeB "locked.txt"), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
     try {
-        $defRep = Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB, "--json") | ConvertFrom-Json
+        $defRep = Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataB, "--json") | ConvertFrom-Json
         if ($defRep.folders[0].deferred_locked.Count -lt 1) { throw "W9 expected locked.txt to be deferred on Windows lock!" }
     } finally {
         $lockStream.Close()
     }
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataB) | Out-Null
     if ([System.IO.File]::ReadAllText((Join-Path $NativeB "locked.txt")) -ne "locked-v2") { throw "W9 locked.txt did not converge after unlock!" }
 
     # Resolve conflict by deleting conflict file natively on B
-    $w9Confs = Invoke-HollowCli @("sync-dir", "conflicts", "--data-dir", $DirDataB, "--prefix", "/notes", "--json") | ConvertFrom-Json
+    $w9Confs = Invoke-HollowCli @("sync", "conflicts", "--data-dir", $DirDataB, "--prefix", "/notes", "--json") | ConvertFrom-Json
     if ($w9Confs.Count -ne 1) { throw "W9 expected 1 conflict, got $($w9Confs.Count)" }
     $w9ConfRel = $w9Confs[0].path.Substring("/notes/".Length).Replace("/", "\")
     Remove-Item -Force (Join-Path $NativeB $w9ConfRel)
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
-    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
-    $w9ConfsAfter = Invoke-HollowCli @("sync-dir", "conflicts", "--data-dir", $DirDataA, "--prefix", "/notes", "--json") | ConvertFrom-Json
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataB) | Out-Null
+    Invoke-HollowCli @("sync", "now", "--data-dir", $DirDataA) | Out-Null
+    $w9ConfsAfter = Invoke-HollowCli @("sync", "conflicts", "--data-dir", $DirDataA, "--prefix", "/notes", "--json") | ConvertFrom-Json
     if ($w9ConfsAfter.Count -ne 0) { throw "W9 conflict remained after delete!" }
 
     # 2. One-way encrypted backup -> delete locally -> restore v1 snapshot on B!

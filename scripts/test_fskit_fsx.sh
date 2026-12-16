@@ -123,7 +123,8 @@ def sha256(b: bytes) -> str:
     return hashlib.sha256(b).hexdigest()
 
 def hcli(cmd, *args):
-    subprocess.run([hbin, cmd, "--data-dir", data_dir, *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
+    parts = cmd.split()
+    subprocess.run([hbin, *parts, "--data-dir", data_dir, *args], check=True, stdout=subprocess.PIPE, stderr=subprocess.PIPE)
 
 manifest = {}
 
@@ -193,8 +194,8 @@ p3_cold = os.path.join(mnt, "p3_cold_uwo.bin")
 c_uwo = os.urandom(384 * 1024)
 with open(p3_cold, "wb") as f:
     f.write(c_uwo)
-hcli("flush")
-hcli("evict", "/")
+hcli("cloud flush")
+hcli("cloud evict", "/")
 fd_c = os.open(p3_cold, os.O_RDONLY)
 os.unlink(p3_cold)
 assert not os.path.exists(p3_cold)
@@ -311,8 +312,8 @@ print(f"[P4 PASS] Parallel {n_threads}-thread fsx Oracle: {op_counter[0]} ops ac
 PYEOF
 
   # --- P5: Flush + Evict("/") + verify 0 dirty & 0 leaked staging bytes ---
-  "$HOLLOW_BIN" flush --data-dir "$DATA_DIR" >/dev/null
-  "$HOLLOW_BIN" evict --data-dir "$DATA_DIR" / >/dev/null
+  "$HOLLOW_BIN" cloud flush --data-dir "$DATA_DIR" >/dev/null
+  "$HOLLOW_BIN" cloud evict --data-dir "$DATA_DIR" / >/dev/null
   python3 - "$HOLLOW_BIN" "$DATA_DIR" <<'PYEOF'
 import json, os, subprocess, sys
 hbin, data_dir = sys.argv[1], sys.argv[2]
