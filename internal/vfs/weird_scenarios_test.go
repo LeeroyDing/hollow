@@ -1379,3 +1379,117 @@ func TestWeird_EvictAndPinNeverClobberConcurrentDirtyWrite(t *testing.T) {
 		}
 	}
 }
+
+// Scenario 14 (Tier-0 regression from 309 GiB live offload):
+// Parallel upload of identical large (>ChunkSize) files MUST use in-flight blob reservation so
+// concurrent large batches never upload redundant duplicate packs (0 dead packs created!).
+func TestWeird_ParallelLargeFileInFlightDedupZeroDeadPacks(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 256 * 1024
+	pcfg.TargetPackSize = 512 * 1024 // groupTargetBytes = 2 MiB -> each 2.2 MiB file gets its own parallel worker!
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.MaxUploads = 4
+	fs, backend := newSlowTestFS(t, pcfg, 60*time.Millisecond)
+
+	// Create 4 identical 2.2 MiB large files (9 chunks each) so all 4 upload concurrently across 4 slots.
+	payload, _ := crypto.RandomBytes(2200 * 1024)
+	inos := make([]int64, 4)
+	for i := range inos {
+		n, err := fs.CreateFile(1, fmt.Sprintf("dup_large_%d.npz", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inos[i] = n.Ino
+		if _, err := fs.WriteAt(ctx, n.Ino, payload, 0); err != nil {
+			t.Fatal(err)
+		}
+		fs.CloseFile(n.Ino)
+	}
+
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+
+	// Verify ZERO dead packs created and dramatic PUT savings vs naive 4x upload!
+	gcRep, err := fs.RunGC(ctx, GCOptions{DryRun: true, AllowRepack: false})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if gcRep.DeadPacks != 0 {
+		t.Fatalf("parallel large-file dedup leaked %d duplicate dead packs!", gcRep.DeadPacks)
+	}
+	puts := backend.Stats().PutRequests.Load()
+	// 1 unique 2.2 MiB file = 5 packs (4 x 512 KiB + 1 x 152 KiB). Without in-flight dedup: up to 20 PUTs!
+	if puts > 8 {
+		t.Fatalf("expected in-flight dedup to keep PUTs near 5 (1 unique copy), got %d PUTs", puts)
+	}
+	t.Logf("[LARGE IN-FLIGHT DEDUP PASS] 4x 2.2 MiB identical files -> %d PUTs, 0 dead packs!", puts)
+
+	// Evict and verify all 4 files read back 100% bit-exact from cloud!
+	_, _, _ = fs.Evict("/")
+	for i, ino := range inos {
+		got, err := readAllVFS(ctx, fs, ino, int64(len(payload)), 64*1024)
+		if err != nil || !bytes.Equal(got, payload) {
+			t.Fatalf("file %d cold readback mismatch: err=%v len=%d/%d", i, err, len(got), len(payload))
+		}
+	}
+}
+
+// Scenario 15 (Tier-0 regression from 309 GiB live offload):
+// Multi-file large batching packs consecutive medium/large files (>ChunkSize) into shared
+// TargetPackSize packs (eliminating per-file tiny tail packs), while separate small/large queues
+// prevent large directories from starving small files into 1-blob packs.
+func TestWeird_MultiFileLargeBatchingEliminatesTinyTailPacks(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 256 * 1024
+	pcfg.TargetPackSize = 1024 * 1024
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.MaxUploads = 2
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	// Create 16 files of 320 KiB (>256 KiB ChunkSize -> each would have been a 320 KiB tiny pack previously!)
+	// plus 20 small files of 40 KiB interleaved in the same directory.
+	dir, _ := fs.Mkdir(1, "mixed", 0o755)
+	want := make(map[int64][]byte)
+	for i := 0; i < 16; i++ {
+		n, _ := fs.CreateFile(dir.Ino, fmt.Sprintf("a_large_%02d.bin", i), 0o644)
+		raw, _ := crypto.RandomBytes(320 * 1024)
+		_, _ = fs.WriteAt(ctx, n.Ino, raw, 0)
+		fs.CloseFile(n.Ino)
+		want[n.Ino] = raw
+	}
+	for i := 0; i < 20; i++ {
+		n, _ := fs.CreateFile(dir.Ino, fmt.Sprintf("b_small_%02d.bin", i), 0o644)
+		raw, _ := crypto.RandomBytes(40 * 1024)
+		_, _ = fs.WriteAt(ctx, n.Ino, raw, 0)
+		fs.CloseFile(n.Ino)
+		want[n.Ino] = raw
+	}
+
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	st, err := fs.Meta().Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Total raw = 16*320 KiB (5.0 MiB) + 20*40 KiB (0.78 MiB) = 5.78 MiB.
+	// Previously: 16 separate 320 KiB large packs + 1 small pack = 17 packs!
+	// With multi-file large batching: <= 8 packs (~6-7 full ~1 MiB packs)!
+	if st.PackCount > 9 {
+		t.Fatalf("expected multi-file large batching to pack 5.78 MiB into <=9 packs, got %d packs!", st.PackCount)
+	}
+	t.Logf("[MULTI-FILE LARGE BATCH PASS] 16x320 KiB large + 20x40 KiB small (5.78 MiB) -> only %d packs!", st.PackCount)
+
+	_, _, _ = fs.Evict("/")
+	for ino, expected := range want {
+		got, err := readAllVFS(ctx, fs, ino, int64(len(expected)), 64*1024)
+		if err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("ino %d cold readback mismatch: err=%v len=%d/%d", ino, err, len(got), len(expected))
+		}
+	}
+}

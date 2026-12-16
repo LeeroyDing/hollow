@@ -52,9 +52,10 @@ func DefaultConfig() Config {
 }
 
 type blobReservation struct {
-	ownerSeq int64
-	done     chan struct{}
-	ok       bool
+	ownerSeq          int64
+	releaseBeforeWait bool // true for processLargeBatch (releases all owned blobs before waiting -> always acyclic)
+	done              chan struct{}
+	ok                bool
 }
 
 type Packer struct {
@@ -208,11 +209,15 @@ func (p *Packer) WithGCCommitLock(fn func(isPinned func(string) bool) error) err
 	return fn(p.IsBlobPinned)
 }
 
-func (p *Packer) tryReserveBlob(hash string, mySeq int64) (waitFor *blobReservation, reserved bool) {
+func (p *Packer) tryReserveBlob(hash string, mySeq int64, callerReleasesBeforeWait bool) (waitFor *blobReservation, reserved bool) {
 	p.blobMu.Lock()
 	defer p.blobMu.Unlock()
 	if existing, ok := p.inFlightBlobs[hash]; ok {
-		if existing.ownerSeq < mySeq {
+		// Acyclic wait-for graph:
+		// - Any caller that releases all its own blobs before waiting (processLargeBatch) can safely wait on anyone.
+		// - Any owner that releases before waiting can safely be waited on by anyone.
+		// - Between two small batches (neither releases before wait), strictly enforce ownerSeq < mySeq.
+		if callerReleasesBeforeWait || existing.releaseBeforeWait || existing.ownerSeq < mySeq {
 			// Pin hash while holding blobMu so live GC cannot delete it between
 			// the owner's CommitPack+release and our own CommitPack!
 			p.pinnedBlobs[hash]++
@@ -220,7 +225,11 @@ func (p *Packer) tryReserveBlob(hash string, mySeq int64) (waitFor *blobReservat
 		}
 		return nil, false
 	}
-	p.inFlightBlobs[hash] = &blobReservation{ownerSeq: mySeq, done: make(chan struct{})}
+	p.inFlightBlobs[hash] = &blobReservation{
+		ownerSeq:          mySeq,
+		releaseBeforeWait: callerReleasesBeforeWait,
+		done:              make(chan struct{}),
+	}
 	return nil, true
 }
 
@@ -421,12 +430,6 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		tinyQuietCutoff = minCloseCutoff
 	}
 
-	candidates, err := p.meta.ListDirtyReady(minCloseCutoff, 4000)
-	if err != nil {
-		log.Printf("packer: list dirty error: %v", err)
-		return 0
-	}
-
 	// Bound newly dispatched batches strictly to free MaxUploads slots so:
 	//  1. Peak RAM stays bounded at O(MaxUploads * TargetPackSize) even during 500 GB offloads.
 	//  2. Canceling an upload job stops remaining unstarted packs immediately with 0 wasted PUTs.
@@ -435,16 +438,22 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		return 0
 	}
 
-	// Select small-file batches (prioritized first so small/medium files evict fastest!) and ready large files.
+	// Query small (<= ChunkSize) and large (> ChunkSize) dirty queues SEPARATELY so thousands of
+	// large files can never starve small-file batching into 1-blob tiny packs!
+	const smallQueryLimit = 4000
+	smallCandidates, err := p.meta.ListDirtySmallReady(minCloseCutoff, p.cfg.ChunkSize, smallQueryLimit)
+	if err != nil {
+		log.Printf("packer: list dirty small error: %v", err)
+		return 0
+	}
+
 	var smallBatches [][]meta.DirtyFile
-	var readyLarge []meta.DirtyFile
+	var largeBatches [][]meta.DirtyFile
 
 	p.mu.Lock()
 	var curBatch []meta.DirtyFile
 	var curBytes int64
-	var largeCandidates []meta.DirtyFile
-
-	for _, df := range candidates {
+	for _, df := range smallCandidates {
 		if p.inFlight[df.Inode.Ino] {
 			continue
 		}
@@ -454,14 +463,8 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		if p.isOpenWriter != nil && p.isOpenWriter(df.Inode.Ino) {
 			continue
 		}
-		if df.Inode.Size > p.cfg.ChunkSize {
-			if ignoreQuiescence || df.Inode.ClosedAtNS <= quietCutoff {
-				largeCandidates = append(largeCandidates, df)
-			}
-			continue
-		}
 		if len(smallBatches) >= slots {
-			continue
+			break
 		}
 		curBatch = append(curBatch, df)
 		curBytes += df.Inode.Size
@@ -474,11 +477,10 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			curBytes = 0
 		}
 	}
-	// Partial tail batch (< TargetPackSize): two-tier quiescence.
-	// - Normal tails (>= TinyBatchThreshold, default 1 MiB) wait Quiescence (default 10s).
-	// - Tiny tails (< 1 MiB) wait TinyQuiescence (default 60s) to avoid creating lots of 1 KB cloud packs.
-	// Explicit FlushAll() always flushes immediately regardless of size.
-	if len(curBatch) > 0 && len(smallBatches) < slots {
+	// Partial small-file tail (< TargetPackSize): two-tier quiescence.
+	// Only flush a partial tail when either FlushAll() was called OR the small-file queue itself
+	// is drained (< smallQueryLimit rows returned), preventing 1-blob tiny packs mid-offload!
+	if len(curBatch) > 0 && len(smallBatches) < slots && (ignoreQuiescence || len(smallCandidates) < smallQueryLimit) {
 		tailQuiet := ignoreQuiescence
 		effectiveCutoff := quietCutoff
 		if curBytes < p.cfg.TinyBatchThreshold && tinyQuietCutoff < effectiveCutoff {
@@ -500,17 +502,70 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			smallBatches = append(smallBatches, curBatch)
 		}
 	}
-	// Fill remaining slots with ready large files.
 	remSlots := slots - len(smallBatches)
-	for _, df := range largeCandidates {
-		if remSlots <= 0 {
-			break
-		}
-		p.inFlight[df.Inode.Ino] = true
-		readyLarge = append(readyLarge, df)
-		remSlots--
-	}
 	p.mu.Unlock()
+
+	// Fill remaining slots with large-file batches (> ChunkSize).
+	// Multiple medium/large files (e.g. 5-35 MiB) are grouped into ~4*TargetPackSize batches so
+	// they share a single streaming pack buffer instead of emitting a tiny tail pack per file!
+	if remSlots > 0 {
+		largeCutoff := quietCutoff
+		if ignoreQuiescence {
+			largeCutoff = minCloseCutoff
+		}
+		largeQueryLimit := max(128, remSlots*64)
+		largeCandidates, lerr := p.meta.ListDirtyLargeReady(largeCutoff, p.cfg.ChunkSize, largeQueryLimit)
+		if lerr != nil {
+			log.Printf("packer: list dirty large error: %v", lerr)
+		} else if len(largeCandidates) > 0 {
+			groupTargetBytes := max(4*p.cfg.TargetPackSize, p.cfg.ChunkSize)
+			const maxFilesPerLargeBatch = 32
+
+			p.mu.Lock()
+			var curLarge []meta.DirtyFile
+			var curLargeBytes int64
+			flushLargeGroup := func() {
+				if len(curLarge) == 0 {
+					return
+				}
+				for _, x := range curLarge {
+					p.inFlight[x.Inode.Ino] = true
+				}
+				largeBatches = append(largeBatches, curLarge)
+				curLarge = nil
+				curLargeBytes = 0
+			}
+			for _, df := range largeCandidates {
+				if len(largeBatches) >= remSlots {
+					break
+				}
+				if p.inFlight[df.Inode.Ino] {
+					continue
+				}
+				if p.skipIno != nil && p.skipIno(df.Inode.Ino) {
+					continue
+				}
+				if p.isOpenWriter != nil && p.isOpenWriter(df.Inode.Ino) {
+					continue
+				}
+				if len(curLarge) > 0 && (curLargeBytes+df.Inode.Size > groupTargetBytes || len(curLarge) >= maxFilesPerLargeBatch) {
+					flushLargeGroup()
+					if len(largeBatches) >= remSlots {
+						break
+					}
+				}
+				curLarge = append(curLarge, df)
+				curLargeBytes += df.Inode.Size
+				if curLargeBytes >= groupTargetBytes || len(curLarge) >= maxFilesPerLargeBatch {
+					flushLargeGroup()
+				}
+			}
+			if len(curLarge) > 0 && len(largeBatches) < remSlots {
+				flushLargeGroup()
+			}
+			p.mu.Unlock()
+		}
+	}
 
 	wakeNext := func() {
 		select {
@@ -544,8 +599,8 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		}()
 	}
 
-	for _, df := range readyLarge {
-		dfCopy := df
+	for _, lb := range largeBatches {
+		lbCopy := lb
 		dispatched++
 		p.wg.Add(1)
 		p.activeUploads.Add(1)
@@ -553,16 +608,16 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			var committedN int
 			var err error
 			defer func() {
-				p.clearInFlight([]meta.DirtyFile{dfCopy})
+				p.clearInFlight(lbCopy)
 				p.activeUploads.Add(-1)
 				p.wg.Done()
 				if err == nil && committedN > 0 {
 					wakeNext()
 				}
 			}()
-			committedN, err = p.processLargeFile(ctx, dfCopy)
+			committedN, err = p.processLargeBatch(ctx, lbCopy)
 			if err != nil {
-				log.Printf("packer: large file %s (ino=%d) upload failed: %v", dfCopy.Name, dfCopy.Inode.Ino, err)
+				log.Printf("packer: large batch (%d files, first=%s ino=%d) upload failed: %v", len(lbCopy), lbCopy[0].Name, lbCopy[0].Inode.Ino, err)
 				p.setLastErr(err)
 			}
 		}()
@@ -672,7 +727,7 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 				}
 			}
 			if !alreadyExists {
-				if wr, reserved := p.tryReserveBlob(hHex, mySeq); wr != nil {
+				if wr, reserved := p.tryReserveBlob(hHex, mySeq, false); wr != nil {
 					alreadyExists = true
 					waitRes = append(waitRes, wr)
 					pinnedHashes = append(pinnedHashes, hHex)
@@ -800,34 +855,26 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	return len(committed), nil
 }
 
-func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) (int, error) {
-	stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
-	f, err := os.Open(stgPath)
-	if err != nil {
-		if os.IsNotExist(err) {
-			cur, gerr := p.meta.GetInode(df.Inode.Ino)
-			if errors.Is(gerr, meta.ErrNotFound) || (gerr == nil && (cur.State != meta.StateLocalDirty || cur.DirtyGen != df.Inode.DirtyGen)) {
-				return 0, nil
-			}
-			return 0, fmt.Errorf("missing staging file %s for dirty large inode %d (size=%d)", stgPath, df.Inode.Ino, df.Inode.Size)
-		}
-		return 0, err
-	}
-	defer f.Close()
+// processLargeBatch streams one or more >ChunkSize files through a shared TargetPackSize pack
+// buffer with full in-flight parallel dedup (strictly acyclic ownerSeq < mySeq DAG -> zero dead
+// duplicate packs, zero deadlocks, and zero tiny tail packs between consecutive medium/large files).
+func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) (int, error) {
+	mySeq := p.nextSeq.Add(1)
 
-	fi, err := f.Stat()
-	if err != nil {
-		return 0, err
-	}
-	totalSize := fi.Size()
-
-	keepLocal := p.cfg.KeepInCache && !df.Inode.EvictOnSync
-	var dedupedBytes int64
-	var extents []meta.Extent
 	var pinnedHashes []string
+	var curOwnedHashes []string
+	var waitRes []*blobReservation
+	waitSeen := make(map[*blobReservation]bool)
 	defer func() {
+		// Release any undispatched reservations on early error/cancel so waiters never stall.
+		p.releaseBlobReservations(curOwnedHashes, false)
 		p.unpinBlobs(pinnedHashes)
 	}()
+
+	var curBuf bytes.Buffer
+	var curBlobs []meta.Blob
+	curPackID := newPackID()
+
 	var uploadWG sync.WaitGroup
 	var errMu sync.Mutex
 	var firstErr error
@@ -843,29 +890,31 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) (int, 
 		defer errMu.Unlock()
 		return firstErr != nil
 	}
-
-	curPackID := newPackID()
-	var curBuf bytes.Buffer
-	var curBlobs []meta.Blob
-	seenGlobal := make(map[string]bool)
+	seenLocal := make(map[string]bool)
 
 	dispatchCurPack := func() {
 		if len(curBlobs) == 0 {
 			return
 		}
 		pid := curPackID
-		data := append([]byte(nil), curBuf.Bytes()...)
+		data := curBuf.Bytes() // transfer ownership cleanly (zero copy)
 		blobs := curBlobs
+		owned := curOwnedHashes
 		curPackID = newPackID()
-		curBuf.Reset()
+		curBuf = bytes.Buffer{}
 		curBlobs = nil
+		curOwnedHashes = nil
 
 		// Acquire upload slot BEFORE launching goroutine so in-flight RAM stays <= MaxUploads * TargetPackSize.
 		p.sem <- struct{}{}
 		uploadWG.Add(1)
 		go func() {
-			defer uploadWG.Done()
-			defer func() { <-p.sem }()
+			packCommitted := false
+			defer func() {
+				p.releaseBlobReservations(owned, packCommitted)
+				<-p.sem
+				uploadWG.Done()
+			}()
 			if hasErr() {
 				return
 			}
@@ -887,7 +936,9 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) (int, 
 			}
 			if _, err := p.meta.CommitPack(&pk, blobs, nil); err != nil {
 				setErr(err)
+				return
 			}
+			packCommitted = true
 		}()
 	}
 
@@ -895,112 +946,207 @@ func (p *Packer) processLargeFile(ctx context.Context, df meta.DirtyFile) (int, 
 	skipFn := p.skipIno
 	p.mu.Unlock()
 
-	buf := make([]byte, p.cfg.ChunkSize)
-	var fileOff int64
-	canceled := false
-	for !hasErr() {
-		if skipFn != nil && skipFn(df.Inode.Ino) {
-			canceled = true
-			break
-		}
-		n, rerr := io.ReadFull(f, buf)
-		if n > 0 {
-			chunk := buf[:n]
-			h := crypto.HashBytes(chunk)
-			hHex := crypto.HashHex(h)
-
-			already := seenGlobal[hHex]
-			if !already {
-				if p.checkAndPinExistingBlob(hHex) {
-					already = true
-					pinnedHashes = append(pinnedHashes, hHex)
-				}
-			}
-			if already {
-				dedupedBytes += int64(n)
-			} else {
-				// Pin newly uploaded chunk against live GC BEFORE intermediate pack commit!
-				p.pinBlob(hHex)
-				pinnedHashes = append(pinnedHashes, hHex)
-				// Large-file chunks always use FlagFramedRaw (CompressionOff) for 64 KiB random seek.
-				enc, flags, err := crypto.EncryptBlobWithMode(p.masterKey, h, chunk, crypto.CompressionOff)
-				if err != nil {
-					setErr(err)
-					break
-				}
-				// Allow tiny AEAD tag overhead (+64 KiB) so exact multiples of ChunkSize fit cleanly in TargetPackSize.
-				if int64(curBuf.Len()) > 0 && int64(curBuf.Len()+len(enc)) > p.cfg.TargetPackSize+64*1024 {
-					dispatchCurPack()
-				}
-				off := int64(curBuf.Len())
-				curBuf.Write(enc)
-				curBlobs = append(curBlobs, meta.Blob{
-					Hash:       hHex,
-					PackID:     curPackID,
-					PackOffset: off,
-					EncLen:     int64(len(enc)),
-					RawLen:     int64(n),
-					Flags:      flags,
-				})
-				seenGlobal[hHex] = true
-			}
-			if keepLocal {
-				_ = p.cache.PutBlobWithKind(hHex, chunk, cache.KindWriteBack)
-			}
-			extents = append(extents, meta.Extent{
-				FileOffset: fileOff,
-				Length:     int64(n),
-				BlobHash:   hHex,
-			})
-			fileOff += int64(n)
-		}
-		if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
-			break
-		}
-		if rerr != nil {
-			setErr(rerr)
-			break
-		}
+	type readyFile struct {
+		df           meta.DirtyFile
+		commit       meta.FileExtentCommit
+		dedupedBytes int64
 	}
-	if !hasErr() && !canceled {
+	var readyFiles []readyFile
+
+	buf := make([]byte, p.cfg.ChunkSize)
+	for _, df := range files {
+		if hasErr() {
+			break
+		}
+		if skipFn != nil && skipFn(df.Inode.Ino) {
+			continue
+		}
+		stgPath := p.cache.StagingFilePath(df.Inode.Ino, df.Inode.LocalPath)
+		f, err := os.Open(stgPath)
+		if err != nil {
+			if os.IsNotExist(err) {
+				cur, gerr := p.meta.GetInode(df.Inode.Ino)
+				if errors.Is(gerr, meta.ErrNotFound) || (gerr == nil && (cur.State != meta.StateLocalDirty || cur.DirtyGen != df.Inode.DirtyGen)) {
+					continue
+				}
+				setErr(fmt.Errorf("missing staging file %s for dirty large inode %d (size=%d)", stgPath, df.Inode.Ino, df.Inode.Size))
+				break
+			}
+			setErr(err)
+			break
+		}
+		fi, err := f.Stat()
+		if err != nil {
+			_ = f.Close()
+			setErr(err)
+			break
+		}
+		totalSize := fi.Size()
+		keepLocal := p.cfg.KeepInCache && !df.Inode.EvictOnSync
+
+		var extents []meta.Extent
+		var dedupedBytes int64
+		var fileOff int64
+		canceled := false
+
+		for !hasErr() {
+			if skipFn != nil && skipFn(df.Inode.Ino) {
+				canceled = true
+				break
+			}
+			n, rerr := io.ReadFull(f, buf)
+			if n > 0 {
+				chunk := buf[:n]
+				h := crypto.HashBytes(chunk)
+				hHex := crypto.HashHex(h)
+
+				already := seenLocal[hHex]
+				if !already {
+					if p.checkAndPinExistingBlob(hHex) {
+						already = true
+						pinnedHashes = append(pinnedHashes, hHex)
+					} else if waitFor, reserved := p.tryReserveBlob(hHex, mySeq, true); waitFor != nil {
+						// Another lower-seq in-flight upload already owns this exact chunk!
+						// Pin already acquired inside tryReserveBlob; wait after our uploadWG finishes.
+						already = true
+						pinnedHashes = append(pinnedHashes, hHex)
+						if !waitSeen[waitFor] {
+							waitSeen[waitFor] = true
+							waitRes = append(waitRes, waitFor)
+						}
+					} else {
+						// We upload this chunk (reserved=true -> added to curOwnedHashes so later workers dedup against us).
+						p.pinBlob(hHex)
+						pinnedHashes = append(pinnedHashes, hHex)
+						// Large-file chunks always use FlagFramedRaw (CompressionOff) for 64 KiB random seek.
+						enc, flags, err := crypto.EncryptBlobWithMode(p.masterKey, h, chunk, crypto.CompressionOff)
+						if err != nil {
+							if reserved {
+								p.releaseBlobReservations([]string{hHex}, false)
+							}
+							setErr(err)
+							break
+						}
+						// Allow tiny AEAD tag overhead (+64 KiB) so exact multiples of ChunkSize fit cleanly in TargetPackSize.
+						if int64(curBuf.Len()) > 0 && int64(curBuf.Len()+len(enc)) > p.cfg.TargetPackSize+64*1024 {
+							dispatchCurPack()
+						}
+						off := int64(curBuf.Len())
+						curBuf.Write(enc)
+						curBlobs = append(curBlobs, meta.Blob{
+							Hash:       hHex,
+							PackID:     curPackID,
+							PackOffset: off,
+							EncLen:     int64(len(enc)),
+							RawLen:     int64(n),
+							Flags:      flags,
+						})
+						if reserved {
+							curOwnedHashes = append(curOwnedHashes, hHex)
+						}
+						seenLocal[hHex] = true
+					}
+				}
+				if already {
+					dedupedBytes += int64(n)
+				}
+				if keepLocal {
+					_ = p.cache.PutBlobWithKind(hHex, chunk, cache.KindWriteBack)
+				}
+				extents = append(extents, meta.Extent{
+					FileOffset: fileOff,
+					Length:     int64(n),
+					BlobHash:   hHex,
+				})
+				fileOff += int64(n)
+			}
+			if errors.Is(rerr, io.EOF) || errors.Is(rerr, io.ErrUnexpectedEOF) {
+				break
+			}
+			if rerr != nil {
+				setErr(rerr)
+				break
+			}
+		}
+		_ = f.Close()
+		if canceled || hasErr() {
+			continue
+		}
+		newState := meta.StateCloudOnly
+		if keepLocal {
+			newState = meta.StateCachedClean
+		}
+		readyFiles = append(readyFiles, readyFile{
+			df: df,
+			commit: meta.FileExtentCommit{
+				Ino:         df.Inode.Ino,
+				ExpectedGen: df.Inode.DirtyGen,
+				Size:        totalSize,
+				Extents:     extents,
+				NewState:    newState,
+			},
+			dedupedBytes: dedupedBytes,
+		})
+	}
+
+	if !hasErr() {
 		dispatchCurPack()
 	}
 	uploadWG.Wait()
-	if canceled {
-		return 0, nil
-	}
 	if firstErr != nil {
 		return 0, firstErr
 	}
-	newState := meta.StateCloudOnly
-	if keepLocal {
-		newState = meta.StateCachedClean
+	if len(readyFiles) == 0 {
+		return 0, nil
 	}
-	committed, err := p.meta.CommitPack(nil, nil, []meta.FileExtentCommit{{
-		Ino:         df.Inode.Ino,
-		ExpectedGen: df.Inode.DirtyGen,
-		Size:        totalSize,
-		Extents:     extents,
-		NewState:    newState,
-	}})
+
+	// Wait for any lower-seq concurrent pack whose blobs we deduped against to commit to SQLite first.
+	// Note: uploadWG.Wait() has already released all p.sem slots, and ownerSeq < mySeq guarantees no cycle.
+	for _, wr := range waitRes {
+		select {
+		case <-wr.done:
+			if !wr.ok {
+				return 0, errors.New("concurrent large-file dedup owner upload failed; retrying batch")
+			}
+		case <-ctx.Done():
+			return 0, ctx.Err()
+		}
+	}
+
+	fileCommits := make([]meta.FileExtentCommit, len(readyFiles))
+	for i, rf := range readyFiles {
+		fileCommits[i] = rf.commit
+	}
+	committed, err := p.meta.CommitPack(nil, nil, fileCommits)
 	if err != nil {
 		return 0, err
 	}
 	if len(committed) > 0 {
-		p.removeStaged(df.Inode.Ino, df.Inode.DirtyGen, df.Inode.LocalPath)
+		committedSet := make(map[int64]bool, len(committed))
+		for _, ino := range committed {
+			committedSet[ino] = true
+		}
+		var syncEvents []FileSyncEvent
+		for _, rf := range readyFiles {
+			if !committedSet[rf.df.Inode.Ino] {
+				continue
+			}
+			p.removeStaged(rf.df.Inode.Ino, rf.df.Inode.DirtyGen, rf.df.Inode.LocalPath)
+			syncEvents = append(syncEvents, FileSyncEvent{
+				Ino:          rf.df.Inode.Ino,
+				RawBytes:     rf.commit.Size,
+				DedupedBytes: rf.dedupedBytes,
+				FullyDeduped: rf.dedupedBytes == rf.commit.Size && rf.commit.Size > 0,
+			})
+		}
 		if p.onCommit != nil {
 			p.onCommit(committed)
 		}
 		p.mu.Lock()
 		syncCB := p.onFileSynced
 		p.mu.Unlock()
-		if syncCB != nil {
-			syncCB([]FileSyncEvent{{
-				Ino:          df.Inode.Ino,
-				RawBytes:     totalSize,
-				DedupedBytes: dedupedBytes,
-				FullyDeduped: dedupedBytes == totalSize && totalSize > 0,
-			}})
+		if syncCB != nil && len(syncEvents) > 0 {
+			syncCB(syncEvents)
 		}
 	}
 	return len(committed), nil

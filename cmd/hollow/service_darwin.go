@@ -43,6 +43,7 @@ func runService(args []string) error {
 		cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB")
 		ramCacheMB := fs.Int64("ram-cache-mb", -1, "in-memory hot/sequential ring buffer in MiB (-1 = auto up to 192 MiB)")
 		compression := fs.String("compression", "fast", "small-blob compression: fast | default | off")
+		maxUploads := fs.Int("max-uploads", 4, "concurrent pack uploads")
 		mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 		fuseBackend := fs.String("fuse-backend", "auto", "macOS FUSE backend: auto | fskit | kernel")
 		loadNow := fs.Bool("load", true, "immediately load LaunchAgent via launchctl")
@@ -78,6 +79,7 @@ func runService(args []string) error {
 			"--data-dir", absData,
 			"--cache-max-mb", fmt.Sprintf("%d", *cacheMaxMB),
 			"--compression", *compression,
+			"--max-uploads", fmt.Sprintf("%d", *maxUploads),
 			"--mode", *mode,
 			"--fuse-backend", *fuseBackend,
 		}

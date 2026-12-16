@@ -867,21 +867,7 @@ func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
 	return out, rows.Err()
 }
 
-func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, error) {
-	if limit <= 0 {
-		limit = 4000
-	}
-	rows, err := s.rdb.Query(`
-		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
-		FROM inodes i
-		JOIN dents d ON d.child_ino = i.ino
-		JOIN inodes p ON p.ino = d.parent_ino
-		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ?
-		ORDER BY d.parent_ino, d.name
-		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, limit)
-	if err != nil {
-		return nil, err
-	}
+func scanDirtyFiles(rows *sql.Rows) ([]DirtyFile, error) {
 	defer rows.Close()
 	var out []DirtyFile
 	for rows.Next() {
@@ -897,6 +883,63 @@ func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, er
 		out = append(out, df)
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, error) {
+	if limit <= 0 {
+		limit = 4000
+	}
+	rows, err := s.rdb.Query(`
+		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM inodes i
+		JOIN dents d ON d.child_ino = i.ino
+		JOIN inodes p ON p.ino = d.parent_ino
+		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ?
+		ORDER BY d.parent_ino, d.name
+		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanDirtyFiles(rows)
+}
+
+// ListDirtySmallReady returns dirty files with size <= maxSize ordered by directory locality,
+// preventing large-file directories from starving small-file batching into 1-blob tiny packs.
+func (s *Store) ListDirtySmallReady(closedBeforeNS int64, maxSize int64, limit int) ([]DirtyFile, error) {
+	if limit <= 0 {
+		limit = 4000
+	}
+	rows, err := s.rdb.Query(`
+		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM inodes i
+		JOIN dents d ON d.child_ino = i.ino
+		JOIN inodes p ON p.ino = d.parent_ino
+		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ? AND i.size <= ?
+		ORDER BY d.parent_ino, d.name
+		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, maxSize, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanDirtyFiles(rows)
+}
+
+// ListDirtyLargeReady returns dirty files with size > minSize ordered by directory locality.
+func (s *Store) ListDirtyLargeReady(closedBeforeNS int64, minSize int64, limit int) ([]DirtyFile, error) {
+	if limit <= 0 {
+		limit = 256
+	}
+	rows, err := s.rdb.Query(`
+		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		FROM inodes i
+		JOIN dents d ON d.child_ino = i.ino
+		JOIN inodes p ON p.ino = d.parent_ino
+		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ? AND i.size > ?
+		ORDER BY d.parent_ino, d.name
+		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, minSize, limit)
+	if err != nil {
+		return nil, err
+	}
+	return scanDirtyFiles(rows)
 }
 
 // CommitPack atomically records an uploaded pack (if pack.PackID != ""), its blobs,
