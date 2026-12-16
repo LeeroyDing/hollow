@@ -143,6 +143,10 @@ func main() {
 		err = runConflicts(args)
 	case "resolve":
 		err = runResolve(args)
+	case "sync-dir":
+		err = runSyncDir(args)
+	case "backup":
+		err = runBackup(args)
 	case "snapshot":
 		err = runSnapshot(args)
 	case "recover":
@@ -178,7 +182,9 @@ Commands:
   job      Manage upload jobs (cancel [--restore] <job_id>)
   restore  Hydrate an offloaded folder back into a real local directory
   snap     Manage point-in-time filesystem snapshots (create | list | delete)
-  sync     Run serverless multi-device CRDT sync (now | status | checkpoint)
+  sync     Run serverless multi-device CRDT sync on a mounted VFS (now | status | checkpoint)
+  sync-dir Native local-folder bidirectional CRDT sync (no FUSE/WinFsp: add|list|remove|once|run|status|conflicts|resolve|devices|gc)
+  backup   One-way encrypted backup & point-in-time snapshots (add|list|remove|run|snapshots|restore|delete-snapshot)
   devices  List active devices participating in multi-device sync
   conflicts List projected conflict copies across the vault
   resolve  Resolve a projected conflict copy by path

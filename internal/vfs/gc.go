@@ -19,6 +19,7 @@ import (
 	"time"
 
 	"github.com/wspl/hollow/internal/meta"
+	hsync "github.com/wspl/hollow/internal/sync"
 )
 
 const (
@@ -102,8 +103,16 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	nowNS := time.Now().UnixNano()
 	graceCutoff := nowNS - opt.GracePeriod.Nanoseconds()
 
-	if f.syncEng != nil && !opt.DryRun {
-		_, _ = f.SyncPull(ctx)
+	var backupPinnedBlobs map[string]bool
+	if f.syncEng != nil {
+		if !opt.DryRun {
+			_, _ = f.SyncPull(ctx)
+		}
+		pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, f.syncEng.Store(), f.masterKey)
+		if berr != nil {
+			return nil, fmt.Errorf("gc: inspect backup snapshots: %w", berr)
+		}
+		backupPinnedBlobs = pinned
 	}
 	packHardAllowed := make(map[string]bool)
 
@@ -128,7 +137,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		if len(info.LiveBlobs) == 0 {
 			if f.syncEng != nil {
-				canTomb, canHard, _ := f.syncEng.GCPackSafety(info.Pack.PackID, nil)
+				canTomb, canHard, _ := f.syncEng.GCPackSafety(info.Pack.PackID, backupPinnedBlobs)
 				if !canTomb && !canHard {
 					rep.SkippedGrace++
 					continue

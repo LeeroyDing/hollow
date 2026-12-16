@@ -25,6 +25,10 @@ It lets you transparently offload cold project directories and media archives to
 - **Client-side encryption & dedup**: Content-addressed BLAKE3-256 deduplication, optional fast Zstd compression, and per-blob/per-64 KiB-frame XChaCha20-Poly1305 AEAD encryption.
 - **Pack-based storage for high-RTT clouds**: Groups small files by directory into immutable `16–64 MiB` `.hpk` packs to eliminate per-file API overhead, with adaptive single-range, directory-pack, and sequential lookahead cold reads.
 - **Cloud-tuned cache engine (`S3-GDSF + GhostBig + SeqBypass`)**: Two-tier DRAM ring + persistent SSD cache that isolates one-hit scans, bypasses SSD writes for sequential streams, prioritizes media head/tail metadata frames, and enforces low-disk safety floors (`--min-free-mb`).
+- **Three unified modes over one encrypted vault (global deduplication across all three)**:
+  1. **Virtual Cloud Drive (`hollow mount`)**: On-demand FSKit/macFUSE/WinFsp/NFS mount for multi-terabyte archives with bounded local SSD cache.
+  2. **Native Bidirectional Sync Folder (`hollow sync-dir`)**: Dropbox/Syncthing-style real local directory sync (zero FUSE/WinFsp required) with 3-way reconciliation, OS inode/content rename detection, TOCTOU mid-sync edit guards, case-only rename safety, and Windows locked-file deferral.
+  3. **One-Way Encrypted Backup (`hollow backup`)**: Strictly read-only on source (`mirror` or `append-only`), self-contained encrypted point-in-time snapshots (`backups/*.bsnap.enc`), GC blob pinning, and zero-FUSE standalone restore.
 - **Serverless multi-device CRDT sync**: Lock-free, end-to-end encrypted per-device journals (`journals/`, `checkpoints/`, `devices/`) over dumb object storage (including Google Drive `changes.list`), using Kleppmann Move-Tree CRDT (cycle-free), causal Edit-Wins deletion/resurrection, per-file multi-value conflict copies (zero conflict storms), Option A concurrent directory auto-merge, and two-phase multi-device safe GC.
 - **Snapshots, two-gear GC, & disaster recovery**: Instant read-only `.snapshots/<name>/` views, zero-bandwidth dead-pack GC (Gear 1), zero-decrypt sparse/tiny-pack compaction (Gear 2), and encrypted cloud metadata snapshots for blank-machine recovery.
 
@@ -88,23 +92,30 @@ hollow evict /offloads/old-project
 hollow restore ~/Projects/old-project
 ```
 
-### Serverless Multi-Device Sync
+### Serverless Multi-Device Sync (Virtual Drive, Native Sync Folders, & One-Way Backup)
 
 ```bash
 # On a second machine (macOS / Linux / Windows), join the same vault using the master key:
 hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vault
 
-# Mount with serverless CRDT sync enabled on each device:
+# Mode 1: Synced Virtual Cloud Drive (on-demand streaming, bounded cache)
 hollow mount --sync --device-id macbook ~/HollowMnt
 hollow mount --sync --device-id winlab H:
+hollow sync && hollow devices --json && hollow conflicts --json
 
-# Inspect sync state, active peers, and conflicts (all support --json)
-hollow sync
-hollow sync status --json
-hollow sync checkpoint
-hollow devices --json
-hollow conflicts --json
-hollow resolve "/path/to/file (conflict-winlab-3).txt"   # or simply delete the conflict file in Finder/Explorer
+# Mode 2: Native Local Directory Bidirectional Sync (zero FUSE/WinFsp needed!)
+hollow sync-dir add ~/Notes /notes
+hollow sync-dir once                       # one-shot sync
+hollow sync-dir run                        # continuous background sync daemon
+hollow sync-dir conflicts --json           # or delete conflict copies directly in Finder/Explorer
+hollow sync-dir gc                         # multi-device safe GC (respects backup snapshot pins)
+
+# Mode 3: One-Way Encrypted Backup + Point-in-Time Snapshots (never touches source folder)
+hollow backup add ~/Photos /backups/photos --policy mirror --snapshot=true
+hollow backup add ~/Archives /backups/archives --policy append-only
+hollow backup run                          # run registered backups (or --watch --interval 5m)
+hollow backup snapshots --json             # list encrypted point-in-time snapshots across all devices
+hollow backup restore <snapshot-id> ./restored-photos
 ```
 
 ### Snapshots, GC & Disaster Recovery

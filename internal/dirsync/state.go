@@ -1,0 +1,290 @@
+package dirsync
+
+import (
+	"database/sql"
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+
+	"github.com/wspl/hollow/internal/meta"
+	hsync "github.com/wspl/hollow/internal/sync"
+	_ "modernc.org/sqlite"
+)
+
+const (
+	kvDeviceID     = "device_id"
+	kvEngineState  = "sync_engine_state"
+	kvLastScanPfx  = "last_scan_ns:"
+	kvLastTreePfx  = "last_backup_tree:"
+)
+
+type stateDB struct {
+	db *sql.DB
+}
+
+func openStateDB(dbPath string) (*stateDB, error) {
+	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dbPath)
+	if err != nil {
+		return nil, err
+	}
+	db.SetMaxOpenConns(1)
+	pragmas := []string{
+		"PRAGMA journal_mode=WAL",
+		"PRAGMA synchronous=NORMAL",
+		"PRAGMA busy_timeout=10000",
+	}
+	for _, p := range pragmas {
+		if _, err := db.Exec(p); err != nil {
+			_ = db.Close()
+			return nil, fmt.Errorf("pragma %s: %w", p, err)
+		}
+	}
+	schema := `
+CREATE TABLE IF NOT EXISTS sync_kv (
+	k TEXT PRIMARY KEY,
+	v BLOB NOT NULL
+);
+CREATE TABLE IF NOT EXISTS baseline (
+	folder_id     TEXT    NOT NULL,
+	rel_path      TEXT    NOT NULL,
+	kind          INTEGER NOT NULL,
+	obj_id        TEXT    NOT NULL,
+	merged_objs   TEXT    NOT NULL DEFAULT '',
+	head_rev      TEXT    NOT NULL DEFAULT '',
+	is_conflict   INTEGER NOT NULL DEFAULT 0,
+	conflict_kind TEXT    NOT NULL DEFAULT '',
+	conflict_rev  TEXT    NOT NULL DEFAULT '',
+	size          INTEGER NOT NULL DEFAULT 0,
+	mtime_ns      INTEGER NOT NULL DEFAULT 0,
+	mode          INTEGER NOT NULL DEFAULT 0,
+	dev_id        INTEGER NOT NULL DEFAULT 0,
+	ino_id        INTEGER NOT NULL DEFAULT 0,
+	content_hash  TEXT    NOT NULL DEFAULT '',
+	target        TEXT    NOT NULL DEFAULT '',
+	extents_json  TEXT    NOT NULL DEFAULT '',
+	PRIMARY KEY (folder_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_baseline_folder ON baseline(folder_id);
+`
+	if _, err := db.Exec(schema); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("init dirsync schema: %w", err)
+	}
+	return &stateDB{db: db}, nil
+}
+
+func (s *stateDB) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	return s.db.Close()
+}
+
+func (s *stateDB) LoadKV(k string) ([]byte, error) {
+	var v []byte
+	err := s.db.QueryRow(`SELECT v FROM sync_kv WHERE k = ?`, k).Scan(&v)
+	if err == sql.ErrNoRows {
+		return nil, nil
+	}
+	return v, err
+}
+
+func (s *stateDB) SaveKV(k string, v []byte) error {
+	_, err := s.db.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, k, v)
+	return err
+}
+
+func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, error) {
+	rows, err := s.db.Query(`
+		SELECT rel_path, kind, obj_id, merged_objs, head_rev, is_conflict, conflict_kind, conflict_rev,
+		       size, mtime_ns, mode, dev_id, ino_id, content_hash, target, extents_json
+		FROM baseline WHERE folder_id = ?`, folderID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	out := make(map[string]*BaselineEntry)
+	for rows.Next() {
+		var e BaselineEntry
+		var kindInt int
+		var isConf int
+		var modeInt int64
+		var devInt, inoInt int64
+		var extJSON string
+		if err := rows.Scan(
+			&e.RelPath, &kindInt, &e.ObjID, &e.MergedObjs, &e.HeadRev,
+			&isConf, &e.ConflictKind, &e.ConflictRev,
+			&e.Size, &e.MtimeNS, &modeInt, &devInt, &inoInt,
+			&e.ContentHash, &e.Target, &extJSON,
+		); err != nil {
+			return nil, err
+		}
+		e.Kind = meta.InodeKind(kindInt)
+		e.IsConflict = isConf != 0
+		e.Mode = uint32(modeInt)
+		e.DevID = uint64(devInt)
+		e.InoID = uint64(inoInt)
+		if extJSON != "" {
+			_ = json.Unmarshal([]byte(extJSON), &e.Extents)
+		}
+		cp := e
+		out[e.RelPath] = &cp
+	}
+	return out, rows.Err()
+}
+
+func baselineEqual(a, b *BaselineEntry) bool {
+	if a == nil || b == nil {
+		return a == b
+	}
+	if a.RelPath != b.RelPath || a.Kind != b.Kind || a.ObjID != b.ObjID ||
+		a.MergedObjs != b.MergedObjs || a.HeadRev != b.HeadRev ||
+		a.IsConflict != b.IsConflict || a.ConflictKind != b.ConflictKind || a.ConflictRev != b.ConflictRev ||
+		a.Size != b.Size || a.MtimeNS != b.MtimeNS || a.Mode != b.Mode ||
+		a.DevID != b.DevID || a.InoID != b.InoID ||
+		a.ContentHash != b.ContentHash || a.Target != b.Target || len(a.Extents) != len(b.Extents) {
+		return false
+	}
+	for i := range a.Extents {
+		if a.Extents[i] != b.Extents[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// CommitState atomically persists baseline diffs for all modified folders plus the engine snapshot.
+func (s *stateDB) CommitState(
+	prevBaselines map[string]map[string]*BaselineEntry,
+	nextBaselines map[string]map[string]*BaselineEntry,
+	engineSnap []byte,
+	extraKV map[string][]byte,
+) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+
+	if len(engineSnap) > 0 {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, engineSnap); err != nil {
+			return err
+		}
+	}
+	for k, v := range extraKV {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, k, v); err != nil {
+			return err
+		}
+	}
+
+	delStmt, err := tx.Prepare(`DELETE FROM baseline WHERE folder_id = ? AND rel_path = ?`)
+	if err != nil {
+		return err
+	}
+	defer delStmt.Close()
+
+	upStmt, err := tx.Prepare(`
+		INSERT OR REPLACE INTO baseline(
+			folder_id, rel_path, kind, obj_id, merged_objs, head_rev,
+			is_conflict, conflict_kind, conflict_rev,
+			size, mtime_ns, mode, dev_id, ino_id, content_hash, target, extents_json
+		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer upStmt.Close()
+
+	for fid, next := range nextBaselines {
+		prev := prevBaselines[fid]
+		for rel := range prev {
+			if _, ok := next[rel]; !ok {
+				if _, err := delStmt.Exec(fid, rel); err != nil {
+					return err
+				}
+			}
+		}
+		for rel, e := range next {
+			if prev != nil && baselineEqual(prev[rel], e) {
+				continue
+			}
+			var extJSON string
+			if len(e.Extents) > 0 {
+				b, _ := json.Marshal(e.Extents)
+				extJSON = string(b)
+			}
+			isConf := 0
+			if e.IsConflict {
+				isConf = 1
+			}
+			if _, err := upStmt.Exec(
+				fid, rel, int(e.Kind), e.ObjID, e.MergedObjs, e.HeadRev,
+				isConf, e.ConflictKind, e.ConflictRev,
+				e.Size, e.MtimeNS, int64(e.Mode), int64(e.DevID), int64(e.InoID),
+				e.ContentHash, e.Target, extJSON,
+			); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// DeleteFolderBaseline clears all baseline rows for an unregistered folder.
+func (s *stateDB) DeleteFolderBaseline(folderID string) error {
+	_, err := s.db.Exec(`DELETE FROM baseline WHERE folder_id = ?`, folderID)
+	return err
+}
+
+// FindLocalBlobSource searches all persisted baselines for any local file containing blobHash,
+// enabling zero-bandwidth local copy & Pre-Push Audit blob recovery straight from disk.
+func (s *stateDB) FindLocalBlobSources(folderDirs map[string]string, wanted map[string]bool) map[string]localBlobLoc {
+	out := make(map[string]localBlobLoc)
+	if len(wanted) == 0 {
+		return out
+	}
+	rows, err := s.db.Query(`SELECT folder_id, rel_path, extents_json FROM baseline WHERE kind = ? AND extents_json != ''`, int(meta.KindFile))
+	if err != nil {
+		return out
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var fid, rel, extJSON string
+		if err := rows.Scan(&fid, &rel, &extJSON); err != nil {
+			continue
+		}
+		dir, ok := folderDirs[fid]
+		if !ok {
+			continue
+		}
+		var exts []hsync.ExtentRef
+		if err := json.Unmarshal([]byte(extJSON), &exts); err != nil {
+			continue
+		}
+		for _, ex := range exts {
+			if wanted[ex.BlobHash] {
+				if _, exists := out[ex.BlobHash]; !exists {
+					out[ex.BlobHash] = localBlobLoc{
+						AbsPath: filepath.Join(dir, filepath.FromSlash(rel)),
+						Offset:  ex.FileOffset,
+						Length:  ex.Length,
+					}
+				}
+			}
+		}
+		if len(out) == len(wanted) {
+			break
+		}
+	}
+	return out
+}
+
+type localBlobLoc struct {
+	AbsPath string
+	Offset  int64
+	Length  int64
+}

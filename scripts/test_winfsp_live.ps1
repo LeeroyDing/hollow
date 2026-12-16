@@ -8,6 +8,7 @@
 #   W6: Unmount + Cold Remount H:\ with empty cache dir -> 100% SHA-256 bit-exact cloud verification
 #   W7: Real WinFsp directory mountpoint (C:\...\HollowMnt instead of drive letter) + cloud readback
 #   W8: Live Dual-Device Multi-Mount WinFsp CRDT Sync (H: + I: concurrent edits, conflict unlink resolution, Option A dir merge)
+#   W9: Native Windows NTFS Local-Directory Bidirectional Sync (sync-dir) + One-Way Backup & Snapshot Restore (zero WinFsp!)
 param(
     [string]$Drive = "H:",
     [string]$HollowBin = ""
@@ -396,7 +397,78 @@ try {
         if ($null -ne $procB -and -not $procB.HasExited) { Stop-Process -Id $procB.Id -Force -ErrorAction SilentlyContinue }
         Start-Sleep -Milliseconds 500
     }
-    Write-Host "=== [PASS] Tier-2 Live Windows 11 + WinFsp Suite COMPLETE (W1-W8) ==="
+    # --- W9: Native NTFS Local Directory Bidirectional Sync (sync-dir) + One-Way Backup (Zero WinFsp!) ---
+    $DirCloud = Join-Path $Work "dirsync_cloud"
+    $DirDataA = Join-Path $Work "dirsync_dev_a"
+    $DirDataB = Join-Path $Work "dirsync_dev_b"
+    $NativeA  = Join-Path $Work "NativeNotesA"
+    $NativeB  = Join-Path $Work "NativeNotesB"
+    $BackupSrc = Join-Path $Work "BackupSource"
+    $RestoreOut = Join-Path $Work "BackupRestored"
+    New-Item -ItemType Directory -Force -Path $DirCloud, $DirDataA, $DirDataB, $NativeA, $NativeB, $BackupSrc, $RestoreOut | Out-Null
+
+    $dirKey = "11223344556677889900aabbccddeeff11223344556677889900aabbccddeeff"
+    Invoke-HollowCli @("init", "--data-dir", $DirDataA, "--backend", "localdir", "--local-dir", $DirCloud, "--master-key", $dirKey) | Out-Null
+    Invoke-HollowCli @("init", "--data-dir", $DirDataB, "--backend", "localdir", "--local-dir", $DirCloud, "--master-key", $dirKey) | Out-Null
+    Invoke-HollowCli @("sync-dir", "add", "--data-dir", $DirDataA, $NativeA, "/notes") | Out-Null
+    Invoke-HollowCli @("sync-dir", "add", "--data-dir", $DirDataB, $NativeB, "/notes") | Out-Null
+    Invoke-HollowCli @("backup", "add", "--data-dir", $DirDataA, "--policy", "mirror", "--snapshot=true", $BackupSrc, "/backups/src") | Out-Null
+
+    # 1. Native NTFS bidirectional sync + concurrent edit conflict + delete resolution + read-only replace
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "memo.md"), "win-base")
+    New-Item -ItemType Directory -Force -Path (Join-Path $NativeA "sub") | Out-Null
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "sub\ro.txt"), "ro-v1")
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA, "--device-id", "win-ntfs-a") | Out-Null
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB, "--device-id", "win-ntfs-b") | Out-Null
+    if ([System.IO.File]::ReadAllText((Join-Path $NativeB "memo.md")) -ne "win-base") { throw "W9 initial native sync mismatch!" }
+
+    # Mark sub\ro.txt read-only on B, update on A + create concurrent edit on memo.md + hold an exclusive lock on locked.txt!
+    (Get-Item (Join-Path $NativeB "sub\ro.txt")).Attributes = [System.IO.FileAttributes]::ReadOnly
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "sub\ro.txt"), "ro-v2")
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "memo.md"), "win-edit-a")
+    [System.IO.File]::WriteAllText((Join-Path $NativeB "memo.md"), "win-edit-b")
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "locked.txt"), "locked-v1")
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+
+    if ([System.IO.File]::ReadAllText((Join-Path $NativeB "sub\ro.txt")) -ne "ro-v2") { throw "W9 NTFS read-only replace failed!" }
+
+    # Hold exclusive lock on locked.txt on B while A updates it -> B must defer cleanly without failing sync, then converge on unlock!
+    [System.IO.File]::WriteAllText((Join-Path $NativeA "locked.txt"), "locked-v2")
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+    $lockStream = [System.IO.File]::Open((Join-Path $NativeB "locked.txt"), [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite, [System.IO.FileShare]::None)
+    try {
+        $defRep = Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB, "--json") | ConvertFrom-Json
+        if ($defRep.folders[0].deferred_locked.Count -lt 1) { throw "W9 expected locked.txt to be deferred on Windows lock!" }
+    } finally {
+        $lockStream.Close()
+    }
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
+    if ([System.IO.File]::ReadAllText((Join-Path $NativeB "locked.txt")) -ne "locked-v2") { throw "W9 locked.txt did not converge after unlock!" }
+
+    # Resolve conflict by deleting conflict file natively on B
+    $w9Confs = Invoke-HollowCli @("sync-dir", "conflicts", "--data-dir", $DirDataB, "--prefix", "/notes", "--json") | ConvertFrom-Json
+    if ($w9Confs.Count -ne 1) { throw "W9 expected 1 conflict, got $($w9Confs.Count)" }
+    $w9ConfRel = $w9Confs[0].path.Substring("/notes/".Length).Replace("/", "\")
+    Remove-Item -Force (Join-Path $NativeB $w9ConfRel)
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataB) | Out-Null
+    Invoke-HollowCli @("sync-dir", "once", "--data-dir", $DirDataA) | Out-Null
+    $w9ConfsAfter = Invoke-HollowCli @("sync-dir", "conflicts", "--data-dir", $DirDataA, "--prefix", "/notes", "--json") | ConvertFrom-Json
+    if ($w9ConfsAfter.Count -ne 0) { throw "W9 conflict remained after delete!" }
+
+    # 2. One-way encrypted backup -> delete locally -> restore v1 snapshot on B!
+    [System.IO.File]::WriteAllText((Join-Path $BackupSrc "vault-doc.txt"), "backup-v1-windows")
+    $bkpRep = Invoke-HollowCli @("backup", "run", "--data-dir", $DirDataA, "--json") | ConvertFrom-Json
+    $snap1 = $bkpRep.folders[0].snapshot_id
+    if ([string]::IsNullOrEmpty($snap1)) { throw "W9 backup failed to create snapshot!" }
+    Remove-Item -Force (Join-Path $BackupSrc "vault-doc.txt")
+    Invoke-HollowCli @("backup", "run", "--data-dir", $DirDataA) | Out-Null
+    Invoke-HollowCli @("backup", "restore", "--data-dir", $DirDataB, $snap1, $RestoreOut) | Out-Null
+    if ([System.IO.File]::ReadAllText((Join-Path $RestoreOut "vault-doc.txt")) -ne "backup-v1-windows") { throw "W9 backup snapshot restore mismatch!" }
+
+    Write-Host "[W9 PASS] Native NTFS sync-dir (conflicts, read-only replace, Windows file-lock deferral) + one-way backup & snapshot restore verified!"
+    Write-Host "=== [PASS] Tier-2 Live Windows 11 + WinFsp Suite COMPLETE (W1-W9) ==="
 } finally {
     Stop-HollowMount
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue

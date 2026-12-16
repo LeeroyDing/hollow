@@ -90,8 +90,9 @@ type Engine struct {
 	pendingOps   []Op
 
 	// Known pack & multi-location blob catalog (handles identical blobs uploaded concurrently by 2 devices!)
-	packs    map[string]PackRecord
-	blobLocs map[string][]BlobRecord // blobHash -> all known pack locations
+	packs            map[string]PackRecord
+	blobLocs         map[string][]BlobRecord // blobHash -> all known pack locations
+	hardDeletedPacks map[string]bool         // packs physically deleted from cloud (excluded from re-GC)
 
 	// Remote observation state
 	appliedObjects map[string]bool // remote object paths already applied (idempotent)
@@ -109,14 +110,29 @@ func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
 		clock:          NewClock(cfg.DeviceID, cfg.NowFn),
 		State:          NewCRDTState(),
 		pendingPacks:   make(map[string]PackRecord),
-		packs:          make(map[string]PackRecord),
-		blobLocs:       make(map[string][]BlobRecord),
-		appliedObjects: make(map[string]bool),
+		packs:            make(map[string]PackRecord),
+		blobLocs:         make(map[string][]BlobRecord),
+		hardDeletedPacks: make(map[string]bool),
+		appliedObjects:   make(map[string]bool),
 		devices:        make(map[string]DeviceHeartbeat),
 	}
 }
 
 func (e *Engine) DeviceID() string { return e.cfg.DeviceID }
+
+func (e *Engine) Store() ObjectStore { return e.store }
+
+// ActiveHeadIDs returns all current non-superseded, non-dropped revision OpIDs for objID.
+func (e *Engine) ActiveHeadIDs(objID string) []OpID {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	heads := e.State.ActiveHeads(objID)
+	out := make([]OpID, len(heads))
+	for i, h := range heads {
+		out[i] = h.OpID
+	}
+	return out
+}
 
 func (e *Engine) nextOpIDLocked() OpID {
 	e.nextOpSeq++
@@ -136,6 +152,9 @@ func (e *Engine) RegisterLocalPack(pr PackRecord) {
 }
 
 func (e *Engine) indexPackLocked(pr PackRecord) {
+	if e.hardDeletedPacks[pr.PackID] {
+		return
+	}
 	e.packs[pr.PackID] = pr
 	for _, b := range pr.Blobs {
 		if b.PackID == "" {
@@ -305,6 +324,31 @@ func (e *Engine) LocalPutContent(objID string, baseParents []OpID, mode uint32, 
 	})
 }
 
+// LocalPutSymlink records a new symlink target revision on an existing symlink ObjID.
+func (e *Engine) LocalPutSymlink(objID string, baseParents []OpID, target string, mode uint32, mtimeNS int64) Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if mode == 0 {
+		mode = 0o777
+	}
+	if baseParents == nil {
+		heads := e.State.ActiveHeads(objID)
+		if len(heads) > 0 {
+			baseParents = []OpID{heads[0].OpID}
+		}
+	}
+	return e.recordLocalOpLocked(Op{
+		Type:        OpPutContent,
+		ObjID:       objID,
+		Parents:     baseParents,
+		Kind:        meta.KindSymlink,
+		Mode:        mode,
+		MtimeNS:     mtimeNS,
+		Target:      target,
+		ContentHash: ContentFingerprint(meta.KindSymlink, 0, target, nil),
+	})
+}
+
 // LocalChmod records an HLC-ordered attribute update.
 func (e *Engine) LocalChmod(objID string, mode uint32, mtimeNS int64) Op {
 	return e.RecordLocalOp(Op{
@@ -328,6 +372,46 @@ func (e *Engine) LivePacks() []PackRecord {
 	}
 	sort.Slice(out, func(i, j int) bool { return out[i].PackID < out[j].PackID })
 	return out
+}
+
+// KnownPacks returns all known PackRecords (both live and tombstoned-awaiting-Phase-2-delete)
+// that have not yet been physically deleted from cloud storage.
+func (e *Engine) KnownPacks() []PackRecord {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]PackRecord, 0, len(e.packs))
+	for pid, pr := range e.packs {
+		if e.hardDeletedPacks[pid] {
+			continue
+		}
+		out = append(out, pr)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PackID < out[j].PackID })
+	return out
+}
+
+// MarkPackHardDeleted records that packID has been physically deleted from cloud storage.
+func (e *Engine) MarkPackHardDeleted(packID string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	e.hardDeletedPacks[packID] = true
+	if pr, ok := e.packs[packID]; ok {
+		for _, b := range pr.Blobs {
+			locs := e.blobLocs[b.Hash]
+			kept := locs[:0]
+			for _, l := range locs {
+				if l.PackID != packID {
+					kept = append(kept, l)
+				}
+			}
+			if len(kept) == 0 {
+				delete(e.blobLocs, b.Hash)
+			} else {
+				e.blobLocs[b.Hash] = kept
+			}
+		}
+		delete(e.packs, packID)
+	}
 }
 
 // EngineStats summarizes live sync status for CLI/UDS reporting.
@@ -378,8 +462,9 @@ type engineSnapshot struct {
 	Revs           map[string][]FileRevision `json:"revs"`
 	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
 	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
-	PackTombstones []packTombstone           `json:"pack_tombstones,omitempty"`
-	Packs          []PackRecord              `json:"packs,omitempty"`
+	PackTombstones   []packTombstone           `json:"pack_tombstones,omitempty"`
+	Packs            []PackRecord              `json:"packs,omitempty"`
+	HardDeletedPacks []string                  `json:"hard_deleted_packs,omitempty"`
 	PendingPacks   []PackRecord              `json:"pending_packs,omitempty"`
 	PendingOps     []Op                      `json:"pending_ops,omitempty"`
 	AppliedObjects []string                  `json:"applied_objs,omitempty"`
@@ -461,9 +546,20 @@ func (e *Engine) MarshalSnapshot() ([]byte, error) {
 		Revs:           revs,
 		DroppedRevs:    dropped,
 		Attrs:          attrs,
-		PackTombstones: tombs,
-		Packs:          packs,
-		PendingPacks:   pendPacks,
+		PackTombstones:   tombs,
+		Packs:            packs,
+		HardDeletedPacks: func() []string {
+			if len(e.hardDeletedPacks) == 0 {
+				return nil
+			}
+			list := make([]string, 0, len(e.hardDeletedPacks))
+			for pid := range e.hardDeletedPacks {
+				list = append(list, pid)
+			}
+			sort.Strings(list)
+			return list
+		}(),
+		PendingPacks:     pendPacks,
 		PendingOps:     pendOps,
 		AppliedObjects: applied,
 		Devices:        devs,
@@ -494,6 +590,10 @@ func (e *Engine) UnmarshalSnapshot(raw []byte) error {
 		e.lastPullAt = time.Unix(0, snap.LastPullAtNS)
 	}
 
+	e.hardDeletedPacks = make(map[string]bool, len(snap.HardDeletedPacks))
+	for _, pid := range snap.HardDeletedPacks {
+		e.hardDeletedPacks[pid] = true
+	}
 	e.packs = make(map[string]PackRecord, len(snap.Packs))
 	e.blobLocs = make(map[string][]BlobRecord)
 	for _, pr := range snap.Packs {

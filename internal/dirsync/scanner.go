@@ -1,0 +1,1370 @@
+package dirsync
+
+import (
+	"bufio"
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path"
+	"path/filepath"
+	"runtime"
+	"sort"
+	"strings"
+	"time"
+
+	"github.com/wspl/hollow/internal/ignore"
+	"github.com/wspl/hollow/internal/meta"
+	hsync "github.com/wspl/hollow/internal/sync"
+)
+
+// transientIgnorePatterns are always excluded from native directory syncing
+// (Hollow's own staging folder + OS/editor lock and temp files).
+var transientIgnorePatterns = []string{
+	stagingDirName,
+	".DS_Store",
+	"Thumbs.db",
+	"desktop.ini",
+	"*.tmp",
+	"*.swp",
+	"*.swo",
+	".~lock.*",
+	"~$*",
+}
+
+type folderIgnoreMatcher struct {
+	patterns []string
+}
+
+func loadFolderIgnoreMatcher(fc FolderConfig) *folderIgnoreMatcher {
+	pats := make([]string, 0, len(transientIgnorePatterns)+len(fc.ExtraIgnore)+16)
+	pats = append(pats, transientIgnorePatterns...)
+	if fc.IgnoreDefaults {
+		pats = append(pats, ignore.DefaultPatterns...)
+	}
+	if f, err := os.Open(filepath.Join(fc.LocalDir, ".hollowignore")); err == nil {
+		sc := bufio.NewScanner(f)
+		for sc.Scan() {
+			line := strings.TrimSpace(sc.Text())
+			if line == "" || strings.HasPrefix(line, "#") {
+				continue
+			}
+			pats = append(pats, strings.TrimSuffix(line, "/"))
+		}
+		_ = f.Close()
+	}
+	for _, x := range fc.ExtraIgnore {
+		x = strings.TrimSpace(x)
+		if x != "" && !strings.HasPrefix(x, "#") {
+			pats = append(pats, strings.TrimSuffix(x, "/"))
+		}
+	}
+	return &folderIgnoreMatcher{patterns: pats}
+}
+
+func (m *folderIgnoreMatcher) Match(name, relPath string) bool {
+	if m == nil {
+		return false
+	}
+	if name == stagingDirName {
+		return true
+	}
+	// Always sync .hollowignore itself so ignore rules propagate across devices.
+	if name == ".hollowignore" {
+		return false
+	}
+	slashRel := filepath.ToSlash(relPath)
+	for _, pat := range m.patterns {
+		if pat == name {
+			return true
+		}
+		if ok, _ := filepath.Match(pat, name); ok {
+			return true
+		}
+		if strings.Contains(pat, "/") {
+			if ok, _ := filepath.Match(pat, slashRel); ok {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+type diskEntry struct {
+	RelPath string
+	AbsPath string
+	Kind    meta.InodeKind
+	Size    int64
+	MtimeNS int64
+	Mode    uint32
+	DevID   uint64
+	InoID   uint64
+	Target  string
+}
+
+type fileIDKey struct {
+	dev uint64
+	ino uint64
+}
+
+func scanDiskTree(root string, matcher *folderIgnoreMatcher) (map[string]*diskEntry, error) {
+	out := make(map[string]*diskEntry)
+	var walk func(absDir, relDir string) error
+	walk = func(absDir, relDir string) error {
+		entries, err := os.ReadDir(absDir)
+		if err != nil {
+			if os.IsNotExist(err) && relDir == "" {
+				return fmt.Errorf("local directory %q does not exist", root)
+			}
+			return err
+		}
+		for _, d := range entries {
+			name := d.Name()
+			rel := name
+			if relDir != "" {
+				rel = relDir + "/" + name
+			}
+			if matcher.Match(name, rel) {
+				continue
+			}
+			abs := filepath.Join(absDir, name)
+			fi, lerr := os.Lstat(abs)
+			if lerr != nil {
+				if os.IsNotExist(lerr) {
+					continue
+				}
+				return lerr
+			}
+			mode := fi.Mode()
+			var kind meta.InodeKind
+			var target string
+			switch {
+			case mode&os.ModeSymlink != 0:
+				kind = meta.KindSymlink
+				t, rerr := os.Readlink(abs)
+				if rerr != nil {
+					continue
+				}
+				target = t
+			case mode.IsDir():
+				kind = meta.KindDir
+			case mode.IsRegular():
+				kind = meta.KindFile
+			default:
+				// Skip FIFOs, sockets, and device nodes safely.
+				continue
+			}
+			dev, ino := getFileIdentity(abs, fi)
+			perm := uint32(mode.Perm())
+			if perm == 0 {
+				if kind == meta.KindDir {
+					perm = 0o755
+				} else {
+					perm = 0o644
+				}
+			}
+			out[rel] = &diskEntry{
+				RelPath: rel,
+				AbsPath: abs,
+				Kind:    kind,
+				Size:    fi.Size(),
+				MtimeNS: fi.ModTime().UnixNano(),
+				Mode:    perm,
+				DevID:   dev,
+				InoID:   ino,
+				Target:  target,
+			}
+			if kind == meta.KindDir {
+				if err := walk(abs, rel); err != nil {
+					return err
+				}
+			}
+		}
+		return nil
+	}
+	if err := walk(root, ""); err != nil {
+		return nil, err
+	}
+	return out, nil
+}
+
+func pathDepth(rel string) int {
+	if rel == "" {
+		return 0
+	}
+	return strings.Count(rel, "/") + 1
+}
+
+func sortPathsShallowFirst(paths []string) {
+	sort.Slice(paths, func(i, j int) bool {
+		di, dj := pathDepth(paths[i]), pathDepth(paths[j])
+		if di != dj {
+			return di < dj
+		}
+		return paths[i] < paths[j]
+	})
+}
+
+func sortPathsDeepFirst(paths []string) {
+	sort.Slice(paths, func(i, j int) bool {
+		di, dj := pathDepth(paths[i]), pathDepth(paths[j])
+		if di != dj {
+			return di > dj
+		}
+		return paths[i] > paths[j]
+	})
+}
+
+func isRacyMtime(mtimeNS, lastScanNS, nowNS int64) bool {
+	if mtimeNS == 0 {
+		return true
+	}
+	// Classic racy-git rule: if modified within 2s of now or within 2s of last scan start,
+	// filesystem mtime granularity could hide a same-size edit.
+	const racyWindow = int64(2 * time.Second)
+	if nowNS-mtimeNS < racyWindow && nowNS-mtimeNS > -racyWindow {
+		return true
+	}
+	if lastScanNS > 0 {
+		diff := mtimeNS - lastScanNS
+		if diff < racyWindow && diff > -racyWindow {
+			return true
+		}
+	}
+	return false
+}
+
+func conflictRevString(pe *hsync.ProjectedEntry) string {
+	if pe == nil || !pe.IsConflictCopy {
+		return ""
+	}
+	return pe.HeadOpID.String()
+}
+
+func allRemoteObjIDs(pe *hsync.ProjectedEntry) []string {
+	if pe == nil {
+		return nil
+	}
+	if len(pe.MergedObjIDs) > 0 {
+		return pe.MergedObjIDs
+	}
+	if pe.ObjID != "" {
+		return []string{pe.ObjID}
+	}
+	return nil
+}
+
+func extractRemoteSubtree(proj *hsync.Projection, prefix string) map[string]*hsync.ProjectedEntry {
+	out := make(map[string]*hsync.ProjectedEntry)
+	if proj == nil {
+		return out
+	}
+	for vpath, pe := range proj.ByPath {
+		rel, inside := StripVaultPrefix(prefix, vpath)
+		if !inside {
+			continue
+		}
+		if ValidateRelPath(rel) != nil {
+			continue
+		}
+		out[rel] = pe
+	}
+	return out
+}
+
+// dirResolver ensures parent directory ObjIDs exist inside CRDTState under RemotePrefix.
+type dirResolver struct {
+	eng         *hsync.Engine
+	prefix      string
+	proj        *hsync.Projection
+	baseline    map[string]*BaselineEntry
+	createdDirs map[string]string // canonical vault path -> ObjID
+}
+
+func newDirResolver(eng *hsync.Engine, prefix string, proj *hsync.Projection, baseline map[string]*BaselineEntry) *dirResolver {
+	return &dirResolver{
+		eng:         eng,
+		prefix:      prefix,
+		proj:        proj,
+		baseline:    baseline,
+		createdDirs: make(map[string]string),
+	}
+}
+
+func (r *dirResolver) ensurePrefixObjID() string {
+	if r.prefix == "/" {
+		return hsync.RootObjID
+	}
+	if id, ok := r.createdDirs[r.prefix]; ok {
+		return id
+	}
+	if r.proj != nil {
+		if pe, ok := r.proj.ByPath[r.prefix]; ok && pe.Kind == meta.KindDir && pe.ObjID != "" {
+			r.createdDirs[r.prefix] = pe.ObjID
+			return pe.ObjID
+		}
+	}
+	parts := strings.Split(strings.Trim(r.prefix, "/"), "/")
+	curObj := hsync.RootObjID
+	curPath := ""
+	for _, seg := range parts {
+		if curPath == "" {
+			curPath = "/" + seg
+		} else {
+			curPath = curPath + "/" + seg
+		}
+		if id, ok := r.createdDirs[curPath]; ok {
+			curObj = id
+			continue
+		}
+		if r.proj != nil {
+			if pe, ok := r.proj.ByPath[curPath]; ok && pe.Kind == meta.KindDir && pe.ObjID != "" {
+				r.createdDirs[curPath] = pe.ObjID
+				curObj = pe.ObjID
+				continue
+			}
+		}
+		newID, _ := r.eng.LocalCreateDir(curObj, seg, 0o755)
+		r.createdDirs[curPath] = newID
+		curObj = newID
+	}
+	return curObj
+}
+
+func (r *dirResolver) parentObjIDFor(relPath string) string {
+	dir := path.Dir(relPath)
+	if dir == "." || dir == "" {
+		return r.ensurePrefixObjID()
+	}
+	return r.ensureRelDirObjID(dir)
+}
+
+func (r *dirResolver) ensureRelDirObjID(relDir string) string {
+	if relDir == "" || relDir == "." {
+		return r.ensurePrefixObjID()
+	}
+	vpath := JoinVaultPath(r.prefix, relDir)
+	if id, ok := r.createdDirs[vpath]; ok {
+		return id
+	}
+	if b, ok := r.baseline[relDir]; ok && b.Kind == meta.KindDir && b.ObjID != "" && r.eng.HasObj(b.ObjID) {
+		r.createdDirs[vpath] = b.ObjID
+		return b.ObjID
+	}
+	if r.proj != nil {
+		if pe, ok := r.proj.ByPath[vpath]; ok && pe.Kind == meta.KindDir && pe.ObjID != "" {
+			r.createdDirs[vpath] = pe.ObjID
+			return pe.ObjID
+		}
+	}
+	parentObj := r.parentObjIDFor(relDir)
+	newID, _ := r.eng.LocalCreateDir(parentObj, path.Base(relDir), 0o755)
+	r.createdDirs[vpath] = newID
+	return newID
+}
+
+// scanBidirectional performs a three-way local scan of fc.LocalDir against baseline,
+// detecting renames (directories and files), edits, creates, deletes, and conflict copy resolutions.
+func scanBidirectional(
+	ctx context.Context,
+	cfg Config,
+	fc FolderConfig,
+	eng *hsync.Engine,
+	batcher *packBatcher,
+	baseline map[string]*BaselineEntry,
+	remoteProj *hsync.Projection,
+	lastScanNS int64,
+	opts SyncOptions,
+	rep *FolderReport,
+) error {
+	matcher := loadFolderIgnoreMatcher(fc)
+	disk, err := scanDiskTree(fc.LocalDir, matcher)
+	if err != nil {
+		return err
+	}
+
+	nowNS := cfg.NowFn().UnixNano()
+	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
+
+	// --- First-Time Non-Empty Folder Bootstrap ---
+	// When baseline is empty and the vault already has files under RemotePrefix,
+	// adopt identical entries with 0 uploads and mark differing files as concurrent revisions
+	// so neither local nor remote data is lost.
+	bootstrapConflicts := make(map[string]*hsync.ProjectedEntry)
+	if len(baseline) == 0 && len(remoteByRel) > 0 {
+		diskPaths := make([]string, 0, len(disk))
+		for rel := range disk {
+			diskPaths = append(diskPaths, rel)
+		}
+		sortPathsShallowFirst(diskPaths)
+		for _, rel := range diskPaths {
+			de := disk[rel]
+			re, ok := remoteByRel[rel]
+			if !ok || re.IsConflictCopy {
+				continue
+			}
+			if de.Kind != re.Kind {
+				// File vs Dir mismatch: leave untracked so CRDT creates a distinct ObjID & deterministic name conflict.
+				continue
+			}
+			switch de.Kind {
+			case meta.KindDir:
+				baseline[rel] = &BaselineEntry{
+					RelPath:    rel,
+					Kind:       meta.KindDir,
+					ObjID:      re.ObjID,
+					MergedObjs: strings.Join(re.MergedObjIDs, ","),
+					Mode:       de.Mode,
+					MtimeNS:    de.MtimeNS,
+					DevID:      de.DevID,
+					InoID:      de.InoID,
+				}
+			case meta.KindFile:
+				exts, ch, sz, mt, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+				if herr != nil {
+					if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+						rep.DeferredLocked = append(rep.DeferredLocked, rel)
+						delete(disk, rel)
+						continue
+					}
+					return herr
+				}
+				if ch == re.ContentHash {
+					baseline[rel] = &BaselineEntry{
+						RelPath:     rel,
+						Kind:        meta.KindFile,
+						ObjID:       re.ObjID,
+						HeadRev:     re.HeadOpID.String(),
+						Size:        sz,
+						MtimeNS:     mt,
+						Mode:        de.Mode,
+						DevID:       de.DevID,
+						InoID:       de.InoID,
+						ContentHash: ch,
+						Extents:     exts,
+					}
+				} else {
+					bootstrapConflicts[rel] = re
+				}
+			case meta.KindSymlink:
+				if de.Target == re.Target {
+					baseline[rel] = &BaselineEntry{
+						RelPath:     rel,
+						Kind:        meta.KindSymlink,
+						ObjID:       re.ObjID,
+						HeadRev:     re.HeadOpID.String(),
+						Mode:        de.Mode,
+						MtimeNS:     de.MtimeNS,
+						DevID:       de.DevID,
+						InoID:       de.InoID,
+						Target:      de.Target,
+						ContentHash: re.ContentHash,
+					}
+				} else {
+					bootstrapConflicts[rel] = re
+				}
+			}
+		}
+	}
+
+	// Stop tracking baseline entries that are now ignored (without emitting remote deletes).
+	for rel := range baseline {
+		if matcher.Match(path.Base(rel), rel) {
+			delete(baseline, rel)
+		}
+	}
+
+	resolver := newDirResolver(eng, fc.RemotePrefix, remoteProj, baseline)
+
+	// Partition baseline vs disk into missing, untracked, and matched.
+	missing := make(map[string]*BaselineEntry)
+	untracked := make(map[string]*diskEntry)
+	matched := make(map[string]*diskEntry)
+
+	for rel, b := range baseline {
+		de, ok := disk[rel]
+		if !ok || de.Kind != b.Kind {
+			missing[rel] = b
+		} else {
+			matched[rel] = de
+		}
+	}
+	for rel, de := range disk {
+		if _, ok := matched[rel]; !ok {
+			untracked[rel] = de
+		}
+	}
+
+	// --- Step A: Special handling for deleted or in-place-edited content conflict copies ---
+	resolvedPrimaryRevs := make(map[string][]hsync.OpID)
+	for rel, b := range missing {
+		if b.IsConflict && b.ConflictKind == "content" && b.ConflictRev != "" {
+			if dropID, perr := hsync.ParseOpID(b.ConflictRev); perr == nil && !dropID.IsZero() {
+				eng.LocalResolveConflict(b.ObjID, dropID)
+				resolvedPrimaryRevs[b.ObjID] = append(resolvedPrimaryRevs[b.ObjID], dropID)
+				rep.LocalResolved++
+			}
+			delete(missing, rel)
+			delete(baseline, rel)
+		}
+	}
+	for rel, de := range matched {
+		b := baseline[rel]
+		if b == nil || !b.IsConflict || b.ConflictKind != "content" {
+			continue
+		}
+		if de.Kind != meta.KindFile {
+			continue
+		}
+		if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
+			continue
+		}
+		_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+		if herr != nil {
+			if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+				rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				delete(matched, rel)
+				continue
+			}
+			return herr
+		}
+		if ch != b.ContentHash {
+			// User edited a conflict copy in place: resolve old conflict head and promote to standalone file!
+			if dropID, perr := hsync.ParseOpID(b.ConflictRev); perr == nil && !dropID.IsZero() {
+				eng.LocalResolveConflict(b.ObjID, dropID)
+				rep.LocalResolved++
+			}
+			delete(matched, rel)
+			delete(baseline, rel)
+			untracked[rel] = de
+		}
+	}
+
+	// --- Step B1: Directory Move/Rename Detection (Top-Down) ---
+	missingDirByID := make(map[fileIDKey]string)
+	for rel, b := range missing {
+		if b.Kind == meta.KindDir && !b.IsConflict && b.InoID != 0 {
+			missingDirByID[fileIDKey{dev: b.DevID, ino: b.InoID}] = rel
+		}
+	}
+
+	untrackedDirPaths := make([]string, 0)
+	for rel, de := range untracked {
+		if de.Kind == meta.KindDir {
+			untrackedDirPaths = append(untrackedDirPaths, rel)
+		}
+	}
+	sortPathsShallowFirst(untrackedDirPaths)
+
+	remapMovedDir := func(oldDir, newDir string, newDiskDir *diskEntry) {
+		oldEntry := missing[oldDir]
+		delete(missing, oldDir)
+		delete(untracked, newDir)
+
+		parentObj := resolver.parentObjIDFor(newDir)
+		moveIDs := oldEntry.AllObjIDs()
+		var trackedIDs []string
+		for _, id := range moveIDs {
+			if eng.HasObj(id) {
+				trackedIDs = append(trackedIDs, id)
+			}
+		}
+		if len(trackedIDs) > 0 {
+			eng.LocalMove(trackedIDs, parentObj, path.Base(newDir))
+			rep.LocalMoved++
+		}
+
+		// Remap the directory itself and all its baseline descendants from oldDir/* -> newDir/*.
+		oldPfx := oldDir + "/"
+		type remapItem struct {
+			oldRel string
+			newRel string
+			entry  *BaselineEntry
+		}
+		var toRemap []remapItem
+		for rel, b := range baseline {
+			if rel == oldDir {
+				cp := b.Clone()
+				cp.RelPath = newDir
+				cp.MtimeNS = newDiskDir.MtimeNS
+				cp.Mode = newDiskDir.Mode
+				cp.DevID = newDiskDir.DevID
+				cp.InoID = newDiskDir.InoID
+				toRemap = append(toRemap, remapItem{oldRel: rel, newRel: newDir, entry: cp})
+			} else if strings.HasPrefix(rel, oldPfx) {
+				cp := b.Clone()
+				cp.RelPath = newDir + "/" + strings.TrimPrefix(rel, oldPfx)
+				toRemap = append(toRemap, remapItem{oldRel: rel, newRel: cp.RelPath, entry: cp})
+			}
+		}
+		for _, it := range toRemap {
+			delete(baseline, it.oldRel)
+			delete(missing, it.oldRel)
+			delete(matched, it.oldRel)
+		}
+		for _, it := range toRemap {
+			baseline[it.newRel] = it.entry
+			if de, ok := disk[it.newRel]; ok && de.Kind == it.entry.Kind {
+				matched[it.newRel] = de
+				delete(untracked, it.newRel)
+			} else if it.newRel != newDir {
+				missing[it.newRel] = it.entry
+			}
+		}
+		clear(missingDirByID)
+		for rel, b := range missing {
+			if b.Kind == meta.KindDir && !b.IsConflict && b.InoID != 0 {
+				missingDirByID[fileIDKey{dev: b.DevID, ino: b.InoID}] = rel
+			}
+		}
+	}
+
+	for _, newDir := range untrackedDirPaths {
+		de, stillUntracked := untracked[newDir]
+		if !stillUntracked || de.Kind != meta.KindDir {
+			continue
+		}
+		// Stage 1: Exact OS (dev, ino) match
+		if de.InoID != 0 {
+			if oldDir, ok := missingDirByID[fileIDKey{dev: de.DevID, ino: de.InoID}]; ok {
+				if _, stillMissing := missing[oldDir]; stillMissing {
+					remapMovedDir(oldDir, newDir, de)
+					continue
+				}
+			}
+		}
+		// Stage 2: Child-inode overlap heuristic (handles cross-volume / copy-delete dir moves)
+		newPrefix := newDir + "/"
+		newChildInos := make(map[fileIDKey]bool)
+		newChildNames := make(map[string]int64)
+		for rel, cde := range untracked {
+			if strings.HasPrefix(rel, newPrefix) && cde.Kind == meta.KindFile {
+				if cde.InoID != 0 {
+					newChildInos[fileIDKey{dev: cde.DevID, ino: cde.InoID}] = true
+				}
+				newChildNames[strings.TrimPrefix(rel, newPrefix)] = cde.Size
+			}
+		}
+		if len(newChildNames) == 0 {
+			continue
+		}
+		bestOld := ""
+		bestScore := 0
+		for oldDir, ob := range missing {
+			if ob.Kind != meta.KindDir || ob.IsConflict {
+				continue
+			}
+			oldPrefix := oldDir + "/"
+			totalOld := 0
+			hits := 0
+			for rel, cb := range missing {
+				if strings.HasPrefix(rel, oldPrefix) && cb.Kind == meta.KindFile {
+					totalOld++
+					sub := strings.TrimPrefix(rel, oldPrefix)
+					if cb.InoID != 0 && newChildInos[fileIDKey{dev: cb.DevID, ino: cb.InoID}] {
+						hits++
+					} else if sz, ok := newChildNames[sub]; ok && sz == cb.Size && sz > 0 {
+						hits++
+					}
+				}
+			}
+			if totalOld > 0 && hits > 0 && hits*2 >= totalOld && hits > bestScore {
+				bestScore = hits
+				bestOld = oldDir
+			}
+		}
+		if bestOld != "" {
+			remapMovedDir(bestOld, newDir, de)
+		}
+	}
+
+	// --- Step B2: Create Remaining Untracked Directories (Top-Down) ---
+	remUntrackedDirs := make([]string, 0)
+	for rel, de := range untracked {
+		if de.Kind == meta.KindDir {
+			remUntrackedDirs = append(remUntrackedDirs, rel)
+		}
+	}
+	sortPathsShallowFirst(remUntrackedDirs)
+	for _, rel := range remUntrackedDirs {
+		de := untracked[rel]
+		parentObj := resolver.parentObjIDFor(rel)
+		objID, _ := eng.LocalCreateDir(parentObj, path.Base(rel), de.Mode)
+		baseline[rel] = &BaselineEntry{
+			RelPath: rel,
+			Kind:    meta.KindDir,
+			ObjID:   objID,
+			Mode:    de.Mode,
+			MtimeNS: de.MtimeNS,
+			DevID:   de.DevID,
+			InoID:   de.InoID,
+		}
+		delete(untracked, rel)
+		rep.LocalCreated++
+	}
+
+	// --- Step B3: File / Symlink Move Detection ---
+	missingFileByID := make(map[fileIDKey]string)
+	missingFileByHash := make(map[string][]string)
+	for rel, b := range missing {
+		if b.IsConflict {
+			continue
+		}
+		if b.Kind == meta.KindFile || b.Kind == meta.KindSymlink {
+			if b.InoID != 0 {
+				missingFileByID[fileIDKey{dev: b.DevID, ino: b.InoID}] = rel
+			}
+			if b.Kind == meta.KindFile && b.Size > 0 && b.ContentHash != "" {
+				missingFileByHash[b.ContentHash] = append(missingFileByHash[b.ContentHash], rel)
+			}
+		}
+	}
+
+	untrackedFiles := make([]string, 0)
+	for rel, de := range untracked {
+		if de.Kind == meta.KindFile || de.Kind == meta.KindSymlink {
+			untrackedFiles = append(untrackedFiles, rel)
+		}
+	}
+	sort.Strings(untrackedFiles)
+
+	// Stage 1: Exact (dev, ino) file/symlink move
+	for _, newRel := range untrackedFiles {
+		de, ok := untracked[newRel]
+		if !ok || de.InoID == 0 {
+			continue
+		}
+		oldRel, found := missingFileByID[fileIDKey{dev: de.DevID, ino: de.InoID}]
+		if !found {
+			continue
+		}
+		oldB, stillMissing := missing[oldRel]
+		if !stillMissing || oldB.Kind != de.Kind {
+			continue
+		}
+		parentObj := resolver.parentObjIDFor(newRel)
+		if eng.HasObj(oldB.ObjID) {
+			eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(newRel))
+			rep.LocalMoved++
+		}
+		cp := oldB.Clone()
+		cp.RelPath = newRel
+		delete(missing, oldRel)
+		delete(baseline, oldRel)
+		delete(untracked, newRel)
+		baseline[newRel] = cp
+		matched[newRel] = de // falls through to Step D in case content was ALSO edited after move!
+	}
+
+	// Stage 2: Unique content-hash file move (for cross-volume or copy-then-delete moves)
+	if len(missingFileByHash) > 0 {
+		untrackedByHash := make(map[string][]string)
+		for rel, de := range untracked {
+			if de.Kind != meta.KindFile || de.Size == 0 {
+				continue
+			}
+			if _, isBoot := bootstrapConflicts[rel]; isBoot {
+				continue
+			}
+			sizeMatch := false
+			for _, mb := range missing {
+				if mb.Kind == meta.KindFile && !mb.IsConflict && mb.Size == de.Size {
+					sizeMatch = true
+					break
+				}
+			}
+			if !sizeMatch {
+				continue
+			}
+			_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+			if herr != nil {
+				continue
+			}
+			untrackedByHash[ch] = append(untrackedByHash[ch], rel)
+		}
+		for ch, newRels := range untrackedByHash {
+			if len(newRels) != 1 {
+				continue
+			}
+			oldRels := missingFileByHash[ch]
+			if len(oldRels) != 1 {
+				continue
+			}
+			oldRel, newRel := oldRels[0], newRels[0]
+			oldB, okOld := missing[oldRel]
+			de, okNew := untracked[newRel]
+			if !okOld || !okNew {
+				continue
+			}
+			parentObj := resolver.parentObjIDFor(newRel)
+			if eng.HasObj(oldB.ObjID) {
+				eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(newRel))
+				rep.LocalMoved++
+			}
+			cp := oldB.Clone()
+			cp.RelPath = newRel
+			cp.MtimeNS = de.MtimeNS
+			cp.Mode = de.Mode
+			cp.DevID = de.DevID
+			cp.InoID = de.InoID
+			delete(missing, oldRel)
+			delete(baseline, oldRel)
+			delete(untracked, newRel)
+			baseline[newRel] = cp
+			matched[newRel] = de
+		}
+	}
+
+	// --- Step C: Process Remaining Local Deletions ---
+	deletedDirs := make(map[string]bool)
+	missingPaths := make([]string, 0, len(missing))
+	for rel, b := range missing {
+		missingPaths = append(missingPaths, rel)
+		if b.Kind == meta.KindDir {
+			deletedDirs[rel] = true
+		}
+	}
+	sortPathsShallowFirst(missingPaths)
+
+	hasDeletedAncestor := func(rel string) bool {
+		cur := path.Dir(rel)
+		for cur != "." && cur != "" && cur != "/" {
+			if deletedDirs[cur] {
+				return true
+			}
+			cur = path.Dir(cur)
+		}
+		return false
+	}
+
+	for _, rel := range missingPaths {
+		b := missing[rel]
+		delete(baseline, rel)
+		if hasDeletedAncestor(rel) {
+			continue
+		}
+		ids := b.AllObjIDs()
+		var tracked []string
+		for _, id := range ids {
+			if eng.HasObj(id) {
+				tracked = append(tracked, id)
+			}
+		}
+		if len(tracked) > 0 {
+			eng.LocalDelete(tracked...)
+			rep.LocalDeleted++
+		}
+	}
+
+	// --- Step D: Process Matched Files & Symlinks (Modifications & Metadata) ---
+	matchedPaths := make([]string, 0, len(matched))
+	for rel := range matched {
+		matchedPaths = append(matchedPaths, rel)
+	}
+	sort.Strings(matchedPaths)
+
+	for _, rel := range matchedPaths {
+		de := matched[rel]
+		b := baseline[rel]
+		if b == nil || b.Kind == meta.KindDir {
+			continue
+		}
+		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() && (de.Size != b.Size || de.MtimeNS != b.MtimeNS) {
+			rep.DeferredLocked = append(rep.DeferredLocked, rel)
+			continue
+		}
+		switch de.Kind {
+		case meta.KindSymlink:
+			if de.Target == b.Target {
+				b.MtimeNS = de.MtimeNS
+				b.DevID = de.DevID
+				b.InoID = de.InoID
+				continue
+			}
+			var parents []hsync.OpID
+			if parsed, perr := hsync.ParseOpID(b.HeadRev); perr == nil && !parsed.IsZero() {
+				parents = []hsync.OpID{parsed}
+			}
+			putOp := eng.LocalPutSymlink(b.ObjID, parents, de.Target, de.Mode, de.MtimeNS)
+			b.HeadRev = putOp.ID.String()
+			b.Target = de.Target
+			b.ContentHash = putOp.ContentHash
+			b.MtimeNS = de.MtimeNS
+			b.Mode = de.Mode
+			b.DevID = de.DevID
+			b.InoID = de.InoID
+			rep.LocalModified++
+
+		case meta.KindFile:
+			statUnchanged := de.Size == b.Size && de.MtimeNS == b.MtimeNS
+			racy := isRacyMtime(de.MtimeNS, lastScanNS, nowNS)
+			if statUnchanged && !racy {
+				b.DevID = de.DevID
+				b.InoID = de.InoID
+				if runtime.GOOS != "windows" && de.Mode != b.Mode && eng.HasObj(b.ObjID) {
+					eng.LocalChmod(b.ObjID, de.Mode, de.MtimeNS)
+					b.Mode = de.Mode
+				}
+				continue
+			}
+			if statUnchanged && racy {
+				_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
+				if herr != nil {
+					if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+						rep.DeferredLocked = append(rep.DeferredLocked, rel)
+						continue
+					}
+					return herr
+				}
+				if ch == b.ContentHash {
+					b.DevID = de.DevID
+					b.InoID = de.InoID
+					continue
+				}
+			}
+
+			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			if serr != nil {
+				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					continue
+				}
+				return serr
+			}
+			if ch == b.ContentHash && sz == b.Size {
+				b.MtimeNS = mt
+				b.DevID = de.DevID
+				b.InoID = de.InoID
+				if runtime.GOOS != "windows" && de.Mode != b.Mode && eng.HasObj(b.ObjID) {
+					eng.LocalChmod(b.ObjID, de.Mode, mt)
+					b.Mode = de.Mode
+				}
+				continue
+			}
+
+			var parents []hsync.OpID
+			if parsed, perr := hsync.ParseOpID(b.HeadRev); perr == nil && !parsed.IsZero() {
+				parents = append(parents, parsed)
+			}
+			if extra, ok := resolvedPrimaryRevs[b.ObjID]; ok {
+				parents = append(parents, extra...)
+			}
+			putOp := eng.LocalPutContent(b.ObjID, parents, de.Mode, sz, mt, exts)
+			b.HeadRev = putOp.ID.String()
+			b.Size = sz
+			b.MtimeNS = mt
+			b.Mode = de.Mode
+			b.DevID = de.DevID
+			b.InoID = de.InoID
+			b.ContentHash = ch
+			b.Extents = exts
+			rep.LocalModified++
+		}
+	}
+
+	// --- Step E: Process Remaining Untracked Files & Symlinks (New Creates & Bootstrap Conflicts) ---
+	remUntracked := make([]string, 0, len(untracked))
+	for rel := range untracked {
+		remUntracked = append(remUntracked, rel)
+	}
+	sort.Strings(remUntracked)
+
+	for _, rel := range remUntracked {
+		de := untracked[rel]
+		if de.Kind == meta.KindDir {
+			continue
+		}
+		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
+			rep.DeferredLocked = append(rep.DeferredLocked, rel)
+			continue
+		}
+		switch de.Kind {
+		case meta.KindSymlink:
+			if bootRe, isBoot := bootstrapConflicts[rel]; isBoot {
+				putOp := eng.LocalPutSymlink(bootRe.ObjID, []hsync.OpID{}, de.Target, de.Mode, de.MtimeNS)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindSymlink,
+					ObjID:       bootRe.ObjID,
+					HeadRev:     putOp.ID.String(),
+					Mode:        de.Mode,
+					MtimeNS:     de.MtimeNS,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					Target:      de.Target,
+					ContentHash: putOp.ContentHash,
+				}
+			} else {
+				parentObj := resolver.parentObjIDFor(rel)
+				objID, _, putOp := eng.LocalCreateSymlinkWithID("", parentObj, path.Base(rel), de.Target, de.Mode, de.MtimeNS)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindSymlink,
+					ObjID:       objID,
+					HeadRev:     putOp.ID.String(),
+					Mode:        de.Mode,
+					MtimeNS:     de.MtimeNS,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					Target:      de.Target,
+					ContentHash: putOp.ContentHash,
+				}
+			}
+			rep.LocalCreated++
+
+		case meta.KindFile:
+			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			if serr != nil {
+				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					continue
+				}
+				return serr
+			}
+			if bootRe, isBoot := bootstrapConflicts[rel]; isBoot {
+				putOp := eng.LocalPutContent(bootRe.ObjID, []hsync.OpID{}, de.Mode, sz, mt, exts)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindFile,
+					ObjID:       bootRe.ObjID,
+					HeadRev:     putOp.ID.String(),
+					Size:        sz,
+					MtimeNS:     mt,
+					Mode:        de.Mode,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					ContentHash: ch,
+					Extents:     exts,
+				}
+			} else {
+				parentObj := resolver.parentObjIDFor(rel)
+				objID, _, putOp := eng.LocalCreateAndPutFile(parentObj, path.Base(rel), de.Mode, sz, mt, exts)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindFile,
+					ObjID:       objID,
+					HeadRev:     putOp.ID.String(),
+					Size:        sz,
+					MtimeNS:     mt,
+					Mode:        de.Mode,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					ContentHash: ch,
+					Extents:     exts,
+				}
+			}
+			rep.LocalCreated++
+		}
+	}
+
+	return nil
+}
+
+// scanBackupOneWay pushes LocalDir -> RemotePrefix as the authoritative source of truth.
+// It NEVER modifies, creates, or deletes anything inside LocalDir.
+func scanBackupOneWay(
+	ctx context.Context,
+	cfg Config,
+	fc FolderConfig,
+	eng *hsync.Engine,
+	batcher *packBatcher,
+	baseline map[string]*BaselineEntry,
+	remoteProj *hsync.Projection,
+	lastScanNS int64,
+	opts SyncOptions,
+	rep *FolderReport,
+) error {
+	matcher := loadFolderIgnoreMatcher(fc)
+	disk, err := scanDiskTree(fc.LocalDir, matcher)
+	if err != nil {
+		return err
+	}
+	nowNS := cfg.NowFn().UnixNano()
+	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
+	resolver := newDirResolver(eng, fc.RemotePrefix, remoteProj, baseline)
+	_ = resolver.ensurePrefixObjID()
+
+	// Remove ignored entries from local baseline without touching cloud.
+	for rel := range baseline {
+		if matcher.Match(path.Base(rel), rel) {
+			delete(baseline, rel)
+		}
+	}
+
+	// Build (dev, ino) -> baseline entry for O(1) rename detection in mirror mode.
+	missingByID := make(map[fileIDKey]*BaselineEntry)
+	for rel, b := range baseline {
+		if _, exists := disk[rel]; !exists && b.InoID != 0 {
+			missingByID[fileIDKey{dev: b.DevID, ino: b.InoID}] = b
+		}
+	}
+	movedOldPaths := make(map[string]bool)
+
+	// 1. Ensure all local directories exist remotely (shallowest-first).
+	diskDirs := make([]string, 0)
+	diskLeaves := make([]string, 0)
+	for rel, de := range disk {
+		if de.Kind == meta.KindDir {
+			diskDirs = append(diskDirs, rel)
+		} else {
+			diskLeaves = append(diskLeaves, rel)
+		}
+	}
+	sortPathsShallowFirst(diskDirs)
+	sort.Strings(diskLeaves)
+
+	for _, rel := range diskDirs {
+		de := disk[rel]
+		re := remoteByRel[rel]
+		if re != nil && re.Kind == meta.KindDir && !re.IsConflictCopy {
+			baseline[rel] = &BaselineEntry{
+				RelPath:    rel,
+				Kind:       meta.KindDir,
+				ObjID:      re.ObjID,
+				MergedObjs: strings.Join(re.MergedObjIDs, ","),
+				Mode:       de.Mode,
+				MtimeNS:    de.MtimeNS,
+				DevID:      de.DevID,
+				InoID:      de.InoID,
+			}
+			continue
+		}
+		if re != nil && fc.BackupPolicy == PolicyMirror {
+			eng.LocalDelete(allRemoteObjIDs(re)...)
+		}
+		parentObj := resolver.parentObjIDFor(rel)
+		objID, _ := eng.LocalCreateDir(parentObj, path.Base(rel), de.Mode)
+		baseline[rel] = &BaselineEntry{
+			RelPath: rel,
+			Kind:    meta.KindDir,
+			ObjID:   objID,
+			Mode:    de.Mode,
+			MtimeNS: de.MtimeNS,
+			DevID:   de.DevID,
+			InoID:   de.InoID,
+		}
+		rep.LocalCreated++
+	}
+
+	// 2. Push all local files & symlinks.
+	for _, rel := range diskLeaves {
+		de := disk[rel]
+		b := baseline[rel]
+		re := remoteByRel[rel]
+		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
+			if b == nil || de.Size != b.Size || de.MtimeNS != b.MtimeNS {
+				rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				continue
+			}
+		}
+
+		switch de.Kind {
+		case meta.KindSymlink:
+			if re != nil && re.Kind == meta.KindSymlink && !re.IsConflictCopy && re.Target == de.Target {
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindSymlink,
+					ObjID:       re.ObjID,
+					HeadRev:     re.HeadOpID.String(),
+					Mode:        de.Mode,
+					MtimeNS:     de.MtimeNS,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					Target:      de.Target,
+					ContentHash: re.ContentHash,
+				}
+				continue
+			}
+			if re != nil && re.Kind == meta.KindSymlink && !re.IsConflictCopy {
+				parents := eng.ActiveHeadIDs(re.ObjID)
+				putOp := eng.LocalPutSymlink(re.ObjID, parents, de.Target, de.Mode, de.MtimeNS)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindSymlink,
+					ObjID:       re.ObjID,
+					HeadRev:     putOp.ID.String(),
+					Mode:        de.Mode,
+					MtimeNS:     de.MtimeNS,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					Target:      de.Target,
+					ContentHash: putOp.ContentHash,
+				}
+				rep.LocalModified++
+			} else {
+				if re != nil && fc.BackupPolicy == PolicyMirror {
+					eng.LocalDelete(allRemoteObjIDs(re)...)
+				}
+				parentObj := resolver.parentObjIDFor(rel)
+				objID, _, putOp := eng.LocalCreateSymlinkWithID("", parentObj, path.Base(rel), de.Target, de.Mode, de.MtimeNS)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindSymlink,
+					ObjID:       objID,
+					HeadRev:     putOp.ID.String(),
+					Mode:        de.Mode,
+					MtimeNS:     de.MtimeNS,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					Target:      de.Target,
+					ContentHash: putOp.ContentHash,
+				}
+				rep.LocalCreated++
+			}
+
+		case meta.KindFile:
+			if b != nil && b.Kind == meta.KindFile && re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy &&
+				de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) &&
+				re.ContentHash == b.ContentHash {
+				b.ObjID = re.ObjID
+				b.HeadRev = re.HeadOpID.String()
+				b.DevID = de.DevID
+				b.InoID = de.InoID
+				continue
+			}
+
+			if fc.BackupPolicy == PolicyMirror && re == nil && de.InoID != 0 {
+				if oldB, ok := missingByID[fileIDKey{dev: de.DevID, ino: de.InoID}]; ok && oldB.Kind == meta.KindFile && !movedOldPaths[oldB.RelPath] {
+					if oldRe, oldRemOK := remoteByRel[oldB.RelPath]; oldRemOK && oldRe.ObjID == oldB.ObjID && eng.HasObj(oldB.ObjID) {
+						parentObj := resolver.parentObjIDFor(rel)
+						eng.LocalMove([]string{oldB.ObjID}, parentObj, path.Base(rel))
+						movedOldPaths[oldB.RelPath] = true
+						delete(baseline, oldB.RelPath)
+						rep.LocalMoved++
+						re = oldRe
+						b = oldB.Clone()
+						b.RelPath = rel
+						baseline[rel] = b
+						if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
+							continue
+						}
+					}
+				}
+			}
+
+			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			if serr != nil {
+				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					continue
+				}
+				return serr
+			}
+
+			if re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy {
+				if re.ContentHash == ch {
+					baseline[rel] = &BaselineEntry{
+						RelPath:     rel,
+						Kind:        meta.KindFile,
+						ObjID:       re.ObjID,
+						HeadRev:     re.HeadOpID.String(),
+						Size:        sz,
+						MtimeNS:     mt,
+						Mode:        de.Mode,
+						DevID:       de.DevID,
+						InoID:       de.InoID,
+						ContentHash: ch,
+						Extents:     exts,
+					}
+					continue
+				}
+				parents := eng.ActiveHeadIDs(re.ObjID)
+				putOp := eng.LocalPutContent(re.ObjID, parents, de.Mode, sz, mt, exts)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindFile,
+					ObjID:       re.ObjID,
+					HeadRev:     putOp.ID.String(),
+					Size:        sz,
+					MtimeNS:     mt,
+					Mode:        de.Mode,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					ContentHash: ch,
+					Extents:     exts,
+				}
+				rep.LocalModified++
+			} else {
+				if re != nil && fc.BackupPolicy == PolicyMirror {
+					eng.LocalDelete(allRemoteObjIDs(re)...)
+				}
+				parentObj := resolver.parentObjIDFor(rel)
+				objID, _, putOp := eng.LocalCreateAndPutFile(parentObj, path.Base(rel), de.Mode, sz, mt, exts)
+				baseline[rel] = &BaselineEntry{
+					RelPath:     rel,
+					Kind:        meta.KindFile,
+					ObjID:       objID,
+					HeadRev:     putOp.ID.String(),
+					Size:        sz,
+					MtimeNS:     mt,
+					Mode:        de.Mode,
+					DevID:       de.DevID,
+					InoID:       de.InoID,
+					ContentHash: ch,
+					Extents:     exts,
+				}
+				rep.LocalCreated++
+			}
+		}
+	}
+
+	// 3. Handle remote entries missing from LocalDir according to BackupPolicy.
+	if fc.BackupPolicy == PolicyMirror {
+		remoteMissing := make([]string, 0)
+		deletedDirs := make(map[string]bool)
+		for rel, re := range remoteByRel {
+			if movedOldPaths[rel] {
+				continue
+			}
+			if _, onDisk := disk[rel]; onDisk && !re.IsConflictCopy {
+				continue
+			}
+			if matcher.Match(path.Base(rel), rel) {
+				continue
+			}
+			remoteMissing = append(remoteMissing, rel)
+			if re.Kind == meta.KindDir && !re.IsConflictCopy {
+				deletedDirs[rel] = true
+			}
+		}
+		sortPathsShallowFirst(remoteMissing)
+
+		hasDelAnc := func(rel string) bool {
+			cur := path.Dir(rel)
+			for cur != "." && cur != "" && cur != "/" {
+				if deletedDirs[cur] {
+					return true
+				}
+				cur = path.Dir(cur)
+			}
+			return false
+		}
+
+		for _, rel := range remoteMissing {
+			re := remoteByRel[rel]
+			delete(baseline, rel)
+			if re.IsConflictCopy && re.ConflictKind == "content" {
+				eng.LocalResolveConflict(re.ObjID, re.HeadOpID)
+				rep.LocalResolved++
+				continue
+			}
+			if hasDelAnc(rel) {
+				continue
+			}
+			ids := allRemoteObjIDs(re)
+			if len(ids) > 0 {
+				eng.LocalDelete(ids...)
+				rep.LocalDeleted++
+			}
+		}
+	} else {
+		// PolicyAppendOnly: NEVER delete anything in the cloud; just prune disappeared entries from local baseline.
+		for rel := range baseline {
+			if _, onDisk := disk[rel]; !onDisk {
+				delete(baseline, rel)
+			}
+		}
+	}
+
+	return nil
+}
