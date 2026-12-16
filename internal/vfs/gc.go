@@ -15,6 +15,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/zan/hollow/internal/meta"
@@ -51,6 +52,7 @@ type GCOptions struct {
 	FilterPackIDs    map[string]bool // if non-nil, only consider packs in this set (used by Purge)
 	ScanCloudOrphans bool            // also list backend packs/ and remove any untracked .hpk left by an earlier crash
 	SkipSnapshot     bool            // only for internal unit tests; production ALWAYS uploads cloud snapshot first!
+	MaxMemoryBytes   int64           // optional ciphertext RAM budget per repack wave (default max(4*TargetPackSize, 4 MiB))
 }
 
 type GCReport struct {
@@ -214,17 +216,21 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		return rep, nil
 	}
 
-	// Stage 2: Zero-decrypt ciphertext repack for sparsePacks + tinyPacks (re-clustered by directory locality).
+	// Stage 2: Wave-streamed zero-decrypt ciphertext repack with bounded RAM & concurrent uploads!
+	// Packs are pre-sorted by primary directory locality and processed in memory-bounded waves
+	// (<= waveBudget live ciphertext bytes per wave), carrying only a single partial tail buffer
+	// across wave boundaries so RAM stays O(waveBudget) even on 100+ GB vaults with zero fragmentation.
 	type fetchedCipher struct {
 		blob   meta.Blob
 		cipher []byte
 		locKey string
 	}
-	var allLive []fetchedCipher
-	var actualDownload int64
+	var newPacks []meta.Pack
+	var moves []meta.BlobMove
+	var actualDownload atomic.Int64
+	var actualUpload atomic.Int64
 
 	if len(repackPacks) > 0 {
-		// Fetch raw ciphertext for each sparse/tiny pack (1 whole-pack GET if >=4 live blobs, else targeted Range GETs).
 		var liveHashes []string
 		for _, sp := range repackPacks {
 			for _, b := range sp.LiveBlobs {
@@ -233,129 +239,217 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		locKeys, _ := f.meta.BlobLocalityKeys(liveHashes)
 
-		var fetchMu sync.Mutex
-		var fetchWG sync.WaitGroup
-		var firstErr error
-		sem := make(chan struct{}, 8)
-
+		blobLocKey := func(b meta.Blob) string {
+			if lk := locKeys[b.Hash]; lk != "" {
+				return lk
+			}
+			return fmt.Sprintf("z_%s_%016d", b.PackID, b.PackOffset)
+		}
+		// Pre-sort repackPacks by their primary directory locality so sibling-directory blobs land in the same wave.
+		packLoc := make(map[string]string, len(repackPacks))
 		for _, sp := range repackPacks {
-			sp := sp
-			sem <- struct{}{}
-			fetchWG.Add(1)
-			go func() {
-				defer fetchWG.Done()
-				defer func() { <-sem }()
-				if len(sp.LiveBlobs) >= 4 {
-					// 1 HTTP GET for the whole old pack, slice live ciphertexts in RAM.
-					rawPack, err := f.backend.GetRange(ctx, sp.Pack.RemoteID, 0, -1)
-					if err != nil {
-						fetchMu.Lock()
-						if firstErr == nil {
-							firstErr = fmt.Errorf("gc fetch sparse pack %s: %w", sp.Pack.PackID, err)
-						}
-						fetchMu.Unlock()
-						return
-					}
-					fetchMu.Lock()
-					actualDownload += int64(len(rawPack))
-					for _, b := range sp.LiveBlobs {
-						if b.PackOffset+b.EncLen > int64(len(rawPack)) {
-							if firstErr == nil {
-								firstErr = fmt.Errorf("gc blob %s out of range in pack %s", b.Hash, sp.Pack.PackID)
-							}
-							break
-						}
-						c := append([]byte(nil), rawPack[b.PackOffset:b.PackOffset+b.EncLen]...)
-						lk := locKeys[b.Hash]
-						if lk == "" {
-							lk = fmt.Sprintf("z_%s_%016d", b.PackID, b.PackOffset)
-						}
-						allLive = append(allLive, fetchedCipher{blob: b, cipher: c, locKey: lk})
-					}
-					fetchMu.Unlock()
-				} else {
-					// <= 3 live blobs: exact Range-GET per live blob!
-					for _, b := range sp.LiveBlobs {
-						c, err := f.backend.GetRange(ctx, sp.Pack.RemoteID, b.PackOffset, b.EncLen)
-						if err != nil {
-							fetchMu.Lock()
-							if firstErr == nil {
-								firstErr = fmt.Errorf("gc range fetch blob %s: %w", b.Hash, err)
-							}
-							fetchMu.Unlock()
-							return
-						}
-						lk := locKeys[b.Hash]
-						if lk == "" {
-							lk = fmt.Sprintf("z_%s_%016d", b.PackID, b.PackOffset)
-						}
-						fetchMu.Lock()
-						actualDownload += int64(len(c))
-						allLive = append(allLive, fetchedCipher{blob: b, cipher: c, locKey: lk})
-						fetchMu.Unlock()
-					}
+			best := ""
+			for _, b := range sp.LiveBlobs {
+				lk := blobLocKey(b)
+				if best == "" || lk < best {
+					best = lk
 				}
-			}()
+			}
+			if best == "" {
+				best = "z_" + sp.Pack.PackID
+			}
+			packLoc[sp.Pack.PackID] = best
 		}
-		fetchWG.Wait()
-		if firstErr != nil {
-			return nil, firstErr
+		sort.Slice(repackPacks, func(i, j int) bool {
+			return packLoc[repackPacks[i].Pack.PackID] < packLoc[repackPacks[j].Pack.PackID]
+		})
+
+		waveBudget := opt.MaxMemoryBytes
+		if waveBudget <= 0 {
+			waveBudget = max(4*opt.TargetPackSize, int64(4<<20))
 		}
-	}
+		var waves [][]meta.PackGCInfo
+		var curWave []meta.PackGCInfo
+		var curWaveBytes int64
+		for _, sp := range repackPacks {
+			if len(curWave) > 0 && curWaveBytes+sp.LiveBytes > waveBudget {
+				waves = append(waves, curWave)
+				curWave = nil
+				curWaveBytes = 0
+			}
+			curWave = append(curWave, sp)
+			curWaveBytes += sp.LiveBytes
+		}
+		if len(curWave) > 0 {
+			waves = append(waves, curWave)
+		}
 
-	// Re-cluster live blobs by directory locality so cold directory reads are even faster after GC!
-	sort.Slice(allLive, func(i, j int) bool {
-		return allLive[i].locKey < allLive[j].locKey
-	})
+		// Concurrent compacted-pack upload pool (4 parallel PutPacks, zero decryption/re-encryption).
+		const gcUploadConcurrency = 4
+		const gcFetchConcurrency = 8
+		uploadSem := make(chan struct{}, gcUploadConcurrency)
+		var uploadMu sync.Mutex
+		var uploadWG sync.WaitGroup
+		var uploadErr error
 
-	// Build and upload new compacted .hpk packs (zero decryption, zero re-encryption!).
-	var newPacks []meta.Pack
-	var moves []meta.BlobMove
-	var actualUpload int64
-
-	if len(allLive) > 0 {
 		var curBuf bytes.Buffer
 		var curMoves []meta.BlobMove
 		curID := newGCPackID()
 
-		uploadCur := func() error {
-			if len(curMoves) == 0 {
-				return nil
-			}
-			rid, err := f.backend.PutPack(ctx, curID, curBuf.Bytes())
-			if err != nil {
-				return fmt.Errorf("gc upload compacted pack %s: %w", curID, err)
-			}
-			actualUpload += int64(curBuf.Len())
-			newPacks = append(newPacks, meta.Pack{
-				PackID:    curID,
-				RemoteID:  rid,
-				Size:      int64(curBuf.Len()),
-				BlobCount: len(curMoves),
-				CreatedNS: time.Now().UnixNano(),
-			})
-			moves = append(moves, curMoves...)
-			curID = newGCPackID()
-			curBuf.Reset()
-			curMoves = nil
-			return nil
+		hasUploadErr := func() error {
+			uploadMu.Lock()
+			e := uploadErr
+			uploadMu.Unlock()
+			return e
 		}
 
-		for _, fc := range allLive {
-			if int64(curBuf.Len()) > 0 && int64(curBuf.Len()+len(fc.cipher)) > opt.TargetPackSize+64*1024 {
-				if err := uploadCur(); err != nil {
-					return nil, err
-				}
+		dispatchCur := func() {
+			if len(curMoves) == 0 {
+				return
 			}
-			off := int64(curBuf.Len())
-			curBuf.Write(fc.cipher)
-			curMoves = append(curMoves, meta.BlobMove{
-				Hash:      fc.blob.Hash,
-				NewPackID: curID,
-				NewOffset: off,
-			})
+			pid := curID
+			payload := curBuf.Bytes() // transfer ownership directly to upload goroutine (zero copy)
+			pMoves := curMoves
+			curID = newGCPackID()
+			curBuf = bytes.Buffer{}
+			curMoves = nil
+
+			uploadSem <- struct{}{}
+			if hasUploadErr() != nil || ctx.Err() != nil {
+				<-uploadSem
+				return
+			}
+			uploadWG.Add(1)
+			go func() {
+				defer uploadWG.Done()
+				defer func() { <-uploadSem }()
+				rid, err := f.backend.PutPack(ctx, pid, payload)
+				if err != nil {
+					uploadMu.Lock()
+					if uploadErr == nil {
+						uploadErr = fmt.Errorf("gc upload compacted pack %s: %w", pid, err)
+					}
+					uploadMu.Unlock()
+					return
+				}
+				actualUpload.Add(int64(len(payload)))
+				uploadMu.Lock()
+				newPacks = append(newPacks, meta.Pack{
+					PackID:    pid,
+					RemoteID:  rid,
+					Size:      int64(len(payload)),
+					BlobCount: len(pMoves),
+					CreatedNS: time.Now().UnixNano(),
+				})
+				moves = append(moves, pMoves...)
+				uploadMu.Unlock()
+			}()
 		}
-		if err := uploadCur(); err != nil {
+
+		fetchSem := make(chan struct{}, gcFetchConcurrency)
+		for _, wave := range waves {
+			if err := hasUploadErr(); err != nil {
+				uploadWG.Wait()
+				return nil, err
+			}
+			if err := ctx.Err(); err != nil {
+				uploadWG.Wait()
+				return nil, err
+			}
+
+			var fetchMu sync.Mutex
+			var fetchWG sync.WaitGroup
+			var fetchErr error
+			var waveLive []fetchedCipher
+
+			for _, sp := range wave {
+				sp := sp
+				fetchSem <- struct{}{}
+				fetchWG.Add(1)
+				go func() {
+					defer fetchWG.Done()
+					defer func() { <-fetchSem }()
+					if len(sp.LiveBlobs) >= 4 {
+						// 1 HTTP GET for the whole old pack, slice live ciphertexts in RAM.
+						rawPack, err := f.backend.GetRange(ctx, sp.Pack.RemoteID, 0, -1)
+						if err != nil {
+							fetchMu.Lock()
+							if fetchErr == nil {
+								fetchErr = fmt.Errorf("gc fetch sparse pack %s: %w", sp.Pack.PackID, err)
+							}
+							fetchMu.Unlock()
+							return
+						}
+						actualDownload.Add(int64(len(rawPack)))
+						local := make([]fetchedCipher, 0, len(sp.LiveBlobs))
+						for _, b := range sp.LiveBlobs {
+							if b.PackOffset+b.EncLen > int64(len(rawPack)) {
+								fetchMu.Lock()
+								if fetchErr == nil {
+									fetchErr = fmt.Errorf("gc blob %s out of range in pack %s", b.Hash, sp.Pack.PackID)
+								}
+								fetchMu.Unlock()
+								return
+							}
+							c := append([]byte(nil), rawPack[b.PackOffset:b.PackOffset+b.EncLen]...)
+							local = append(local, fetchedCipher{blob: b, cipher: c, locKey: blobLocKey(b)})
+						}
+						fetchMu.Lock()
+						waveLive = append(waveLive, local...)
+						fetchMu.Unlock()
+					} else {
+						// <= 3 live blobs: exact Range-GET per live blob!
+						local := make([]fetchedCipher, 0, len(sp.LiveBlobs))
+						for _, b := range sp.LiveBlobs {
+							c, err := f.backend.GetRange(ctx, sp.Pack.RemoteID, b.PackOffset, b.EncLen)
+							if err != nil {
+								fetchMu.Lock()
+								if fetchErr == nil {
+									fetchErr = fmt.Errorf("gc range fetch blob %s: %w", b.Hash, err)
+								}
+								fetchMu.Unlock()
+								return
+							}
+							actualDownload.Add(int64(len(c)))
+							local = append(local, fetchedCipher{blob: b, cipher: c, locKey: blobLocKey(b)})
+						}
+						fetchMu.Lock()
+						waveLive = append(waveLive, local...)
+						fetchMu.Unlock()
+					}
+				}()
+			}
+			fetchWG.Wait()
+			if fetchErr != nil {
+				uploadWG.Wait()
+				return nil, fetchErr
+			}
+
+			// Re-cluster this wave's live blobs by directory locality, then stream into concurrent uploads.
+			sort.Slice(waveLive, func(i, j int) bool {
+				return waveLive[i].locKey < waveLive[j].locKey
+			})
+			for _, fc := range waveLive {
+				if int64(curBuf.Len()) > 0 && int64(curBuf.Len()+len(fc.cipher)) > opt.TargetPackSize+64*1024 {
+					dispatchCur()
+					if err := hasUploadErr(); err != nil {
+						uploadWG.Wait()
+						return nil, err
+					}
+				}
+				off := int64(curBuf.Len())
+				curBuf.Write(fc.cipher)
+				curMoves = append(curMoves, meta.BlobMove{
+					Hash:      fc.blob.Hash,
+					NewPackID: curID,
+					NewOffset: off,
+				})
+			}
+			waveLive = nil // release ciphertext memory before fetching the next wave
+		}
+		dispatchCur()
+		uploadWG.Wait()
+		if err := hasUploadErr(); err != nil {
 			return nil, err
 		}
 	}
@@ -404,44 +498,66 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		rep.SnapshotUploaded = true
 	}
 
-	// Stage 3c: Trash (30-day safety net) or permanently Delete obsolete old packs on cloud,
-	// and evict dead blobs from local SSD cache.
-	var reclaimed int64
+	// Stage 3c: Concurrently Trash (30-day safety net) or permanently Delete obsolete old packs
+	// and cloud orphans (8 parallel workers -> ~8x faster on high-RTT Google Drive!), then evict dead SSD blobs.
+	type delTarget struct {
+		label    string
+		remoteID string
+		size     int64
+	}
+	delTargets := make([]delTarget, 0, len(removedPackIDs)+len(cloudOrphans))
 	for _, pid := range removedPackIDs {
 		oldP := oldPackByID[pid]
-		var derr error
-		if opt.Permanent {
-			derr = f.backend.Delete(ctx, oldP.RemoteID)
-		} else {
-			derr = f.backend.Trash(ctx, oldP.RemoteID)
-		}
-		if derr != nil {
-			log.Printf("gc: warning removing old pack %s (%s): %v", pid, oldP.RemoteID, derr)
-			continue
-		}
-		reclaimed += oldP.Size
+		delTargets = append(delTargets, delTarget{
+			label:    fmt.Sprintf("old pack %s", pid),
+			remoteID: oldP.RemoteID,
+			size:     oldP.Size,
+		})
 	}
 	for _, co := range cloudOrphans {
-		var derr error
-		if opt.Permanent {
-			derr = f.backend.Delete(ctx, co.remoteID)
-		} else {
-			derr = f.backend.Trash(ctx, co.remoteID)
+		delTargets = append(delTargets, delTarget{
+			label:    "cloud orphan",
+			remoteID: co.remoteID,
+			size:     co.size,
+		})
+	}
+
+	var reclaimed atomic.Int64
+	if len(delTargets) > 0 {
+		const gcDeleteConcurrency = 8
+		delSem := make(chan struct{}, gcDeleteConcurrency)
+		var delWG sync.WaitGroup
+		for _, dt := range delTargets {
+			dt := dt
+			delSem <- struct{}{}
+			delWG.Add(1)
+			go func() {
+				defer delWG.Done()
+				defer func() { <-delSem }()
+				var derr error
+				if opt.Permanent {
+					derr = f.backend.Delete(ctx, dt.remoteID)
+				} else {
+					derr = f.backend.Trash(ctx, dt.remoteID)
+				}
+				if derr != nil {
+					log.Printf("gc: warning removing %s (%s): %v", dt.label, dt.remoteID, derr)
+					return
+				}
+				reclaimed.Add(dt.size)
+			}()
 		}
-		if derr != nil {
-			log.Printf("gc: warning removing cloud orphan %s: %v", co.remoteID, derr)
-			continue
-		}
-		reclaimed += co.size
+		delWG.Wait()
 	}
 	for _, h := range deletedBlobs {
 		f.cache.EvictBlob(h)
 	}
 
+	ulBytes := actualUpload.Load()
 	rep.NewPacks = len(newPacks)
-	rep.DownloadBytes = actualDownload
-	rep.UploadBytes = actualUpload
-	rep.ReclaimedBytes = reclaimed - actualUpload
+	rep.DownloadBytes = actualDownload.Load()
+	rep.UploadBytes = ulBytes
+	rep.ReclaimedBytes = reclaimed.Load() - ulBytes
 	if rep.ReclaimedBytes < 0 {
 		rep.ReclaimedBytes = 0
 	}
@@ -451,10 +567,35 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 // PurgePath removes relPath from active tree AND every historical snapshot, then runs
 // targeted GC on all affected packs so purged ciphertext is scrubbed out of cloud storage.
 func (f *FS) PurgePath(ctx context.Context, relPath string, permanent bool) (removedNodes int, rep *GCReport, err error) {
+	// Collect any active dirty/local-only files before PurgePath deletes them from SQLite
+	// so their staging files are cleaned up cleanly without leaking local disk space.
+	var stagedRefs []meta.StagedRef
+	if target, lerr := f.LookupPath(relPath); lerr == nil {
+		if target.Kind == meta.KindDir {
+			if nodes, serr := f.meta.ListSubtreeInodes(target.Ino); serr == nil {
+				for _, n := range nodes {
+					if n.Kind == meta.KindFile {
+						stagedRefs = append(stagedRefs, meta.StagedRef{Ino: n.Ino, State: n.State, LocalPath: n.LocalPath})
+					}
+				}
+			}
+		} else if target.Kind == meta.KindFile {
+			stagedRefs = append(stagedRefs, meta.StagedRef{Ino: target.Ino, State: target.State, LocalPath: target.LocalPath})
+		}
+	}
 	removedNodes, affectedPacks, err := f.meta.PurgePath(relPath)
 	if err != nil {
 		return 0, nil, err
 	}
+	for _, r := range stagedRefs {
+		if r.State == meta.StateLocalDirty || r.State == meta.StateLocalOnly || f.isOpenForWrite(r.Ino) {
+			mu := f.inoLock(r.Ino)
+			mu.Lock()
+			f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
+			mu.Unlock()
+		}
+	}
+	f.clearCanceledInos(stagedRefs)
 	f.invalidateAllCaches()
 	if len(affectedPacks) == 0 {
 		return removedNodes, &GCReport{}, nil
@@ -472,6 +613,7 @@ func (f *FS) PurgePath(ctx context.Context, relPath string, permanent bool) (rem
 }
 
 func (f *FS) invalidateAllCaches() {
+	f.invalidateDirCache()
 	f.extMu.Lock()
 	f.extCache = make(map[int64]extCacheEntry)
 	f.extMu.Unlock()

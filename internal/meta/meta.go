@@ -96,6 +96,7 @@ type Inode struct {
 
 type StagedRef struct {
 	Ino       int64
+	State     InodeState
 	LocalPath string
 }
 
@@ -1625,6 +1626,15 @@ func (s *Store) AnalyzeGC() ([]PackGCInfo, error) {
 	return out, nil
 }
 
+const sqlBatchSize = 400
+
+func placeholders(n int) string {
+	if n <= 0 {
+		return ""
+	}
+	return strings.Repeat("?,", n-1) + "?"
+}
+
 // BlobLocalityKeys returns a (parent_ino, name, offset) sort key for live blobs so GC repacking
 // re-clusters sibling directory files into contiguous packs.
 func (s *Store) BlobLocalityKeys(hashes []string) (map[string]string, error) {
@@ -1632,6 +1642,49 @@ func (s *Store) BlobLocalityKeys(hashes []string) (map[string]string, error) {
 	if len(hashes) == 0 {
 		return out, nil
 	}
+	// Deduplicate target hashes.
+	want := make(map[string]bool, len(hashes))
+	uniq := make([]string, 0, len(hashes))
+	for _, h := range hashes {
+		if !want[h] {
+			want[h] = true
+			uniq = append(uniq, h)
+		}
+	}
+	// For targeted repacks (<=2000 blobs), hit idx_extents_blob directly in batches instead of scanning the entire vault!
+	if len(uniq) <= 2000 {
+		for start := 0; start < len(uniq); start += sqlBatchSize {
+			end := min(start+sqlBatchSize, len(uniq))
+			chunk := uniq[start:end]
+			args := make([]any, len(chunk))
+			for i, h := range chunk {
+				args[i] = h
+			}
+			q := `SELECT e.blob_hash, d.parent_ino, d.name, e.file_offset
+				FROM extents e JOIN dents d ON d.child_ino = e.ino
+				WHERE e.blob_hash IN (` + placeholders(len(chunk)) + `)`
+			rows, err := s.rdb.Query(q, args...)
+			if err != nil {
+				return nil, err
+			}
+			for rows.Next() {
+				var h, name string
+				var pIno, off int64
+				if err := rows.Scan(&h, &pIno, &name, &off); err == nil {
+					if _, exists := out[h]; !exists {
+						out[h] = fmt.Sprintf("%012d/%s/%016d", pIno, name, off)
+					}
+				}
+			}
+			rerr := rows.Err()
+			rows.Close()
+			if rerr != nil {
+				return nil, rerr
+			}
+		}
+		return out, nil
+	}
+
 	rows, err := s.rdb.Query(`
 		SELECT e.blob_hash, d.parent_ino, d.name, e.file_offset
 		FROM extents e JOIN dents d ON d.child_ino = e.ino`)
@@ -1639,10 +1692,6 @@ func (s *Store) BlobLocalityKeys(hashes []string) (map[string]string, error) {
 		return nil, err
 	}
 	defer rows.Close()
-	want := make(map[string]bool, len(hashes))
-	for _, h := range hashes {
-		want[h] = true
-	}
 	for rows.Next() {
 		var h, name string
 		var pIno, off int64
@@ -1670,42 +1719,109 @@ func (s *Store) CommitGCProtected(newPacks []Pack, moves []BlobMove, deadBlobHas
 	}
 	defer tx.Rollback()
 
-	for _, p := range newPacks {
-		if _, err := tx.Exec(`INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`,
-			p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
-			return nil, nil, fmt.Errorf("insert new pack %s: %w", p.PackID, err)
+	if len(newPacks) > 0 {
+		insPack, err := tx.Prepare(`INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return nil, nil, err
 		}
-	}
-	for _, m := range moves {
-		if _, err := tx.Exec(`UPDATE blobs SET pack_id = ?, pack_offset = ? WHERE hash = ?`,
-			m.NewPackID, m.NewOffset, m.Hash); err != nil {
-			return nil, nil, fmt.Errorf("move blob %s: %w", m.Hash, err)
+		for _, p := range newPacks {
+			if _, err := insPack.Exec(p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
+				_ = insPack.Close()
+				return nil, nil, fmt.Errorf("insert new pack %s: %w", p.PackID, err)
+			}
 		}
+		_ = insPack.Close()
 	}
+
+	if len(moves) > 0 {
+		updBlob, err := tx.Prepare(`UPDATE blobs SET pack_id = ?, pack_offset = ? WHERE hash = ?`)
+		if err != nil {
+			return nil, nil, err
+		}
+		for _, m := range moves {
+			if _, err := updBlob.Exec(m.NewPackID, m.NewOffset, m.Hash); err != nil {
+				_ = updBlob.Close()
+				return nil, nil, fmt.Errorf("move blob %s: %w", m.Hash, err)
+			}
+		}
+		_ = updBlob.Close()
+	}
+
+	// Filter pinned hashes in Go, then batch-delete unreferenced dead blobs via SQLite RETURNING
+	// (reduces 300k individual queries -> ~250 batched statements on 100k-file vaults!).
+	unpinnedDead := make([]string, 0, len(deadBlobHashes))
+	seenDead := make(map[string]bool, len(deadBlobHashes))
 	for _, h := range deadBlobHashes {
-		if isPinned != nil && isPinned(h) {
+		if seenDead[h] || (isPinned != nil && isPinned(h)) {
 			continue
 		}
-		var refCnt int
-		_ = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM extents WHERE blob_hash=?) + (SELECT COUNT(*) FROM snap_extents WHERE blob_hash=?)`, h, h).Scan(&refCnt)
-		if refCnt > 0 {
-			continue
-		}
-		if _, err := tx.Exec(`DELETE FROM blobs WHERE hash = ?`, h); err != nil {
-			return nil, nil, fmt.Errorf("delete dead blob %s: %w", h, err)
-		}
-		deletedBlobs = append(deletedBlobs, h)
+		seenDead[h] = true
+		unpinnedDead = append(unpinnedDead, h)
 	}
+	for start := 0; start < len(unpinnedDead); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(unpinnedDead))
+		chunk := unpinnedDead[start:end]
+		args := make([]any, len(chunk))
+		for i, h := range chunk {
+			args[i] = h
+		}
+		q := `DELETE FROM blobs
+			WHERE hash IN (` + placeholders(len(chunk)) + `)
+			  AND NOT EXISTS (SELECT 1 FROM extents e WHERE e.blob_hash = blobs.hash)
+			  AND NOT EXISTS (SELECT 1 FROM snap_extents se WHERE se.blob_hash = blobs.hash)
+			RETURNING hash`
+		rows, err := tx.Query(q, args...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("batch delete dead blobs: %w", err)
+		}
+		for rows.Next() {
+			var h string
+			if err := rows.Scan(&h); err == nil {
+				deletedBlobs = append(deletedBlobs, h)
+			}
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return nil, nil, rerr
+		}
+	}
+
+	// Batch-delete obsolete packs that have zero remaining blobs.
+	uniqPacks := make([]string, 0, len(oldPackIDs))
+	seenPacks := make(map[string]bool, len(oldPackIDs))
 	for _, pid := range oldPackIDs {
-		var rem int
-		_ = tx.QueryRow(`SELECT COUNT(*) FROM blobs WHERE pack_id = ?`, pid).Scan(&rem)
-		if rem > 0 {
-			continue
+		if !seenPacks[pid] {
+			seenPacks[pid] = true
+			uniqPacks = append(uniqPacks, pid)
 		}
-		if _, err := tx.Exec(`DELETE FROM packs WHERE pack_id = ?`, pid); err != nil {
-			return nil, nil, fmt.Errorf("delete old pack %s: %w", pid, err)
+	}
+	for start := 0; start < len(uniqPacks); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(uniqPacks))
+		chunk := uniqPacks[start:end]
+		args := make([]any, len(chunk))
+		for i, pid := range chunk {
+			args[i] = pid
 		}
-		removedPackIDs = append(removedPackIDs, pid)
+		q := `DELETE FROM packs
+			WHERE pack_id IN (` + placeholders(len(chunk)) + `)
+			  AND NOT EXISTS (SELECT 1 FROM blobs b WHERE b.pack_id = packs.pack_id)
+			RETURNING pack_id`
+		rows, err := tx.Query(q, args...)
+		if err != nil {
+			return nil, nil, fmt.Errorf("batch delete old packs: %w", err)
+		}
+		for rows.Next() {
+			var pid string
+			if err := rows.Scan(&pid); err == nil {
+				removedPackIDs = append(removedPackIDs, pid)
+			}
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return nil, nil, rerr
+		}
 	}
 	return removedPackIDs, deletedBlobs, tx.Commit()
 }
@@ -1727,47 +1843,99 @@ func (s *Store) DeleteSubtree(rootIno int64) error {
 	return err
 }
 
+// HasOffloadInSubtree checks whether rootIno or any descendant directory is an active offload root.
+func (s *Store) HasOffloadInSubtree(rootIno int64) (string, bool, error) {
+	var origPath string
+	err := s.rdb.QueryRow(`
+		WITH RECURSIVE tree(ino) AS (
+			SELECT ?
+			UNION ALL
+			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
+		)
+		SELECT o.orig_path FROM offloads o JOIN tree t ON o.root_ino = t.ino LIMIT 1`, rootIno).Scan(&origPath)
+	if errors.Is(err, sql.ErrNoRows) {
+		return "", false, nil
+	}
+	if err != nil {
+		return "", false, err
+	}
+	return origPath, true, nil
+}
+
 // DeleteSubtreeWithRefs removes rootIno and all descendants from SQLite and returns
-// every removed file's (ino, local_path) so callers can clean up staging files without leaking disk space.
+// every removed file's (ino, state, local_path) so callers can clean up staging files without leaking disk space.
 func (s *Store) DeleteSubtreeWithRefs(rootIno int64) ([]StagedRef, error) {
+	refs, _, err := s.DeleteSubtreeWithStats(rootIno)
+	return refs, err
+}
+
+// DeleteSubtreeWithStats atomically deletes rootIno and all descendants in batched SQL statements,
+// updates the parent directory's mtime/ctime, and returns removed file refs plus deleted directory count.
+func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCount int, err error) {
 	if rootIno == 1 {
-		return nil, errors.New("cannot delete root")
+		return nil, 0, errors.New("cannot delete root")
 	}
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	defer tx.Rollback()
+
+	var parentIno int64
+	_ = tx.QueryRow(`SELECT parent_ino FROM dents WHERE child_ino = ? LIMIT 1`, rootIno).Scan(&parentIno)
+
 	rows, err := tx.Query(`
 		WITH RECURSIVE tree(ino) AS (
 			SELECT ?
 			UNION ALL
 			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
 		)
-		SELECT i.ino, i.kind, i.local_path FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
+		SELECT i.ino, i.kind, i.state, i.local_path FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
 	var inos []int64
-	var refs []StagedRef
 	for rows.Next() {
 		var id int64
 		var kind InodeKind
+		var st InodeState
 		var lp string
-		_ = rows.Scan(&id, &kind, &lp)
+		_ = rows.Scan(&id, &kind, &st, &lp)
 		inos = append(inos, id)
-		if kind == KindFile {
-			refs = append(refs, StagedRef{Ino: id, LocalPath: lp})
+		if kind == KindDir {
+			dirCount++
+		} else {
+			refs = append(refs, StagedRef{Ino: id, State: st, LocalPath: lp})
 		}
 	}
 	rows.Close()
-	_, _ = tx.Exec(`DELETE FROM dents WHERE child_ino = ?`, rootIno)
-	for _, id := range inos {
-		_, _ = tx.Exec(`DELETE FROM dents WHERE parent_ino = ?`, id)
-		_, _ = tx.Exec(`DELETE FROM inodes WHERE ino = ?`, id)
+	if len(inos) == 0 {
+		return nil, 0, ErrNotFound
+	}
+	if _, err := tx.Exec(`DELETE FROM dents WHERE child_ino = ?`, rootIno); err != nil {
+		return nil, 0, err
+	}
+	for start := 0; start < len(inos); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(inos))
+		chunk := inos[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		ph := placeholders(len(chunk))
+		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino IN (`+ph+`)`, args...); err != nil {
+			return nil, 0, err
+		}
+		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino IN (`+ph+`)`, args...); err != nil {
+			return nil, 0, err
+		}
+	}
+	if parentIno > 0 {
+		now := time.Now().UnixNano()
+		_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
 	}
 	if err := tx.Commit(); err != nil {
-		return nil, err
+		return nil, 0, err
 	}
-	return refs, nil
+	return refs, dirCount, nil
 }

@@ -294,11 +294,11 @@ func (f *cgoFS) parentAndName(p string) (int64, string, error) {
 	}
 	dir := path.Dir(clean)
 	base := path.Base(clean)
-	pn, err := f.hfs.LookupPath(dir)
+	pIno, err := f.hfs.LookupDirIno(dir)
 	if err != nil {
 		return 0, "", err
 	}
-	return pn.Ino, base, nil
+	return pIno, base, nil
 }
 
 func (f *cgoFS) Statfs(p string, st *fuse.Statfs_t) int {
@@ -344,11 +344,6 @@ func (f *cgoFS) Getattr(p string, st *fuse.Stat_t, fh uint64) int {
 		}
 	} else {
 		n, err = f.hfs.LookupPath(p)
-		if err == nil {
-			if live, gerr := f.hfs.GetAttr(n.Ino); gerr == nil {
-				n = live
-			}
-		}
 	}
 	if err != nil {
 		return cgoErr(err)

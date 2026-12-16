@@ -6,11 +6,15 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"sync/atomic"
 	"testing"
+	"time"
 
+	"github.com/zan/hollow/internal/cache"
 	"github.com/zan/hollow/internal/crypto"
 	"github.com/zan/hollow/internal/meta"
 	"github.com/zan/hollow/internal/pack"
+	"github.com/zan/hollow/internal/store"
 )
 
 func TestGCDeadPackZeroBandwidthAndZeroDecryptRepack(t *testing.T) {
@@ -240,5 +244,307 @@ func TestOffloadHollowIgnoreAndRestore(t *testing.T) {
 	got, err := os.ReadFile(filepath.Join(src, "assets", "hero.png"))
 	if err != nil || !bytes.Equal(got, assetData) {
 		t.Fatalf("restored hero.png mismatch err=%v", err)
+	}
+}
+
+type delayGCBackend struct {
+	store.Backend
+	putDelay     time.Duration
+	delDelay     time.Duration
+	maxDelInFl   atomic.Int64
+	curDelInFl   atomic.Int64
+	maxPutInFl   atomic.Int64
+	curPutInFl   atomic.Int64
+}
+
+func (d *delayGCBackend) PutPack(ctx context.Context, packID string, data []byte) (string, error) {
+	c := d.curPutInFl.Add(1)
+	for {
+		prev := d.maxPutInFl.Load()
+		if c <= prev || d.maxPutInFl.CompareAndSwap(prev, c) {
+			break
+		}
+	}
+	defer d.curPutInFl.Add(-1)
+	if d.putDelay > 0 {
+		time.Sleep(d.putDelay)
+	}
+	return d.Backend.PutPack(ctx, packID, data)
+}
+
+func (d *delayGCBackend) Delete(ctx context.Context, remoteID string) error {
+	c := d.curDelInFl.Add(1)
+	for {
+		prev := d.maxDelInFl.Load()
+		if c <= prev || d.maxDelInFl.CompareAndSwap(prev, c) {
+			break
+		}
+	}
+	defer d.curDelInFl.Add(-1)
+	if d.delDelay > 0 {
+		time.Sleep(d.delDelay)
+	}
+	return d.Backend.Delete(ctx, remoteID)
+}
+
+func (d *delayGCBackend) Trash(ctx context.Context, remoteID string) error {
+	return d.Delete(ctx, remoteID)
+}
+
+func TestGCWaveStreamingBoundedMemoryAndConcurrentDelete(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	m, err := meta.Open(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(tmp, "staging"), filepath.Join(tmp, "cache"), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	inner, err := store.NewLocalDir(filepath.Join(tmp, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b := &delayGCBackend{Backend: inner}
+	var key [32]byte
+	for i := range key {
+		key[i] = byte(i + 7)
+	}
+	pcfg := pack.DefaultConfig()
+	pcfg.TargetPackSize = 128 * 1024
+	pcfg.ChunkSize = 64 * 1024
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.MaxUploads = 4
+	fs := New(DefaultConfig(), pcfg, key, m, c, b)
+	defer fs.Stop()
+
+	// Seed 16 separate 128 KiB packs (each containing 4 x 32 KiB incompressible files), then delete 75% (3 of 4)
+	// in every pack -> 16 sparse packs (25% live = 32 KiB live each = 512 KiB live total -> 4 compacted packs).
+	surviving := make(map[string][]byte)
+	for p := 0; p < 16; p++ {
+		dir, err := fs.Mkdir(1, fmt.Sprintf("grp_%02d", p), 0o755)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for f := 0; f < 4; f++ {
+			fn, err := fs.CreateFile(dir.Ino, fmt.Sprintf("f_%d.bin", f), 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			raw, _ := crypto.RandomBytes(32 * 1024)
+			if _, err := fs.WriteAt(ctx, fn.Ino, raw, 0); err != nil {
+				t.Fatal(err)
+			}
+			fs.CloseFile(fn.Ino)
+			if f == 0 {
+				surviving[fmt.Sprintf("/grp_%02d/f_%d.bin", p, f)] = raw
+			}
+		}
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for f := 1; f < 4; f++ {
+			if err := fs.Unlink(dir.Ino, fmt.Sprintf("f_%d.bin", f)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+
+	// Enable 60ms simulated cloud RTT for PutPack & Delete, with tiny 160 KiB MaxMemoryBytes (forces ~4 streaming waves!).
+	b.putDelay = 60 * time.Millisecond
+	b.delDelay = 60 * time.Millisecond
+	b.maxPutInFl.Store(0)
+	b.maxDelInFl.Store(0)
+
+	t0 := time.Now()
+	rep, err := fs.RunGC(ctx, GCOptions{
+		MinLiveRatio:   0.60,
+		TargetPackSize: 128 * 1024,
+		MaxMemoryBytes: 160 * 1024, // tiny wave budget -> forces multi-wave streaming!
+		AllowRepack:    true,
+		Permanent:      true,
+		SkipSnapshot:   true,
+	})
+	dt := time.Since(t0)
+	if err != nil {
+		t.Fatalf("wave GC failed: %v", err)
+	}
+	// Serial would be: 4 PutPacks (240ms) + 16 Deletes (960ms) = 1200ms+.
+	// Concurrent 4-upload + 8-delete must achieve real parallelism!
+	if b.maxDelInFl.Load() < 4 {
+		t.Fatalf("expected concurrent cloud pack deletes (>=4 in-flight), got max=%d", b.maxDelInFl.Load())
+	}
+	if b.maxPutInFl.Load() < 2 {
+		t.Fatalf("expected concurrent compacted pack uploads (>=2 in-flight), got max=%d", b.maxPutInFl.Load())
+	}
+	if rep.SparsePacks != 16 || rep.NewPacks > 5 {
+		t.Fatalf("unexpected wave repack result (wave fragmentation?): %+v", rep)
+	}
+	t.Logf("[WAVE GC PASS] 16 sparse -> %d compacted packs in %v (maxPutParallel=%d maxDelParallel=%d reclaimed=%.1f KiB)",
+		rep.NewPacks, dt, b.maxPutInFl.Load(), b.maxDelInFl.Load(), float64(rep.ReclaimedBytes)/1024)
+
+	// Evict cache and verify all 16 surviving files are 100% bit-exact from compacted packs!
+	_, _, _ = fs.Evict("/")
+	for pth, want := range surviving {
+		n, err := fs.LookupPath(pth)
+		if err != nil {
+			t.Fatalf("lookup %s: %v", pth, err)
+		}
+		got := make([]byte, len(want))
+		if _, err := fs.ReadAt(ctx, n.Ino, got, 0); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("corrupted %s after wave GC: err=%v", pth, err)
+		}
+	}
+}
+
+func TestGCBatchCommitOver1000DeadBlobs(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.TargetPackSize = 4 << 20
+	pcfg.Quiescence = 0
+	fs, _ := newTestFS(t, pcfg)
+
+	dir, _ := fs.Mkdir(1, "many", 0o755)
+	keep := make(map[string][]byte)
+	total := 1000 // spans 3 SQL DELETE ... RETURNING batches (sqlBatchSize=400)
+	if testing.Short() {
+		total = 450 // still crosses sqlBatchSize=400 multi-batch boundary while keeping Tier-0 fast!
+	}
+	for i := 0; i < total; i++ {
+		name := fmt.Sprintf("f_%04d.dat", i)
+		fn, err := fs.CreateFile(dir.Ino, name, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		raw := []byte(fmt.Sprintf("hollow-batch-gc-unique-payload-%06d-pad", i))
+		if _, err := fs.WriteAt(ctx, fn.Ino, raw, 0); err != nil {
+			t.Fatal(err)
+		}
+		fs.CloseFile(fn.Ino)
+		if i < 50 {
+			keep[name] = raw
+		}
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 50; i < total; i++ {
+		if err := fs.Unlink(dir.Ino, fmt.Sprintf("f_%04d.dat", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep, err := fs.RunGC(ctx, GCOptions{
+		MinLiveRatio: 0.60,
+		AllowRepack:  true,
+		Permanent:    true,
+		SkipSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("RunGC: %v", err)
+	}
+	if rep.DeletedBlobs != total-50 || rep.MovedBlobs != 50 {
+		t.Fatalf("expected %d deleted / 50 moved blobs, got %+v", total-50, rep)
+	}
+	_, _, _ = fs.Evict("/")
+	for name, want := range keep {
+		n, err := fs.LookupPath("/many/" + name)
+		if err != nil {
+			t.Fatalf("lookup %s: %v", name, err)
+		}
+		got := make([]byte, len(want))
+		if _, err := fs.ReadAt(ctx, n.Ino, got, 0); err != nil || !bytes.Equal(got, want) {
+			t.Fatalf("surviving %s corrupted after batch GC: err=%v", name, err)
+		}
+	}
+}
+
+func TestRemovePathRecursiveAndSafety(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newTestFS(t, pcfg)
+
+	// 1. Refuse root / and /.snapshots
+	if _, err := fs.RemovePath("/", true); err == nil {
+		t.Fatal("expected error removing root /")
+	}
+	if _, err := fs.RemovePath("/.snapshots", true); err == nil {
+		t.Fatal("expected error removing /.snapshots")
+	}
+
+	// 2. Build nested tree with both clean cloud files AND dirty staged files
+	root, _ := fs.Mkdir(1, "proj", 0o755)
+	sub, _ := fs.Mkdir(root.Ino, "node_modules", 0o755)
+	for i := 0; i < 20; i++ {
+		fn, _ := fs.CreateFile(sub.Ino, fmt.Sprintf("clean_%02d.js", i), 0o644)
+		_, _ = fs.WriteAt(ctx, fn.Ino, bytes.Repeat([]byte{'c'}, 4096), 0)
+		fs.CloseFile(fn.Ino)
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 10; i++ {
+		fn, _ := fs.CreateFile(sub.Ino, fmt.Sprintf("dirty_%02d.js", i), 0o644)
+		_, _ = fs.WriteAt(ctx, fn.Ino, bytes.Repeat([]byte{'d'}, 4096), 0)
+		fs.CloseFile(fn.Ino)
+	}
+	// Warm dirCache
+	if _, err := fs.LookupDirIno("/proj/node_modules"); err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. Non-recursive RemovePath on non-empty dir must fail with ErrNotEmpty
+	if _, err := fs.RemovePath("/proj/node_modules", false); err == nil {
+		t.Fatal("expected ErrNotEmpty for non-recursive RemovePath on non-empty dir")
+	}
+
+	// 4. Recursive RemovePath deletes all 30 files + 1 dir atomically and frees all 10 dirty staging files!
+	res, err := fs.RemovePath("/proj/node_modules", true)
+	if err != nil {
+		t.Fatalf("RemovePath(-r): %v", err)
+	}
+	if res.DeletedFiles != 30 || res.DeletedDirs != 1 || res.FreedStagingBytes != 10*4096 {
+		t.Fatalf("unexpected RemoveResult: %+v", res)
+	}
+	// Verify dirCache was invalidated cleanly
+	if _, err := fs.LookupDirIno("/proj/node_modules"); err == nil {
+		t.Fatal("dirCache returned stale deleted directory!")
+	}
+	if sb := dirBytes(fs.Cache().StagingDir()); sb != 0 {
+		t.Fatalf("staging leaked %d bytes after RemovePath(-r)", sb)
+	}
+
+	// 5. Active offload root protection: refuse deleting /offloads/app or /offloads, ALLOW /offloads/app/cache!
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	src := filepath.Join(work, "app")
+	_ = os.MkdirAll(mnt, 0o755)
+	_ = os.MkdirAll(filepath.Join(src, "cache"), 0o755)
+	_ = os.WriteFile(filepath.Join(src, "main.go"), []byte("package main"), 0o644)
+	_ = os.WriteFile(filepath.Join(src, "cache", "tmp.bin"), bytes.Repeat([]byte{'z'}, 8192), 0o644)
+
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:       src,
+		MountPoint:   mnt,
+		VaultRelPath: "/offloads/app",
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.RemovePath("/offloads/app", true); err == nil {
+		t.Fatal("expected error removing active offload root /offloads/app")
+	}
+	if _, err := fs.RemovePath("/offloads", true); err == nil {
+		t.Fatal("expected error removing parent containing active offload root")
+	}
+	// Subdirectory inside offloaded project MUST succeed!
+	subRes, err := fs.RemovePath("/offloads/app/cache", true)
+	if err != nil || subRes.DeletedFiles != 1 || subRes.DeletedDirs != 1 {
+		t.Fatalf("expected RemovePath on offload subdir to succeed, got %+v err=%v", subRes, err)
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
 	}
 }

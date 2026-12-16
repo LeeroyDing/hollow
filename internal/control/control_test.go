@@ -124,6 +124,28 @@ func TestControlServerAndClientAllEndpoints(t *testing.T) {
 		t.Fatalf("Restore: %+v err=%v", rest, err)
 	}
 
+	// 3b. Fast Remove (/rm) on file, non-empty dir error, recursive dir, and root rejection
+	rmDir, err := hfs.Mkdir(1, "rm_target", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rmFile, err := hfs.CreateFile(rmDir.Ino, "a.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, _ = hfs.WriteAt(ctx, rmFile.Ino, []byte("rm-payload"), 0)
+	hfs.CloseFile(rmFile.Ino)
+	if _, err := cli.Remove("/rm_target", false); err == nil {
+		t.Error("expected error removing non-empty dir without recursive=true")
+	}
+	rmRes, err := cli.Remove("/rm_target", true)
+	if err != nil || rmRes.DeletedFiles != 1 || rmRes.DeletedDirs != 1 {
+		t.Fatalf("Remove(-r): %+v err=%v", rmRes, err)
+	}
+	if _, err := cli.Remove("/", true); err == nil {
+		t.Error("expected error removing root /")
+	}
+
 	// 4. Purge + GC + SnapDelete
 	pr, err := cli.Purge("/hello.txt", true)
 	if err != nil || pr.RemovedNodes < 1 {

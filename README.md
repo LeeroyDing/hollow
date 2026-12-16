@@ -55,6 +55,7 @@ hollow gc --dry-run --scan-orphans --min-pack-mb 4
 hollow gc --dead-only                  # Gear 1: remove 0%-live packs (0 bytes transfer)
 hollow gc --min-live 0.60 --min-pack-mb 4 # Gear 2: repack sparse packs & merge tiny <4 MiB packs
 hollow gc --scan-orphans               # Also clean untracked .hpk left by crashes
+hollow rm -r /offloads/proj/node_modules # Instant atomic subtree delete (bypasses FUSE IPC)
 hollow purge /offloads/old-secret      # Delete from active tree + all snapshots + repack
 
 # Encrypted cloud metadata snapshot & disaster recovery onto a blank machine

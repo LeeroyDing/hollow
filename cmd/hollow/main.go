@@ -128,6 +128,8 @@ func main() {
 		err = runRestore(args)
 	case "gc":
 		err = runGC(args)
+	case "rm":
+		err = runRemove(args)
 	case "purge":
 		err = runPurge(args)
 	case "snap":
@@ -168,6 +170,7 @@ Commands:
   restore  Hydrate an offloaded folder back into a real local directory
   snap     Manage point-in-time filesystem snapshots (create | list | delete)
   gc       Reclaim dead packs, compact sparse packs & merge tiny packs (zero-decrypt)
+  rm       Fast atomic delete of a file or subtree (bypasses FUSE IPC; use -r for dirs)
   purge    Delete a path from active tree AND all snapshots, then scrub cloud packs
   snapshot Upload an encrypted SQLite metadata backup to the cloud backend
   recover  Restore a vault's metadata DB from the cloud onto a blank machine
@@ -772,6 +775,28 @@ func runGC(args []string) error {
 			float64(rep.ReclaimedBytes)/(1<<20), rep.NewPacks, float64(rep.DownloadBytes)/(1<<20), float64(rep.UploadBytes)/(1<<20),
 			rep.SnapshotUploaded)
 	}
+	return nil
+}
+
+func runRemove(args []string) error {
+	fs := flag.NewFlagSet("rm", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	recursive := fs.Bool("r", false, "recursively remove directories and their contents")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		return errors.New("usage: hollow rm [-r] [--json] <vault-path>")
+	}
+	t0 := time.Now()
+	res, err := control.NewClient(sockPath(*dataDir)).Remove(fs.Arg(0), *recursive)
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("removed %s (%d files, %d dirs, freed %.2f MiB staging) in %.3fs\n",
+		res.Path, res.DeletedFiles, res.DeletedDirs, float64(res.FreedStagingBytes)/(1<<20), time.Since(t0).Seconds())
 	return nil
 }
 

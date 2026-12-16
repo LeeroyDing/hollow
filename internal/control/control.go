@@ -63,6 +63,11 @@ type CancelJobReq struct {
 	Restore bool   `json:"restore,omitempty"`
 }
 
+type RemoveReq struct {
+	Path      string `json:"path"`
+	Recursive bool   `json:"recursive"`
+}
+
 type PurgeReq struct {
 	Path      string `json:"path"`
 	Permanent bool   `json:"permanent"`
@@ -134,6 +139,7 @@ func StartServer(sockPath, mountPoint string, hfs *vfs.FS) (*Server, error) {
 	mux.HandleFunc("/restore", s.handleRestore)
 	mux.HandleFunc("/snapshot", s.handleSnapshot)
 	mux.HandleFunc("/gc", s.handleGC)
+	mux.HandleFunc("/rm", s.handleRemove)
 	mux.HandleFunc("/purge", s.handlePurge)
 	mux.HandleFunc("/snap/create", s.handleSnapCreate)
 	mux.HandleFunc("/snap/list", s.handleSnapList)
@@ -326,6 +332,20 @@ func (s *Server) handleGC(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, rep)
 }
 
+func (s *Server) handleRemove(w http.ResponseWriter, r *http.Request) {
+	var req RemoveReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	res, err := s.hfs.RemovePath(req.Path, req.Recursive)
+	if err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	writeJSON(w, res)
+}
+
 func (s *Server) handlePurge(w http.ResponseWriter, r *http.Request) {
 	var req PurgeReq
 	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
@@ -462,6 +482,10 @@ func (c *Client) Restore(origPath string) (*OffloadResp, error) {
 func (c *Client) GC(req GCReq) (*vfs.GCReport, error) {
 	var out vfs.GCReport
 	return &out, c.call(http.MethodPost, "/gc", req, &out)
+}
+func (c *Client) Remove(p string, recursive bool) (*vfs.RemoveResult, error) {
+	var out vfs.RemoveResult
+	return &out, c.call(http.MethodPost, "/rm", RemoveReq{Path: p, Recursive: recursive}, &out)
 }
 func (c *Client) Purge(p string, permanent bool) (*PurgeResp, error) {
 	var out PurgeResp

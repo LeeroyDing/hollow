@@ -355,19 +355,31 @@ func (s *Store) StagingFilePath(ino int64, customLocalPath string) string {
 	return filepath.Join(s.stagingDir, fmt.Sprintf("ino_%d", ino))
 }
 
-func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) {
+func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) int64 {
 	p := s.StagingFilePath(ino, customLocalPath)
+	fi, err := os.Stat(p)
+	if err != nil {
+		if os.IsNotExist(err) {
+			if customLocalPath != "" {
+				s.PruneStagingParents(filepath.Dir(p))
+			}
+			return 0
+		}
+	}
 	var sz int64
-	if fi, err := os.Stat(p); err == nil {
+	if fi != nil {
 		sz = fi.Size()
 	}
+	var freed int64
 	if os.Remove(p) == nil && sz > 0 {
 		s.AddStagingBytes(-sz)
+		freed = sz
 	}
 	// Prune empty parent directories left under staging/import_* trees after offload upload/restore.
 	if customLocalPath != "" {
 		s.PruneStagingParents(filepath.Dir(p))
 	}
+	return freed
 }
 
 // PruneStagingParents removes empty subdirectories walking upward until reaching stagingDir.
