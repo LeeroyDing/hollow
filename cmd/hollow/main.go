@@ -248,6 +248,7 @@ func runMount(args []string) error {
 	cacheDir := fs.String("cache-dir", "", "custom fast cache directory (defaults to <data-dir>/cache)")
 	cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB (SSD S3-GDSF tier)")
 	ramCacheMB := fs.Int64("ram-cache-mb", -1, "in-memory hot/sequential ring buffer in MiB (-1 = auto up to 192 MiB; 0 = disabled)")
+	stagingMaxMB := fs.Int64("staging-max-mb", -1, "soft backpressure quota for dirty write staging in MiB (-1 = auto max(2*cache, 512 MiB); 0 = unlimited)")
 	minFreeMB := fs.Int64("min-free-mb", 10240, "minimum free disk space floor in MiB before aggressively trimming clean cache")
 	mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 	volName := fs.String("volname", "Hollow", "volume label in Finder / Explorer")
@@ -298,6 +299,12 @@ func runMount(args []string) error {
 	}
 	if *ramCacheMB >= 0 {
 		c.SetRAMCap(*ramCacheMB * 1024 * 1024)
+	}
+	if *stagingMaxMB >= 0 {
+		c.SetStagingMaxBytes(*stagingMaxMB * 1024 * 1024)
+	} else {
+		autoStg := max(*cacheMaxMB*2, int64(512))
+		c.SetStagingMaxBytes(autoStg * 1024 * 1024)
 	}
 	if *minFreeMB > 0 {
 		c.SetMinFreeBytes(*minFreeMB * 1024 * 1024)

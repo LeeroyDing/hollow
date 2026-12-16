@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"log"
+	"math"
 	"os"
 	"path"
 	"path/filepath"
@@ -65,6 +66,8 @@ type packHitRecord struct {
 	hits              int
 	fetched           bool
 	fetchedEvictBytes int64
+	windowed          bool
+	lastWinEnd        int64
 }
 
 type seqState struct {
@@ -146,9 +149,14 @@ type FS struct {
 	seqMu        sync.Mutex
 	seqTrack     map[int64]*seqState
 
-	sf          sfGroup
-	prefetchSem chan struct{}
-	gcMu        sync.Mutex
+	sf           sfGroup
+	prefetchSem  chan struct{}
+	packFetchSem chan struct{}
+	gcMu         sync.Mutex
+
+	started      atomic.Bool
+	stagingMu    sync.Mutex
+	stagingFreed chan struct{}
 
 	jobsMu       sync.Mutex
 	jobs         map[string]*uploadJob
@@ -189,6 +197,8 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		packInFlight: make(map[string]bool),
 		seqTrack:     make(map[int64]*seqState),
 		prefetchSem:  make(chan struct{}, cfg.PrefetchWorkers),
+		packFetchSem: make(chan struct{}, max(2, cfg.PrefetchWorkers)),
+		stagingFreed: make(chan struct{}),
 		jobs:         make(map[string]*uploadJob),
 		inoToJob:     make(map[int64]string),
 		canceledInos: make(map[int64]bool),
@@ -197,6 +207,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	f.packer = pack.NewPacker(packCfg, masterKey, m, c, b, func(inos []int64) {
 		f.invalidateExtents(inos)
 		f.refreshPinnedBlobs()
+		f.signalStagingFreed()
 		f.snapDirtyMu.Lock()
 		f.metaDirtyForSnap = true
 		f.lastCommitAt = time.Now()
@@ -267,11 +278,14 @@ func (f *FS) RecoverOnStartup() {
 
 func (f *FS) Start(ctx context.Context) {
 	f.RecoverOnStartup()
+	f.started.Store(true)
 	f.packer.Start(ctx)
 	f.startMaintenance(ctx)
 }
 
 func (f *FS) Stop() {
+	f.started.Store(false)
+	f.signalStagingFreed()
 	if f.maintStop != nil {
 		select {
 		case <-f.maintStop:
@@ -720,48 +734,110 @@ func (f *FS) releasePackInFlight(packID string) {
 	f.hitMu.Unlock()
 }
 
-func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int) {
-	// Collect up to LookaheadPacks distinct upcoming packs (each ~32 MiB) instead of individual 4 MiB blobs.
-	seen := make(map[string]bool, f.cfg.LookaheadPacks)
-	type targetPack struct {
-		packID   string
-		remoteID string
-	}
-	var targets []targetPack
-	for i := startIdx; i < len(exts) && len(targets) < f.cfg.LookaheadPacks; i++ {
-		b := exts[i].Blob
-		if seen[b.PackID] || f.isPackInFlight(b.PackID) || f.cache.HasBlob(b.Hash) {
+func packRawBytes(blobs []meta.Blob) int64 {
+	var total int64
+	seen := make(map[string]struct{}, len(blobs))
+	for _, b := range blobs {
+		if _, dup := seen[b.Hash]; dup {
 			continue
 		}
-		seen[b.PackID] = true
-		targets = append(targets, targetPack{packID: b.PackID, remoteID: b.RemoteID})
+		seen[b.Hash] = struct{}{}
+		total += b.RawLen
+	}
+	return total
+}
+
+func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int) {
+	// Strictly bound lookahead to at most half the DRAM ring capacity so prefetching
+	// can NEVER evict the currently active chunk or thrash itself on tiny-RAM configs!
+	ramCap := f.cache.RAMCap()
+	budget := ramCap / 2
+	if budget <= 0 {
+		return
 	}
 
-	for _, tp := range targets {
-		if !f.tryClaimPackInFlight(tp.packID) {
+	seen := make(map[string]bool, f.cfg.LookaheadPacks)
+	var plannedBytes int64
+	launched := 0
+
+	for i := startIdx; i < len(exts) && launched < f.cfg.LookaheadPacks && plannedBytes < budget; i++ {
+		b := exts[i].Blob
+		if f.cache.HasBlob(b.Hash) {
+			// Count already-cached upcoming chunks against the DRAM lookahead budget so we
+			// don't race far ahead and evict the chunk the caller is currently reading!
+			plannedBytes += b.RawLen
 			continue
 		}
-		select {
-		case f.prefetchSem <- struct{}{}:
-			go func(packID, remoteID string) {
-				defer f.releasePackInFlight(packID)
-				defer func() { <-f.prefetchSem }()
-				pBlobs, err := f.getPackBlobs(packID)
-				if err != nil || len(pBlobs) == 0 {
-					return
-				}
-				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-				defer cancel()
-				_ = f.fetchWholePack(ctx, packID, remoteID, pBlobs, cache.KindSeqStream)
-			}(tp.packID, tp.remoteID)
-		default:
-			f.releasePackInFlight(tp.packID)
+		pBlobs, err := f.getPackBlobs(b.PackID)
+		if err != nil || len(pBlobs) == 0 {
+			continue
+		}
+		pRaw := packRawBytes(pBlobs)
+
+		// Case A: Whole pack fits comfortably within remaining DRAM lookahead budget -> prefetch whole pack in 1 GET!
+		if len(pBlobs) > 1 && pRaw <= budget && plannedBytes+pRaw <= budget {
+			if seen[b.PackID] || f.isPackInFlight(b.PackID) {
+				plannedBytes += b.RawLen
+				continue
+			}
+			seen[b.PackID] = true
+			if !f.tryClaimPackInFlight(b.PackID) {
+				continue
+			}
+			plannedBytes += pRaw
+			launched++
+			select {
+			case f.prefetchSem <- struct{}{}:
+				go func(packID, remoteID string, blobs []meta.Blob) {
+					defer f.releasePackInFlight(packID)
+					defer func() { <-f.prefetchSem }()
+					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
+					defer cancel()
+					_ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream)
+				}(b.PackID, b.RemoteID, pBlobs)
+			default:
+				f.releasePackInFlight(b.PackID)
+				return
+			}
+			continue
+		}
+
+		// Case B: Pack is bigger than DRAM lookahead budget (e.g. 16 MiB pack on 4 MiB RAM) ->
+		// prefetch ONLY individual upcoming chunk(s) that fit in budget (never evicting active chunk!).
+		if b.RawLen <= budget && plannedBytes+b.RawLen <= budget {
+			key := "blob:" + b.Hash
+			if seen[key] || f.isPackInFlight(key) {
+				plannedBytes += b.RawLen
+				continue
+			}
+			seen[key] = true
+			if !f.tryClaimPackInFlight(key) {
+				continue
+			}
+			plannedBytes += b.RawLen
+			launched++
+			select {
+			case f.prefetchSem <- struct{}{}:
+				go func(blob meta.Blob, k string) {
+					defer f.releasePackInFlight(k)
+					defer func() { <-f.prefetchSem }()
+					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+					defer cancel()
+					_, _ = f.fetchFullBlob(ctx, blob, cache.KindSeqStream)
+				}(b, key)
+			default:
+				f.releasePackInFlight(key)
+				return
+			}
+		} else {
+			// Even a single chunk exceeds half the DRAM ring (e.g. 4 MiB chunk in 4 MiB RAM):
+			// skip async lookahead entirely so we don't evict the currently-reading chunk mid-read!
 			return
 		}
 	}
 }
 
-func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob) bool {
+func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob, target meta.Blob) bool {
 	if len(blobs) <= 1 {
 		return false
 	}
@@ -779,7 +855,7 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob) bool {
 			missingBytes += b.RawLen
 		}
 	}
-	// If only 0-1 blobs are missing, a single-blob range GET is strictly cheaper than a whole-pack GET.
+	// If only 0-1 blobs are missing, a single-blob range GET is strictly cheaper than a pack/window GET.
 	if missingBlobs <= 1 {
 		return false
 	}
@@ -793,12 +869,16 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob) bool {
 		f.packHits[packID] = &packHitRecord{lastHit: now, hits: 1}
 		return false
 	}
+	// Windowed sequential scan continuation: if the previous fetch was a contiguous byte-range window
+	// of an oversized pack and this miss sits right after the previous window end, advance immediately in 1 GET!
+	if rec.windowed && target.PackOffset >= rec.lastWinEnd-64*1024 && target.PackOffset <= rec.lastWinEnd+256*1024 {
+		rec.lastHit = now
+		return true
+	}
 	if rec.fetched {
 		// Pigeonhole eviction check: if the pack was fetched earlier and DRAM/SSD subsequently evicted
 		// enough bytes to explain the missing blobs (e.g. a movie stream flushed unread KindPrefetch
 		// neighbors from DRAM), re-enable whole-pack prefetch so batch reads still finish in 1 GET!
-		// Conversely, if the pack itself was larger than cache and self-evicted during unpack,
-		// curEvicted - fetchedEvictBytes stays near 0, preventing tight re-fetch thrash loops.
 		evictThreshold := (missingBytes * 3) / 4
 		if evictThreshold < 1 {
 			evictThreshold = 1
@@ -810,7 +890,7 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob) bool {
 	}
 	rec.lastHit = now
 	rec.hits++
-	// 2nd cold read (serial or concurrent) within window -> fetch the whole pack!
+	// 2nd cold read (serial or concurrent) within window -> fetch pack (or DRAM-sized window)!
 	return rec.hits >= 2
 }
 
@@ -821,11 +901,11 @@ func (f *FS) readFromBlob(ctx context.Context, b meta.Blob, offInBlob int64, des
 		return n, nil
 	}
 
-	// 2. For small files inside multi-file packs: adaptive directory-pack prefetch!
+	// 2. For small files inside multi-file packs: adaptive directory-pack (or DRAM-windowed) prefetch!
 	if isSmallFile && b.RawLen <= 2*1024*1024 {
 		pBlobs, err := f.getPackBlobs(b.PackID)
-		if err == nil && f.shouldFetchWholePack(b.PackID, pBlobs) {
-			if err := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindPrefetch); err == nil {
+		if err == nil && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
+			if err := f.fetchPackPrefetch(ctx, b.PackID, b.RemoteID, pBlobs, b); err == nil {
 				if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
 					return n, nil
 				}
@@ -861,13 +941,17 @@ func (f *FS) readFromBlob(ctx context.Context, b meta.Blob, offInBlob int64, des
 		return f.fetchFrames(ctx, b, offInBlob, dest, kind)
 	}
 
-	// 4. Sequential read on a multi-blob pack: fetch the whole 32 MiB pack in 1 HTTP GET
-	//    into the DRAM Ring Buffer (KindSeqStream -> 0 SSD writes & 0 hot cache pollution!).
+	// 4. Sequential read on a multi-blob pack: fetch the whole pack in 1 HTTP GET ONLY if the pack
+	//    fits in the DRAM Ring Buffer! If packSize > ramCap (tiny-RAM config), fall through to exact
+	//    single-chunk Range GETs (1.00x Read Amplification instead of self-evicting the pack in DRAM!).
 	if isSequential {
 		if pBlobs, err := f.getPackBlobs(b.PackID); err == nil && len(pBlobs) > 1 {
-			if err := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream); err == nil {
-				if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
-					return n, nil
+			ramCap := f.cache.RAMCap()
+			if ramCap > 0 && packRawBytes(pBlobs) <= ramCap {
+				if err := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream); err == nil {
+					if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
+						return n, nil
+					}
 				}
 			}
 		}
@@ -980,8 +1064,159 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 	return val.([]byte), nil
 }
 
+// fetchPackPrefetch fetches either the whole pack (when uncached bytes fit inside DRAM) or a contiguous
+// DRAM-sized byte-range window starting at target (when an oversized pack exceeds ramCap, e.g. 16 MiB pack
+// on a 4 MiB RAM ring), preventing DRAM self-eviction and keeping Read Amplification at ~1.0x!
+func (f *FS) fetchPackPrefetch(ctx context.Context, packID, remoteID string, blobs []meta.Blob, target meta.Blob) error {
+	ramCap := f.cache.RAMCap()
+	var missingBytes int64
+	seen := make(map[string]struct{}, len(blobs))
+	for _, b := range blobs {
+		if _, dup := seen[b.Hash]; dup {
+			continue
+		}
+		seen[b.Hash] = struct{}{}
+		if !f.cache.HasBlob(b.Hash) {
+			missingBytes += b.RawLen
+		}
+	}
+	if ramCap <= 0 || missingBytes <= ramCap {
+		return f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindPrefetch)
+	}
+
+	// Oversized pack (> ramCap): fetch a contiguous byte-range window starting at target that fits comfortably in DRAM!
+	windowCap := max((ramCap*3)/4, int64(256*1024))
+	sorted := make([]meta.Blob, len(blobs))
+	copy(sorted, blobs)
+	sort.Slice(sorted, func(i, j int) bool { return sorted[i].PackOffset < sorted[j].PackOffset })
+
+	startIdx := -1
+	for i, b := range sorted {
+		if b.Hash == target.Hash && b.PackOffset == target.PackOffset {
+			startIdx = i
+			break
+		}
+	}
+	if startIdx < 0 {
+		for i, b := range sorted {
+			if b.Hash == target.Hash {
+				startIdx = i
+				break
+			}
+		}
+	}
+	if startIdx < 0 {
+		return fmt.Errorf("target blob %s not found in pack %s", target.Hash, packID)
+	}
+
+	var winBlobs []meta.Blob
+	var winRaw int64
+	winSeen := make(map[string]struct{})
+	minOff := sorted[startIdx].PackOffset
+	maxEnd := sorted[startIdx].PackOffset + sorted[startIdx].EncLen
+	for i := startIdx; i < len(sorted); i++ {
+		b := sorted[i]
+		if _, dup := winSeen[b.Hash]; dup {
+			continue
+		}
+		if len(winBlobs) > 0 && winRaw+b.RawLen > windowCap {
+			break
+		}
+		if len(winBlobs) > 0 && (b.PackOffset+b.EncLen)-minOff > max(windowCap*2, 4<<20) {
+			break
+		}
+		winSeen[b.Hash] = struct{}{}
+		winBlobs = append(winBlobs, b)
+		winRaw += b.RawLen
+		if end := b.PackOffset + b.EncLen; end > maxEnd {
+			maxEnd = end
+		}
+	}
+	if len(winBlobs) <= 1 {
+		_, err := f.fetchFullBlob(ctx, target, cache.KindNormal)
+		return err
+	}
+
+	sfKey := fmt.Sprintf("packwin:%s:%d:%d", packID, minOff, maxEnd)
+	_, err := f.sf.Do(sfKey, func() (any, error) {
+		select {
+		case f.packFetchSem <- struct{}{}:
+			defer func() { <-f.packFetchSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+
+		missing := make([]meta.Blob, 0, len(winBlobs))
+		for _, b := range winBlobs {
+			if !f.cache.HasBlobOrRefreshDRAM(b.Hash) {
+				missing = append(missing, b)
+			}
+		}
+		if len(missing) == 0 {
+			return nil, nil
+		}
+
+		data, err := f.backend.GetRange(ctx, remoteID, minOff, maxEnd-minOff)
+		if err != nil {
+			return nil, err
+		}
+		f.Metrics.WholePackFetches.Add(1)
+
+		workers := min(runtime.NumCPU(), len(missing))
+		if workers < 1 {
+			workers = 1
+		}
+		ch := make(chan meta.Blob, len(missing))
+		for _, b := range missing {
+			ch <- b
+		}
+		close(ch)
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for b := range ch {
+					relOff := b.PackOffset - minOff
+					if relOff < 0 || relOff+b.EncLen > int64(len(data)) {
+						continue
+					}
+					h, err := crypto.ParseHashHex(b.Hash)
+					if err != nil {
+						continue
+					}
+					raw, err := crypto.DecryptBlob(f.masterKey, h, data[relOff:relOff+b.EncLen], b.RawLen, b.Flags)
+					if err != nil {
+						continue
+					}
+					_ = f.cache.PutBlobWithKind(b.Hash, raw, cache.KindPrefetch)
+				}
+			}()
+		}
+		wg.Wait()
+
+		f.hitMu.Lock()
+		f.packHits[packID] = &packHitRecord{
+			lastHit:    time.Now(),
+			hits:       2,
+			fetched:    false,
+			windowed:   true,
+			lastWinEnd: maxEnd,
+		}
+		f.hitMu.Unlock()
+		return nil, nil
+	})
+	return err
+}
+
 func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs []meta.Blob, kind cache.PutKind) error {
 	_, err := f.sf.Do("pack:"+packID, func() (any, error) {
+		select {
+		case f.packFetchSem <- struct{}{}:
+			defer func() { <-f.packFetchSem }()
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
 		// Pre-filter already-cached blobs AND promote surviving DRAM siblings to MRU front BEFORE
 		// inserting newly unpacked blobs, so unpacking missing blobs cannot evict surviving siblings.
 		missing := make([]meta.Blob, 0, len(blobs))
@@ -1108,8 +1343,12 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	if err != nil {
 		return "", err
 	}
+	cowKind := cache.KindNormal
+	if len(exts) > 1 {
+		cowKind = cache.KindSeqStream
+	}
 	for _, ex := range exts {
-		raw, err := f.fetchFullBlob(ctx, ex.Blob, cache.KindNormal)
+		raw, err := f.fetchFullBlob(ctx, ex.Blob, cowKind)
 		if err != nil {
 			_ = sf.Close()
 			_ = os.Remove(tmp)
@@ -1134,6 +1373,7 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 		_ = os.Remove(tmp)
 		return "", err
 	}
+	f.cache.AddStagingBytes(node.Size)
 	if _, err := f.meta.MarkDirty(node.Ino, node.Size, 0, ""); err != nil {
 		return "", err
 	}
@@ -1142,9 +1382,69 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 }
 
 // WriteAt writes data to ino at off (always on local SSD staging, marked dirty).
+func (f *FS) signalStagingFreed() {
+	f.stagingMu.Lock()
+	close(f.stagingFreed)
+	f.stagingFreed = make(chan struct{})
+	f.stagingMu.Unlock()
+}
+
+func (f *FS) stagingFreedChan() chan struct{} {
+	f.stagingMu.Lock()
+	ch := f.stagingFreed
+	f.stagingMu.Unlock()
+	return ch
+}
+
+// applyStagingBackpressure smoothly throttles writes when dirty staging approaches or exceeds
+// the configured stagingMaxBytes quota (or host low-disk floor). It NEVER deadlocks on a single
+// giant open file because it only waits when closed dirty files or active uploads can drain space.
+func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error {
+	if !f.started.Load() {
+		return nil
+	}
+	limit := f.cache.StagingMaxBytes()
+	cur := f.cache.StagingBytes()
+	lowDisk := f.cache.IsLowDisk()
+	if (limit <= 0 || cur+incoming < limit/2) && !lowDisk {
+		return nil
+	}
+	// High watermark crossed: wake packer immediately ignoring quiescence!
+	f.packer.TriggerUrgent()
+	if (limit <= 0 || cur+incoming < limit) && !lowDisk {
+		return nil
+	}
+
+	// Hard cap crossed: verify exact on-disk staging usage and wait smoothly while closed files drain.
+	cur = f.cache.SyncStagingBytes()
+	for (limit > 0 && cur+incoming >= limit) || f.cache.IsLowDisk() {
+		ready, _ := f.meta.ListDirtyReady(math.MaxInt64, 1)
+		if len(ready) == 0 && f.packer.ActiveUploads() == 0 {
+			// Only currently-open writer(s) occupy staging -> never deadlock!
+			return nil
+		}
+		f.packer.TriggerUrgent()
+		ch := f.stagingFreedChan()
+		select {
+		case <-ch:
+		case <-time.After(100 * time.Millisecond):
+		case <-ctx.Done():
+			return ctx.Err()
+		}
+		if !f.started.Load() {
+			return nil
+		}
+		cur = f.cache.SyncStagingBytes()
+	}
+	return nil
+}
+
 func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (int, error) {
 	if isSnapIno(ino) {
 		return 0, meta.ErrReadOnly
+	}
+	if err := f.applyStagingBackpressure(ctx, int64(len(data))); err != nil {
+		return 0, err
 	}
 	mu := f.inoLock(ino)
 	mu.Lock()
@@ -1157,6 +1457,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 	if node.Kind != meta.KindFile {
 		return 0, meta.ErrIsDir
 	}
+	oldSize := node.Size
 	stg, err := f.materializeLocked(ctx, node)
 	if err != nil {
 		return 0, err
@@ -1171,6 +1472,9 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 		newSize = fi.Size()
 	}
 	cerr := sf.Close()
+	if newSize > oldSize {
+		f.cache.AddStagingBytes(newSize - oldSize)
+	}
 	if werr != nil {
 		return n, werr
 	}
@@ -1265,9 +1569,12 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 	f.refreshPinnedBlobs()
 
 	if pinned && hydrate {
-		// Group missing blobs by packID so hydrating a pinned directory fetches whole packs efficiently.
-		packsNeeded := make(map[string]string) // packID -> remoteID
-		var singleBlobs []meta.Blob
+		// Group missing pinned blobs by packID:
+		// - If only 1 blob is needed from a pack (e.g. pinning a single file), fetch ONLY that 1 blob via Range GET!
+		// - If >= 2 blobs are needed from a pack (e.g. pinning a directory), fetch the whole pack with KindPrefetch
+		//   so pinned blobs promote directly to SSD Main while unpinned siblings stay in DRAM without polluting SSD!
+		byPack := make(map[string][]meta.Blob)
+		seenHash := make(map[string]bool)
 		for _, n := range nodes {
 			if n.Kind != meta.KindFile || n.State == meta.StateLocalDirty || n.State == meta.StateLocalOnly {
 				continue
@@ -1277,27 +1584,25 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 				return len(nodes), err
 			}
 			for _, ex := range exts {
-				if f.cache.HasBlob(ex.Blob.Hash) {
+				if seenHash[ex.Blob.Hash] || f.cache.HasBlob(ex.Blob.Hash) {
 					continue
 				}
-				if pBlobs, err := f.getPackBlobs(ex.Blob.PackID); err == nil && len(pBlobs) > 1 {
-					packsNeeded[ex.Blob.PackID] = ex.Blob.RemoteID
-				} else {
-					singleBlobs = append(singleBlobs, ex.Blob)
-				}
+				seenHash[ex.Blob.Hash] = true
+				byPack[ex.Blob.PackID] = append(byPack[ex.Blob.PackID], ex.Blob)
 			}
 		}
-		for pid, rid := range packsNeeded {
+		for pid, needed := range byPack {
+			if len(needed) == 1 {
+				if _, err := f.fetchFullBlob(ctx, needed[0], cache.KindNormal); err != nil {
+					return len(nodes), err
+				}
+				continue
+			}
 			pBlobs, err := f.getPackBlobs(pid)
 			if err != nil {
 				return len(nodes), err
 			}
-			if err := f.fetchWholePack(ctx, pid, rid, pBlobs, cache.KindNormal); err != nil {
-				return len(nodes), err
-			}
-		}
-		for _, b := range singleBlobs {
-			if _, err := f.fetchFullBlob(ctx, b, cache.KindNormal); err != nil {
+			if err := f.fetchWholePack(ctx, pid, needed[0].RemoteID, pBlobs, cache.KindPrefetch); err != nil {
 				return len(nodes), err
 			}
 		}

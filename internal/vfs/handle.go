@@ -116,11 +116,16 @@ func (wh *WriteHandle) WriteAt(data []byte, off int64) (int, error) {
 	ow := wh.w
 	wh.mu.Unlock()
 
+	if err := wh.fs.applyStagingBackpressure(context.Background(), int64(len(data))); err != nil {
+		return 0, err
+	}
+
 	ow.mu.Lock()
 	n, err := ow.file.WriteAt(data, off)
 	if n > 0 {
 		end := off + int64(n)
 		if end > ow.size {
+			wh.fs.cache.AddStagingBytes(end - ow.size)
 			ow.size = end
 		}
 		ow.mtimeNS = time.Now().UnixNano()

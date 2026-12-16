@@ -6,6 +6,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -37,6 +38,14 @@ const (
 	bigAdmissionThreshold = 1024 * 1024 // >= 1 MiB blobs use Ghost-First + DRAM admission on 1st touch
 	ramMirrorMaxBytes     = 256 * 1024  // small blobs/frames <= 256 KiB mirror into hot RAM tier
 	defaultMaxRAMBytes    = 192 * 1024 * 1024
+
+	// Hollow V3 S3-GDSF aging parameters (validated across 12 workloads W01-W12):
+	// sublinear size-density + capped log frequency + Main-eviction-driven aging prevents
+	// stale tiny-file immortality on phase shifts without degrading scan resistance.
+	gdsfMaxFreq        = 16.0
+	gdsfSizeExp        = 0.40
+	gdsfAgeFactor      = 0.15
+	gdsfAgeTriggerFrac = 0.25
 )
 
 type CacheStats struct {
@@ -87,6 +96,7 @@ type gdsfItem struct {
 	freq  float64
 	cost  float64
 	prio  float64
+	epoch uint64 // last Main aging epoch in which this item was accessed
 	index int
 }
 
@@ -123,12 +133,13 @@ func (h *gdsfHeap) Pop() any {
 type Store struct {
 	stagingDir   string
 	cacheDir     string
-	maxBytes     int64
-	smallCap     int64
-	ghostCap     int64
-	ramCap       int64
-	minFreeBytes int64
-	isPinned     func(blobHash string) bool
+	maxBytes        int64
+	smallCap        int64
+	ghostCap        int64
+	ramCap          int64
+	stagingMaxBytes int64
+	minFreeBytes    int64
+	isPinned        func(blobHash string) bool
 
 	mu sync.Mutex
 	// SSD S3-GDSF state
@@ -136,10 +147,12 @@ type Store struct {
 	mSmall map[string]*list.Element
 	smallB int64
 
-	mainH gdsfHeap
-	mMain map[string]*gdsfItem
-	mainB int64
-	L     float64
+	mainH             gdsfHeap
+	mMain             map[string]*gdsfItem
+	mainB             int64
+	L                 float64
+	mainEvictSinceAge int64
+	ageEpoch          uint64
 
 	ghost  *list.List
 	mGhost map[string]*list.Element
@@ -163,6 +176,7 @@ type Store struct {
 	seqBypasses   atomic.Int64
 	ssdWriteBytes atomic.Int64
 	evictedBytes  atomic.Int64
+	stagingBytes  atomic.Int64
 }
 
 func New(stagingDir, cacheDir string, maxBytes int64) (*Store, error) {
@@ -182,22 +196,25 @@ func New(stagingDir, cacheDir string, maxBytes int64) (*Store, error) {
 	if ramCap > defaultMaxRAMBytes {
 		ramCap = defaultMaxRAMBytes
 	}
+	stagingMax := max(maxBytes*2, 16*1024*1024)
 	s := &Store{
-		stagingDir: stagingDir,
-		cacheDir:   cacheDir,
-		maxBytes:   maxBytes,
-		smallCap:   max(int64(1), maxBytes/10),
-		ghostCap:   max(int64(1), maxBytes*2),
-		ramCap:     ramCap,
-		small:      list.New(),
-		mSmall:     make(map[string]*list.Element),
-		mMain:      make(map[string]*gdsfItem),
-		ghost:      list.New(),
-		mGhost:     make(map[string]*list.Element),
-		dram:       list.New(),
-		mDram:      make(map[string]*list.Element),
+		stagingDir:      stagingDir,
+		cacheDir:        cacheDir,
+		maxBytes:        maxBytes,
+		smallCap:        max(int64(1), maxBytes/10),
+		ghostCap:        max(int64(1), maxBytes*2),
+		ramCap:          ramCap,
+		stagingMaxBytes: stagingMax,
+		small:           list.New(),
+		mSmall:          make(map[string]*list.Element),
+		mMain:           make(map[string]*gdsfItem),
+		ghost:           list.New(),
+		mGhost:          make(map[string]*list.Element),
+		dram:            list.New(),
+		mDram:           make(map[string]*list.Element),
 	}
 	_ = s.loadAndScanExisting()
+	s.SyncStagingBytes()
 	return s, nil
 }
 
@@ -236,10 +253,72 @@ func (s *Store) SetPinChecker(fn func(blobHash string) bool) {
 	s.mu.Unlock()
 }
 
-// SetMinFreeBytes configures the minimum free disk space floor on the cache volume.
+// SetStagingMaxBytes configures the soft backpressure quota for dirty staging files (0 disables backpressure).
+func (s *Store) SetStagingMaxBytes(limit int64) {
+	if limit < 0 {
+		limit = 0
+	}
+	s.mu.Lock()
+	s.stagingMaxBytes = limit
+	s.mu.Unlock()
+}
+
+func (s *Store) StagingMaxBytes() int64 {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.stagingMaxBytes
+}
+
+func (s *Store) StagingBytes() int64 {
+	return s.stagingBytes.Load()
+}
+
+func (s *Store) AddStagingBytes(delta int64) {
+	if delta == 0 {
+		return
+	}
+	for {
+		cur := s.stagingBytes.Load()
+		next := cur + delta
+		if next < 0 {
+			next = 0
+		}
+		if s.stagingBytes.CompareAndSwap(cur, next) {
+			return
+		}
+	}
+}
+
+// SyncStagingBytes walks stagingDir to recompute exact on-disk dirty staging usage.
+func (s *Store) SyncStagingBytes() int64 {
+	var total int64
+	_ = filepath.WalkDir(s.stagingDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if fi, serr := d.Info(); serr == nil {
+			total += fi.Size()
+		}
+		return nil
+	})
+	s.stagingBytes.Store(total)
+	return total
+}
+
+// IsLowDisk reports whether the cache volume is currently below the configured minFreeBytes floor.
+func (s *Store) IsLowDisk() bool {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.needsFreeSpaceLocked()
+}
+
+// SetMinFreeBytes configures the minimum free disk space floor on the cache volume
+// and immediately sheds unpinned clean cache if free space is already below the floor.
 func (s *Store) SetMinFreeBytes(minFree int64) {
 	s.mu.Lock()
 	s.minFreeBytes = minFree
+	s.lastFreeCheck = time.Time{}
+	s.evictSSDLocked()
 	s.mu.Unlock()
 }
 
@@ -278,7 +357,13 @@ func (s *Store) StagingFilePath(ino int64, customLocalPath string) string {
 
 func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) {
 	p := s.StagingFilePath(ino, customLocalPath)
-	_ = os.Remove(p)
+	var sz int64
+	if fi, err := os.Stat(p); err == nil {
+		sz = fi.Size()
+	}
+	if os.Remove(p) == nil && sz > 0 {
+		s.AddStagingBytes(-sz)
+	}
 	// Prune empty parent directories left under staging/import_* trees after offload upload/restore.
 	if customLocalPath != "" {
 		s.PruneStagingParents(filepath.Dir(p))
@@ -303,6 +388,13 @@ func cloudCost(size int64, kind PutKind) float64 {
 		c *= 2.0
 	}
 	return c
+}
+
+func gdsfScore(cost, freq float64, size int64) float64 {
+	f := min(max(1.0, freq), gdsfMaxFreq)
+	fEff := 1.0 + math.Log2(f)
+	szMiB := float64(max(int64(4096), size)) / (1024.0 * 1024.0)
+	return (fEff * cost) / math.Pow(szMiB, gdsfSizeExp)
 }
 
 type persistedIndex struct {
@@ -524,28 +616,17 @@ func (s *Store) ReadBlob(hash string, off int64, dest []byte) (int, bool, error)
 		var promoteData []byte
 		promoteToMain := false
 		if !onSSD && !re.bypassed {
-			if re.specPrefetch {
-				// First actual user read of a speculatively prefetched neighbor in DRAM!
-				// Now admit ONLY the blobs the user actually reads to SSD (Main if in Ghost, else Small)!
-				re.specPrefetch = false
-				promoteData = data
-				if gel, inG := s.mGhost[rel]; inG {
-					git := gel.Value.(*ghostEntry)
-					s.ghost.Remove(gel)
-					delete(s.mGhost, git.key)
-					s.ghostB -= git.size
-					s.ghostPromotes.Add(1)
-					promoteToMain = true
-				}
-			} else if gel, inG := s.mGhost[rel]; inG {
-				// Small hot item evicted from SSD Small to Ghost while still mirrored in DRAM ->
-				// promote straight from DRAM into SSD Main so future streams cannot evict it!
+			// Either (a) first user read of a speculatively prefetched neighbor, or
+			// (b) a DRAM-mirrored small blob evicted from SSD that is being read again ->
+			// re-admit to SSD (Main if in Ghost, else Small) so it persists across restarts and drives Main aging!
+			re.specPrefetch = false
+			promoteData = data
+			if gel, inG := s.mGhost[rel]; inG {
 				git := gel.Value.(*ghostEntry)
 				s.ghost.Remove(gel)
 				delete(s.mGhost, git.key)
 				s.ghostB -= git.size
 				s.ghostPromotes.Add(1)
-				promoteData = data
 				promoteToMain = true
 			}
 		}
@@ -817,11 +898,20 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 		return nil
 	}
 
-	// Already sitting in DRAM as a bypassed streaming/large blob (e.g. concurrent single-blob + whole-pack fetch):
+	// Admission Filter 0: Sequential streaming chunks (KindSeqStream) ALWAYS bypass SSD and Ghost
+	// when they fit in the DRAM ring (0 SSD writes, 0 Ghost ping-pong thrashing even under multi-stream chaos!).
+	if kind == KindSeqStream && !pinned && s.ramCap >= sz {
+		s.putDRAMEntryLocked(rel, append([]byte(nil), data...), true, false)
+		s.mu.Unlock()
+		s.seqBypasses.Add(1)
+		return nil
+	}
+
+	// Already sitting in DRAM as a bypassed large blob (e.g. concurrent single-blob + whole-pack fetch):
 	// refresh its DRAM position and return without falsely treating its fresh Ghost entry as a 2nd-touch promotion!
 	if el, inDRAM := s.mDram[rel]; inDRAM {
 		re := el.Value.(*ramEntry)
-		if re.bypassed && (kind == KindSeqStream || sz >= bigAdmissionThreshold) && !pinned {
+		if re.bypassed && sz >= bigAdmissionThreshold && !pinned {
 			s.dram.MoveToFront(el)
 			s.mu.Unlock()
 			return nil
@@ -849,11 +939,9 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 		return nil
 	}
 
-	// Admission Filter 2: Sequential streaming chunks OR >= 1 MiB blobs on 1st touch bypass SSD completely
-	// and live ONLY in the DRAM Ring Buffer + Ghost (0 SSD writes, 0 hot cache pollution!).
+	// Admission Filter 2: Non-sequential >= 1 MiB blobs on 1st touch bypass SSD and live in DRAM + Ghost.
 	// On 2nd access (Ghost hit!) or if explicitly pinned, promote to SSD Main pool!
-	// If data doesn't fit in DRAM ring (e.g. --ram-cache-mb 0), fall back to SSD so callers still hit.
-	shouldBypassSSD := !pinned && !inGhost && (kind == KindSeqStream || sz >= bigAdmissionThreshold) && s.ramCap >= sz
+	shouldBypassSSD := !pinned && !inGhost && sz >= bigAdmissionThreshold && s.ramCap >= sz
 	if shouldBypassSSD {
 		s.putDRAMEntryLocked(rel, append([]byte(nil), data...), true, false)
 		s.pushGhostLocked(rel, sz)
@@ -916,24 +1004,14 @@ func (s *Store) TouchBlob(hash string) {
 			s.dram.MoveToFront(el)
 			re := el.Value.(*ramEntry)
 			if !re.bypassed {
-				if re.specPrefetch {
-					re.specPrefetch = false
-					promoteData = re.data
-					if gel, inG := s.mGhost[rel]; inG {
-						git := gel.Value.(*ghostEntry)
-						s.ghost.Remove(gel)
-						delete(s.mGhost, git.key)
-						s.ghostB -= git.size
-						s.ghostPromotes.Add(1)
-						promoteToMain = true
-					}
-				} else if gel, inG := s.mGhost[rel]; inG {
+				re.specPrefetch = false
+				promoteData = re.data
+				if gel, inG := s.mGhost[rel]; inG {
 					git := gel.Value.(*ghostEntry)
 					s.ghost.Remove(gel)
 					delete(s.mGhost, git.key)
 					s.ghostB -= git.size
 					s.ghostPromotes.Add(1)
-					promoteData = re.data
 					promoteToMain = true
 				}
 			}
@@ -999,8 +1077,11 @@ func (s *Store) writeFileAtomic(rel string, data []byte) error {
 
 func (s *Store) touchSSDIfPresentLocked(rel string) (size int64, present bool) {
 	if it, ok := s.mMain[rel]; ok {
-		it.freq++
-		it.prio = s.L + (it.freq*it.cost)/float64(max(int64(1), it.size))
+		if it.freq < gdsfMaxFreq {
+			it.freq++
+		}
+		it.epoch = s.ageEpoch
+		it.prio = s.L + gdsfScore(it.cost, it.freq, it.size)
 		heap.Fix(&s.mainH, it.index)
 		s.indexDirty = true
 		return it.size, true
@@ -1021,16 +1102,41 @@ func (s *Store) touchSSDIfPresentLocked(rel string) (size int64, present bool) {
 }
 
 func (s *Store) insertMainLocked(key string, size int64, cost, freq float64) {
+	f := min(max(1.0, freq), gdsfMaxFreq)
 	it := &gdsfItem{
-		key:  key,
-		size: size,
-		freq: freq,
-		cost: cost,
-		prio: s.L + (freq*cost)/float64(max(int64(1), size)),
+		key:   key,
+		size:  size,
+		freq:  f,
+		cost:  cost,
+		epoch: s.ageEpoch,
+		prio:  s.L + gdsfScore(cost, f, size),
 	}
 	heap.Push(&s.mainH, it)
 	s.mMain[key] = it
 	s.mainB += size
+}
+
+// maybeAgeMainLocked decays untouched Main items every 25% of Main capacity evicted.
+// Because one-hit scans and movie streams are absorbed by Small FIFO and DRAM (0 Main evictions),
+// aging ONLY triggers during genuine working-set shifts, curing GDSF stale-frequency immortality!
+func (s *Store) maybeAgeMainLocked() {
+	mainCap := max(int64(1), s.maxBytes-s.smallCap)
+	trigger := max(int64(1), int64(float64(mainCap)*gdsfAgeTriggerFrac))
+	if s.mainEvictSinceAge < trigger {
+		return
+	}
+	s.mainEvictSinceAge = 0
+	s.ageEpoch++
+	// W-TinyLFU-style Main-turnover decay: halve frequency & compress excess priority toward L
+	// for all Main items; actively used items immediately re-earn priority on next hit while
+	// abandoned working sets sink exponentially toward L within 1-2 turnovers!
+	for _, it := range s.mainH {
+		it.freq = max(1.0, it.freq*0.5)
+		if it.prio > s.L {
+			it.prio = s.L + (it.prio-s.L)*gdsfAgeFactor
+		}
+	}
+	heap.Init(&s.mainH)
 }
 
 func (s *Store) pushGhostLocked(key string, size int64) {
@@ -1174,11 +1280,15 @@ func (s *Store) evictSSDLocked() {
 			freed = s.evictSmallOneLocked()
 		} else if len(s.mainH) > 0 {
 			freed = s.evictMainOneLocked()
+			// If all Main entries are pinned (freed == 0), still fall back to unpinned Small entries!
+			if freed == 0 && s.small.Len() > 0 {
+				freed = s.evictSmallOneLocked()
+			}
 		} else if s.small.Len() > 0 {
 			freed = s.evictSmallOneLocked()
 		}
 		if freed == 0 {
-			// All remaining entries are pinned -> stop cleanly without spinning.
+			// Truly every remaining entry in BOTH Small and Main is pinned -> stop cleanly without spinning.
 			break
 		}
 		if lowDisk {
@@ -1243,6 +1353,8 @@ func (s *Store) evictMainOneLocked() int64 {
 		_ = os.Remove(filepath.Join(s.cacheDir, ev.key))
 		s.mainEvicts.Add(1)
 		s.evictedBytes.Add(ev.size)
+		s.mainEvictSinceAge += ev.size
+		s.maybeAgeMainLocked()
 		s.indexDirty = true
 		return ev.size
 	}

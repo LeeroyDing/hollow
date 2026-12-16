@@ -71,6 +71,7 @@ type Packer struct {
 	mu       sync.Mutex
 	inFlight map[int64]bool
 	wakeCh   chan struct{}
+	urgentCh chan struct{}
 	sem      chan struct{}
 	wg       sync.WaitGroup
 	stopCh   chan struct{}
@@ -118,6 +119,7 @@ func NewPacker(cfg Config, masterKey [32]byte, m *meta.Store, c *cache.Store, b 
 		inFlight:      make(map[int64]bool),
 		inFlightBlobs: make(map[string]*blobReservation),
 		wakeCh:        make(chan struct{}, 1),
+		urgentCh:      make(chan struct{}, 1),
 		sem:           make(chan struct{}, cfg.MaxUploads),
 		stopCh:        make(chan struct{}),
 	}
@@ -186,6 +188,8 @@ func (p *Packer) Start(ctx context.Context) {
 				return
 			case <-p.stopCh:
 				return
+			case <-p.urgentCh:
+				p.runPass(ctx, true)
 			case <-p.wakeCh:
 				p.runPass(ctx, false)
 			case <-ticker.C:
@@ -208,6 +212,15 @@ func (p *Packer) Notify() {
 	p.lastActivityNS.Store(time.Now().UnixNano())
 	select {
 	case p.wakeCh <- struct{}{}:
+	default:
+	}
+}
+
+// TriggerUrgent wakes the packer immediately to flush closed dirty files ignoring quiescence
+// (used when staging disk pressure crosses the backpressure watermark).
+func (p *Packer) TriggerUrgent() {
+	select {
+	case p.urgentCh <- struct{}{}:
 	default:
 	}
 }
