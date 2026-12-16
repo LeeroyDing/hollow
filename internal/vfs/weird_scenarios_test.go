@@ -1504,3 +1504,48 @@ func TestWeird_MultiFileLargeBatchingEliminatesTinyTailPacks(t *testing.T) {
 		}
 	}
 }
+
+// Scenario 16 (Regression from deterministic harsh-cloud benchmark):
+// Sequential streaming of a multi-pack large file when DRAM cap comfortably fits packs
+// MUST prefetch whole packs (1 GET per pack) and NEVER double-count seen packs or shatter
+// upcoming packs into per-chunk GETs when remaining lookahead budget is partial.
+func TestWeird_SequentialPrefetchWholePackNoShatter(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 256 * 1024       // 256 KiB chunks
+	pcfg.TargetPackSize = 1024 * 1024 // 1 MiB packs (4 chunks/pack)
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.MaxUploads = 2
+	fs, sb := newSlowTestFS(t, pcfg, 5*time.Millisecond)
+	// 4 MiB DRAM cap -> 2 MiB lookahead budget = 2 full 1 MiB packs in flight
+	fs.Cache().SetRAMCap(4 * 1024 * 1024)
+
+	n, err := fs.CreateFile(1, "stream.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// 4 MiB file = 16 chunks of 256 KiB across 4 packs of 1 MiB.
+	raw, _ := crypto.RandomBytes(4 * 1024 * 1024)
+	if _, err := fs.WriteAt(ctx, n.Ino, raw, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	_, _, _ = fs.Evict("/")
+	getsBefore := sb.Stats().GetRequests.Load()
+
+	got, err := readAllVFS(ctx, fs, n.Ino, int64(len(raw)), 256*1024)
+	if err != nil || !bytes.Equal(got, raw) {
+		t.Fatalf("cold sequential readback mismatch: err=%v len=%d/%d", err, len(got), len(raw))
+	}
+	fs.WaitPrefetch()
+	gets := sb.Stats().GetRequests.Load() - getsBefore
+	// Expected: 1 initial head frame GET + 4 whole-pack GETs = 5 GETs (previously 17-18 GETs when shattered!).
+	if gets > 7 {
+		t.Fatalf("sequential prefetch shattered packs into %d GETs (expected <= 7 for 4 packs)", gets)
+	}
+	t.Logf("[SEQ PREFETCH WHOLE-PACK PASS] 4 MiB (16 chunks / 4 packs) read sequentially in %d GETs", gets)
+}

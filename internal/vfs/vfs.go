@@ -1098,9 +1098,10 @@ func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []m
 		// MP4 moov atoms, EXIF thumbnails, PDF xrefs, and ZIP central directories -> high-priority metadata frames!
 		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
 
-		// Treat large (>= 512 KiB) non-Head/Tail kernel cluster reads (e.g. macOS FSKit readahead after
-		// an OS page-cache hit on the first MiB) as sequential immediately so we fetch the whole pack in 1 GET.
-		seqLike := isSequential || (len(exts) > 1 && !isHeadTail && want >= 512*1024)
+		// Treat large (>= 512 KiB) non-Head/Tail kernel cluster reads near the start of a file
+		// (e.g. macOS FSKit readahead right after an OS page-cache hit on the first MiB) as sequential
+		// immediately, without misclassifying random seeks deeper in the file as sequential streams.
+		seqLike := isSequential || (len(exts) > 1 && !isHeadTail && want >= 512*1024 && curFileOff <= 2*1024*1024)
 		if seqLike && len(exts) > 1 {
 			f.scheduleSequentialPrefetch(exts, idx+1)
 		}
@@ -1248,14 +1249,25 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 		}
 		pRaw := packRawBytes(pBlobs)
 
-		// Case A: Whole pack fits comfortably within remaining DRAM lookahead budget -> prefetch whole pack in 1 GET!
-		if len(pBlobs) > 1 && pRaw <= budget && plannedBytes+pRaw <= budget {
-			if seen[b.PackID] || f.isPackInFlight(b.PackID) {
-				plannedBytes += b.RawLen
+		// Case A: Whole pack fits comfortably within the DRAM lookahead budget -> ALWAYS prefetch as
+		// a whole pack (1 GET), never shattering it into per-chunk GETs when remaining budget is partial!
+		if len(pBlobs) > 1 && pRaw <= budget {
+			if seen[b.PackID] {
 				continue
+			}
+			if f.isPackInFlight(b.PackID) {
+				seen[b.PackID] = true
+				plannedBytes += pRaw
+				continue
+			}
+			if plannedBytes+pRaw > budget {
+				// Enough lookahead is already cached/in-flight; wait for the reader to advance
+				// instead of shattering the next pack into individual chunk GETs.
+				return
 			}
 			seen[b.PackID] = true
 			if !f.tryClaimPackInFlight(b.PackID) {
+				plannedBytes += pRaw
 				continue
 			}
 			plannedBytes += pRaw
@@ -1273,7 +1285,7 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			continue
 		}
 
-		// Case B: Pack is bigger than DRAM lookahead budget (e.g. 16 MiB pack on 4 MiB RAM) ->
+		// Case B: Pack is bigger than DRAM lookahead budget (e.g. 16 MiB pack on 4 MiB RAM) or single-blob pack ->
 		// prefetch ONLY individual upcoming chunk(s) that fit in budget (never evicting active chunk!).
 		if b.RawLen <= budget && plannedBytes+b.RawLen <= budget {
 			key := "blob:" + b.Hash
@@ -1489,12 +1501,9 @@ func (f *FS) readFromBlob(ctx context.Context, b meta.Blob, offInBlob int64, des
 	}
 
 	// 3. Large-file cold random read on framed blob (not sequential):
-	//    fetch ONLY the exact 64 KiB frame(s) needed! Allow up to 512 KiB (or 1 MiB for Head/Tail reads)
-	//    because macOS FSKit cluster readahead often expands a 64 KiB head read to 512 KiB-1 MiB.
-	maxFrameRead := 256 * 1024
-	if isHeadTail {
-		maxFrameRead = 1024 * 1024
-	}
+	//    fetch ONLY the exact 64 KiB frame(s) needed! Allow up to 1 MiB because macOS FSKit
+	//    cluster readahead expands random 4 KiB-64 KiB reads to 512 KiB-1 MiB.
+	maxFrameRead := 1024 * 1024
 	if b.Flags == crypto.FlagFramedRaw && !isSequential && len(dest) <= maxFrameRead {
 		if n, hit, err := f.cache.ReadFrames(b.Hash, offInBlob, dest); err == nil && hit {
 			f.Metrics.LocalHits.Add(1)
