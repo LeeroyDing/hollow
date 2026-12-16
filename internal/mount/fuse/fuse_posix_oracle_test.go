@@ -169,7 +169,11 @@ func TestCgoFUSE_POSIXOracle1000(t *testing.T) {
 		fhs[i] = fh
 	}
 
-	for step := 0; step < 1000; step++ {
+	steps := 1000
+	if testing.Short() {
+		steps = 150
+	}
+	for step := 0; step < steps; step++ {
 		i := rng.Intn(nFiles)
 		switch rng.Intn(7) {
 		case 0, 1: // Write (small, multi-chunk, or sparse!)

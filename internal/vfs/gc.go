@@ -506,7 +506,7 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 		}
 	}
 	// Stop scheduling any new uploads for this offload immediately.
-	f.cancelJobsForOrigPath(absOrig)
+	canceledInos := f.cancelJobsForOrigPath(absOrig, rec.RootIno)
 	fi, err := os.Lstat(absOrig)
 	if err != nil {
 		return 0, 0, err
@@ -602,7 +602,9 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 		for _, r := range refs {
 			f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
 		}
-		f.clearCanceledInos(refs)
+		f.clearCanceledInos(refs, canceledInos...)
+	} else {
+		f.clearCanceledInos(nil, canceledInos...)
 	}
 	f.invalidateAllCaches()
 	return fileCount, totalBytes, nil

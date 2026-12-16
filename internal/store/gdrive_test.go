@@ -1,0 +1,530 @@
+package store
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"mime"
+	"mime/multipart"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strconv"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"golang.org/x/oauth2"
+	"golang.org/x/time/rate"
+)
+
+type fakeDriveItem struct {
+	ID       string
+	Name     string
+	ParentID string
+	MimeType string
+	Data     []byte
+	Trashed  bool
+	ModTime  time.Time
+}
+
+type fakeResumableSession struct {
+	ParentID string
+	Name     string
+	Total    int
+	Buf      []byte
+}
+
+type fakeDriveServer struct {
+	mu           sync.Mutex
+	nextID       int
+	items        map[string]*fakeDriveItem
+	sessions     map[string]*fakeResumableSession
+	injectStatus []int // pop one status code per request if non-empty
+	shortReadN   atomic.Int32
+	oauthRefresh atomic.Int64
+	validToken   string
+	srv          *httptest.Server
+}
+
+func newFakeDriveServer(t *testing.T) *fakeDriveServer {
+	t.Helper()
+	f := &fakeDriveServer{
+		items:      make(map[string]*fakeDriveItem),
+		sessions:   make(map[string]*fakeResumableSession),
+		validToken: "tok_initial",
+	}
+	f.srv = httptest.NewServer(http.HandlerFunc(f.handle))
+	t.Cleanup(f.srv.Close)
+	return f
+}
+
+var (
+	reName   = regexp.MustCompile(`name='([^']+)'`)
+	reParent = regexp.MustCompile(`'([^']+)' in parents`)
+)
+
+func (f *fakeDriveServer) handle(w http.ResponseWriter, r *http.Request) {
+	// OAuth token refresh endpoint
+	if r.URL.Path == "/oauth/token" {
+		n := f.oauthRefresh.Add(1)
+		tok := fmt.Sprintf("tok_refreshed_%d", n)
+		f.mu.Lock()
+		f.validToken = tok
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"access_token": tok,
+			"token_type":   "Bearer",
+			"expires_in":   3600,
+		})
+		return
+	}
+
+	// Verify Bearer auth token!
+	f.mu.Lock()
+	wantAuth := "Bearer " + f.validToken
+	var inject int
+	if len(f.injectStatus) > 0 {
+		inject = f.injectStatus[0]
+		f.injectStatus = f.injectStatus[1:]
+	}
+	f.mu.Unlock()
+
+	if r.Header.Get("Authorization") != wantAuth {
+		http.Error(w, "invalid oauth token", http.StatusUnauthorized)
+		return
+	}
+	if inject != 0 {
+		if inject == 403 {
+			http.Error(w, `{"error":{"message":"userRateLimitExceeded"}}`, http.StatusForbidden)
+			return
+		}
+		http.Error(w, fmt.Sprintf("injected HTTP %d", inject), inject)
+		return
+	}
+
+	switch {
+	case r.URL.Path == "/upload/files" && r.Method == http.MethodPost:
+		ut := r.URL.Query().Get("uploadType")
+		if ut == "multipart" {
+			f.handleMultipart(w, r)
+			return
+		}
+		if ut == "resumable" {
+			f.handleResumableInit(w, r)
+			return
+		}
+	case strings.HasPrefix(r.URL.Path, "/upload/session/") && r.Method == http.MethodPut:
+		f.handleResumablePut(w, r)
+		return
+	case r.URL.Path == "/files" && r.Method == http.MethodGet:
+		f.handleList(w, r)
+		return
+	case r.URL.Path == "/files" && r.Method == http.MethodPost:
+		f.handleCreateFolder(w, r)
+		return
+	case strings.HasPrefix(r.URL.Path, "/files/"):
+		id := strings.TrimPrefix(r.URL.Path, "/files/")
+		switch r.Method {
+		case http.MethodGet:
+			f.handleDownload(w, r, id)
+		case http.MethodPatch:
+			f.handleTrash(w, r, id)
+		case http.MethodDelete:
+			f.handleDelete(w, r, id)
+		default:
+			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
+		}
+		return
+	}
+	http.Error(w, "not found: "+r.URL.Path, http.StatusNotFound)
+}
+
+func (f *fakeDriveServer) allocIDLocked(prefix string) string {
+	f.nextID++
+	return fmt.Sprintf("%s_%d", prefix, f.nextID)
+}
+
+func (f *fakeDriveServer) handleCreateFolder(w http.ResponseWriter, r *http.Request) {
+	var body struct {
+		Name     string   `json:"name"`
+		MimeType string   `json:"mimeType"`
+		Parents  []string `json:"parents"`
+	}
+	if err := json.NewDecoder(r.Body).Decode(&body); err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	f.mu.Lock()
+	id := f.allocIDLocked("dir")
+	pid := "root"
+	if len(body.Parents) > 0 {
+		pid = body.Parents[0]
+	}
+	f.items[id] = &fakeDriveItem{ID: id, Name: body.Name, ParentID: pid, MimeType: body.MimeType, ModTime: time.Now().UTC()}
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]string{"id": id})
+}
+
+func (f *fakeDriveServer) handleList(w http.ResponseWriter, r *http.Request) {
+	q := r.URL.Query().Get("q")
+	var wantName, wantParent string
+	if m := reName.FindStringSubmatch(q); len(m) == 2 {
+		wantName = m[1]
+	}
+	if m := reParent.FindStringSubmatch(q); len(m) == 2 {
+		wantParent = m[1]
+	}
+	wantFolders := strings.Contains(q, driveFolderMime)
+
+	f.mu.Lock()
+	var matched []*fakeDriveItem
+	for _, it := range f.items {
+		if it.Trashed {
+			continue
+		}
+		if wantParent != "" && it.ParentID != wantParent {
+			continue
+		}
+		if wantName != "" && it.Name != wantName {
+			continue
+		}
+		if wantFolders && it.MimeType != driveFolderMime {
+			continue
+		}
+		matched = append(matched, it)
+	}
+	f.mu.Unlock()
+	sort.Slice(matched, func(i, j int) bool { return matched[i].ID < matched[j].ID })
+
+	// Exercise real multi-page pagination (pageSize <= 2 when listing packs/shards!)
+	start := 0
+	if pt := r.URL.Query().Get("pageToken"); pt != "" {
+		start, _ = strconv.Atoi(pt)
+	}
+	pageLim := 2
+	end := min(start+pageLim, len(matched))
+	var nextPT string
+	if end < len(matched) {
+		nextPT = strconv.Itoa(end)
+	}
+
+	files := make([]map[string]any, 0, end-start)
+	for _, it := range matched[start:end] {
+		files = append(files, map[string]any{
+			"id":           it.ID,
+			"name":         it.Name,
+			"size":         strconv.Itoa(len(it.Data)),
+			"modifiedTime": it.ModTime.Format(time.RFC3339),
+		})
+	}
+	_ = json.NewEncoder(w).Encode(map[string]any{
+		"nextPageToken": nextPT,
+		"files":         files,
+	})
+}
+
+func (f *fakeDriveServer) handleMultipart(w http.ResponseWriter, r *http.Request) {
+	_, params, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	mr := multipart.NewReader(r.Body, params["boundary"])
+	p1, err := mr.NextPart()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	var meta struct {
+		Name    string   `json:"name"`
+		Parents []string `json:"parents"`
+	}
+	_ = json.NewDecoder(p1).Decode(&meta)
+	p2, err := mr.NextPart()
+	if err != nil {
+		http.Error(w, err.Error(), http.StatusBadRequest)
+		return
+	}
+	data, _ := io.ReadAll(p2)
+
+	f.mu.Lock()
+	id := f.allocIDLocked("file")
+	pid := ""
+	if len(meta.Parents) > 0 {
+		pid = meta.Parents[0]
+	}
+	f.items[id] = &fakeDriveItem{ID: id, Name: meta.Name, ParentID: pid, Data: data, ModTime: time.Now().UTC()}
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "size": strconv.Itoa(len(data))})
+}
+
+func (f *fakeDriveServer) handleResumableInit(w http.ResponseWriter, r *http.Request) {
+	var meta struct {
+		Name    string   `json:"name"`
+		Parents []string `json:"parents"`
+	}
+	_ = json.NewDecoder(r.Body).Decode(&meta)
+	total, _ := strconv.Atoi(r.Header.Get("X-Upload-Content-Length"))
+	f.mu.Lock()
+	sid := f.allocIDLocked("sess")
+	pid := ""
+	if len(meta.Parents) > 0 {
+		pid = meta.Parents[0]
+	}
+	f.sessions[sid] = &fakeResumableSession{ParentID: pid, Name: meta.Name, Total: total, Buf: make([]byte, total)}
+	f.mu.Unlock()
+	w.Header().Set("Location", f.srv.URL+"/upload/session/"+sid)
+	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeDriveServer) handleResumablePut(w http.ResponseWriter, r *http.Request) {
+	sid := strings.TrimPrefix(r.URL.Path, "/upload/session/")
+	cr := strings.TrimPrefix(r.Header.Get("Content-Range"), "bytes ")
+	rangePart, _, _ := strings.Cut(cr, "/")
+	sStr, eStr, _ := strings.Cut(rangePart, "-")
+	start, _ := strconv.Atoi(sStr)
+	end, _ := strconv.Atoi(eStr)
+	chunk, _ := io.ReadAll(r.Body)
+
+	f.mu.Lock()
+	sess, ok := f.sessions[sid]
+	if !ok {
+		f.mu.Unlock()
+		http.Error(w, "session not found", http.StatusNotFound)
+		return
+	}
+	copy(sess.Buf[start:end+1], chunk)
+	if end+1 < sess.Total {
+		f.mu.Unlock()
+		w.WriteHeader(http.StatusPermanentRedirect) // 308 Resume Incomplete
+		return
+	}
+	id := f.allocIDLocked("resfile")
+	f.items[id] = &fakeDriveItem{ID: id, Name: sess.Name, ParentID: sess.ParentID, Data: sess.Buf, ModTime: time.Now().UTC()}
+	delete(f.sessions, sid)
+	f.mu.Unlock()
+	_ = json.NewEncoder(w).Encode(map[string]any{"id": id, "size": strconv.Itoa(sess.Total)})
+}
+
+func (f *fakeDriveServer) handleDownload(w http.ResponseWriter, r *http.Request, id string) {
+	f.mu.Lock()
+	it, ok := f.items[id]
+	f.mu.Unlock()
+	if !ok || it.Trashed {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	out := it.Data
+	if rng := r.Header.Get("Range"); strings.HasPrefix(rng, "bytes=") {
+		sStr, eStr, _ := strings.Cut(strings.TrimPrefix(rng, "bytes="), "-")
+		start, _ := strconv.Atoi(sStr)
+		end, _ := strconv.Atoi(eStr)
+		if end >= len(out) {
+			end = len(out) - 1
+		}
+		out = out[start : end+1]
+		w.WriteHeader(http.StatusPartialContent)
+	}
+	if f.shortReadN.Add(-1) >= 0 && len(out) > 4 {
+		// Simulate truncated TCP stream (short read) to verify GetRange retry!
+		_, _ = w.Write(out[:len(out)/2])
+		return
+	}
+	_, _ = w.Write(out)
+}
+
+func (f *fakeDriveServer) handleTrash(w http.ResponseWriter, r *http.Request, id string) {
+	f.mu.Lock()
+	it, ok := f.items[id]
+	if ok {
+		it.Trashed = true
+	}
+	f.mu.Unlock()
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusOK)
+}
+
+func (f *fakeDriveServer) handleDelete(w http.ResponseWriter, r *http.Request, id string) {
+	f.mu.Lock()
+	_, ok := f.items[id]
+	delete(f.items, id)
+	f.mu.Unlock()
+	if !ok {
+		http.Error(w, "not found", http.StatusNotFound)
+		return
+	}
+	w.WriteHeader(http.StatusNoContent)
+}
+
+func newTestGDrive(t *testing.T, f *fakeDriveServer, expiredTok bool) *GDrive {
+	t.Helper()
+	tok := oauth2.Token{
+		AccessToken:  "tok_initial",
+		RefreshToken: "refresh_xyz",
+		Expiry:       time.Now().Add(time.Hour),
+	}
+	if expiredTok {
+		tok.AccessToken = "tok_expired"
+		tok.Expiry = time.Now().Add(-time.Minute)
+	}
+	oauthCfg := &oauth2.Config{
+		ClientID:     "cid",
+		ClientSecret: "csec",
+		Endpoint:     oauth2.Endpoint{TokenURL: f.srv.URL + "/oauth/token"},
+	}
+	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, f.srv.Client())
+	g := &GDrive{
+		httpCli:        f.srv.Client(),
+		ts:             oauthCfg.TokenSource(tsCtx, &tok),
+		limiter:        rate.NewLimiter(rate.Limit(1000), 100),
+		filesAPI:       f.srv.URL + "/files",
+		uploadAPI:      f.srv.URL + "/upload/files",
+		multipartLimit: 4096, // small threshold so tests cover BOTH multipart & multi-chunk resumable!
+		resumableChunk: 2048,
+		backoffBase:    2 * time.Millisecond,
+		folders:        make(map[string]string),
+	}
+	ctx := context.Background()
+	var err error
+	g.rootID, err = g.ensurePath(ctx, "root", []string{"jfs-bench", "hollow-unit"})
+	if err != nil {
+		t.Fatalf("ensurePath: %v", err)
+	}
+	g.packsID, err = g.ensureFolder(ctx, g.rootID, "packs")
+	if err != nil {
+		t.Fatalf("ensure packs: %v", err)
+	}
+	g.metaID, err = g.ensureFolder(ctx, g.rootID, "meta")
+	if err != nil {
+		t.Fatalf("ensure meta: %v", err)
+	}
+	return g
+}
+
+func TestLoadRcloneGDriveConfig(t *testing.T) {
+	p := filepath.Join(t.TempDir(), "rclone.conf")
+	conf := `
+# comment
+[other]
+type = s3
+
+[gdrive]
+type = drive
+client_id = my-cid
+client_secret = my-secret
+token = {"access_token":"abc","refresh_token":"def","token_type":"Bearer"}
+`
+	if err := os.WriteFile(p, []byte(conf), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	cfg, err := LoadRcloneGDriveConfig(p, "gdrive", "bench/v1")
+	if err != nil {
+		t.Fatalf("LoadRcloneGDriveConfig: %v", err)
+	}
+	if cfg.ClientID != "my-cid" || cfg.ClientSecret != "my-secret" || cfg.Token.RefreshToken != "def" || cfg.VaultFolder != "bench/v1" {
+		t.Fatalf("unexpected parsed config: %+v", cfg)
+	}
+	if _, err := LoadRcloneGDriveConfig(p, "missing_section", ""); err == nil {
+		t.Fatal("expected error for missing section")
+	}
+}
+
+func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T) {
+	ctx := context.Background()
+	fake := newFakeDriveServer(t)
+
+	// Start with an EXPIRED token to verify automatic OAuth2 refresh!
+	g := newTestGDrive(t, fake, true)
+	if fake.oauthRefresh.Load() != 1 {
+		t.Fatalf("expected 1 automatic OAuth refresh on expired token, got %d", fake.oauthRefresh.Load())
+	}
+
+	// 1. Multipart PutPack (<= 4096 B) + injected 429 & 503 & 403-userRateLimitExceeded retries!
+	fake.mu.Lock()
+	fake.injectStatus = []int{429, 503, 403}
+	fake.mu.Unlock()
+	smallData := bytes.Repeat([]byte("M"), 2000)
+	id1, err := g.PutPack(ctx, "p_aaaa01", smallData)
+	if err != nil {
+		t.Fatalf("PutPack multipart with retries: %v", err)
+	}
+	if g.Stats().Retries.Load() < 3 {
+		t.Errorf("expected >=3 retries recorded, got %d", g.Stats().Retries.Load())
+	}
+
+	// 2. Multi-chunk Resumable PutPack (> 4096 B with 2048 B chunks -> 3 chunks, two 308s + 200!)
+	bigData := bytes.Repeat([]byte("R1234567"), 700) // 5600 bytes -> 3 chunks!
+	id2, err := g.PutPack(ctx, "p_bbbb02", bigData)
+	if err != nil {
+		t.Fatalf("PutPack resumable 308: %v", err)
+	}
+	// Upload 2 more packs in different shards so ListPacks exercises multi-page pagination (pageSize=2)!
+	id3, err := g.PutPack(ctx, "p_cccc03", []byte("pack3"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	id4, err := g.PutPack(ctx, "p_dddd04", []byte("pack4"))
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 3. GetRange full + partial + short-read recovery retry!
+	fake.shortReadN.Store(1)
+	gotPart, err := g.GetRange(ctx, id2, 100, 512)
+	if err != nil || !bytes.Equal(gotPart, bigData[100:612]) {
+		t.Fatalf("GetRange partial with short-read retry failed: err=%v len=%d", err, len(gotPart))
+	}
+	gotFull, err := g.GetRange(ctx, id1, 0, -1)
+	if err != nil || !bytes.Equal(gotFull, smallData) {
+		t.Fatalf("GetRange full failed: err=%v len=%d", err, len(gotFull))
+	}
+
+	// 4. Non-retryable 404 MUST fail fast without burning retries!
+	r0 := g.Stats().Retries.Load()
+	if _, err := g.GetRange(ctx, "nonexistent_id", 0, 16); err == nil {
+		t.Fatal("expected 404 error on nonexistent_id")
+	}
+	if g.Stats().Retries.Load() != r0 {
+		t.Errorf("404 should not retry, retries jumped %d -> %d", r0, g.Stats().Retries.Load())
+	}
+
+	// 5. Paginated ListPacks must return all 4 packs across 4 shards!
+	packs, err := g.ListPacks(ctx)
+	if err != nil || len(packs) != 4 {
+		t.Fatalf("ListPacks expected 4 packs across paginated shards, got %d err=%v", len(packs), err)
+	}
+
+	// 6. PutSnapshot + ListSnapshots
+	snapData := []byte("encrypted-sqlite-snapshot")
+	if _, err := g.PutSnapshot(ctx, "meta_2026.snap", bytes.NewReader(snapData), int64(len(snapData))); err != nil {
+		t.Fatalf("PutSnapshot: %v", err)
+	}
+	snaps, err := g.ListSnapshots(ctx)
+	if err != nil || len(snaps) != 1 || snaps[0].Name != "meta_2026.snap" {
+		t.Fatalf("ListSnapshots unexpected: %+v err=%v", snaps, err)
+	}
+
+	// 7. Trash & Delete
+	if err := g.Trash(ctx, id3); err != nil {
+		t.Fatalf("Trash: %v", err)
+	}
+	if err := g.Delete(ctx, id4); err != nil {
+		t.Fatalf("Delete: %v", err)
+	}
+	packsAfter, err := g.ListPacks(ctx)
+	if err != nil || len(packsAfter) != 2 {
+		t.Fatalf("ListPacks after Trash+Delete expected 2, got %d err=%v", len(packsAfter), err)
+	}
+}

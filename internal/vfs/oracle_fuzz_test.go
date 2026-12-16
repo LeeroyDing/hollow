@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"math/rand"
+	"os"
 	"path"
 	"path/filepath"
 	"sort"
@@ -320,50 +321,13 @@ func verifyAllInvariants(t *testing.T, ctx context.Context, e *oracleEnv, o *mem
 		}
 	}
 
-	// INV-2: SQLite & Cloud Referential Integrity + Staging Leak Check
-	if err := e.meta.IntegrityCheck(); err != nil {
-		t.Fatalf("[step=%d after=%s] INV-2 SQLite IntegrityCheck failed: %v", step, lastOp, err)
-	}
-	remotePacks, err := e.backend.ListPacks(ctx)
-	if err != nil {
-		t.Fatalf("[step=%d after=%s] INV-2 backend.ListPacks: %v", step, lastOp, err)
-	}
-	remoteByID := make(map[string]int64, len(remotePacks))
-	for _, rp := range remotePacks {
-		remoteByID[rp.RemoteID] = rp.Size
-	}
-	gcInfos, err := e.meta.AnalyzeGC()
-	if err != nil {
-		t.Fatalf("[step=%d after=%s] INV-2 AnalyzeGC: %v", step, lastOp, err)
-	}
-	for _, pi := range gcInfos {
-		rsz, ok := remoteByID[pi.Pack.RemoteID]
-		if !ok {
-			t.Fatalf("[step=%d after=%s] INV-2 DANGLING PACK in SQLite missing on cloud: pack=%s remote=%s",
-				step, lastOp, pi.Pack.PackID, pi.Pack.RemoteID)
-		}
-		if rsz < pi.Pack.Size {
-			t.Fatalf("[step=%d after=%s] INV-2 TRUNCATED CLOUD PACK %s: cloud=%d meta=%d",
-				step, lastOp, pi.Pack.PackID, rsz, pi.Pack.Size)
-		}
-	}
-	if expectCleanStaging && len(o.handles) == 0 {
-		if sb := dirBytes(e.cache.StagingDir()); sb != 0 {
-			t.Fatalf("[step=%d after=%s] INV-2 LEAKED STAGING BYTES after FlushAll: %d bytes", step, lastOp, sb)
-		}
-		if st, err := e.meta.Stats(); err == nil && st.DirtyFiles != 0 {
-			t.Fatalf("[step=%d after=%s] INV-2 DIRTY FILES REMAIN after FlushAll: %d", step, lastOp, st.DirtyFiles)
-		}
-	}
-
-	// INV-3: Strict Cache Resource Bounds (allow tiny slack <= 1 blob for an oversized single item)
-	cs := e.cache.Stats()
-	if cs.SSDBytes > e.ssdCap+e.chunkCap {
-		t.Fatalf("[step=%d after=%s] INV-3 SSD CAP BREACH: SSDBytes=%d > cap=%d", step, lastOp, cs.SSDBytes, e.ssdCap)
-	}
-	if cs.RAMBytes > e.ramCap+e.chunkCap {
-		t.Fatalf("[step=%d after=%s] INV-3 RAM CAP BREACH: RAMBytes=%d > cap=%d", step, lastOp, cs.RAMBytes, e.ramCap)
-	}
+	// INV-2 & INV-3 via shared single-source-of-truth harness invariant checker!
+	assertGlobalInvariants(t, ctx, e.meta, e.cache, e.backend, fmt.Sprintf("step=%d after=%s", step, lastOp), invariantOpts{
+		ExpectCleanStaging: expectCleanStaging && len(o.handles) == 0,
+		SSDCap:             e.ssdCap,
+		RAMCap:             e.ramCap,
+		CapSlack:           e.chunkCap,
+	})
 }
 
 const (
@@ -387,6 +351,7 @@ const (
 	opSnapOp
 	opRunGC
 	opRestart
+	opOffloadRestore
 	numOracleOps
 )
 
@@ -394,7 +359,7 @@ var oracleOpNames = [numOracleOps]string{
 	"Create", "OpenWrite", "HandleWrite", "HandleRead", "HandleTruncate",
 	"HandleFlush", "HandleClose", "FSWriteAt", "FSReadAt", "FSTruncate",
 	"Unlink", "Rename", "Mkdir", "Rmdir", "FlushAll",
-	"Evict", "PinUnpin", "SnapOp", "RunGC", "Restart",
+	"Evict", "PinUnpin", "SnapOp", "RunGC", "Restart", "OffloadRestore",
 }
 
 func TestOracle01_SequentialStateMachineFuzz(t *testing.T) {
@@ -445,9 +410,23 @@ func TestOracle01_SequentialStateMachineFuzz(t *testing.T) {
 		return b
 	}
 
-	// Execute 3,500 random steps across ALL 20 operations + a quick transition-pair completion pass
-	// so we measure BOTH natural fuzz discovery AND 100% transition-pair coverage!
-	const totalSteps = 3500
+	// Track active local offloads for opOffloadRestore!
+	offloadMnt := filepath.Join(t.TempDir(), "off_mnt")
+	_ = os.MkdirAll(offloadMnt, 0o755)
+	offloadBase := filepath.Join(t.TempDir(), "off_src")
+	_ = os.MkdirAll(offloadBase, 0o755)
+	type activeOffload struct {
+		origPath string
+		vaultRel string // without leading slash
+	}
+	var activeOffloads []activeOffload
+	offSeq := 0
+
+	// Full Tier-1 gate runs 3,800 steps across all 21 operations (441 pairs); Tier-0 (-short) runs 400 steps (~2s).
+	totalSteps := 3800
+	if testing.Short() {
+		totalSteps = 400
+	}
 	for step := 0; step < totalSteps; step++ {
 		var op int
 		// Keep open handles & file count healthy while still exercising every single op freely
@@ -804,6 +783,16 @@ func TestOracle01_SequentialStateMachineFuzz(t *testing.T) {
 				if d == "" {
 					continue
 				}
+				isActiveOffload := false
+				for _, ao := range activeOffloads {
+					if d == ao.vaultRel {
+						isActiveOffload = true
+						break
+					}
+				}
+				if isActiveOffload {
+					continue
+				}
 				prefix := d + "/"
 				hasChild := false
 				for p := range o.paths {
@@ -950,6 +939,72 @@ func TestOracle01_SequentialStateMachineFuzz(t *testing.T) {
 			e.restart(t)
 			verifyAllInvariants(t, ctx, e, o, step, "Restart", false)
 			executed = true
+
+		case opOffloadRestore:
+			if len(activeOffloads) > 0 && rng.Intn(2) == 0 && len(o.handles) == 0 {
+				// Restore an offloaded directory back to local disk and verify 100% byte-for-byte vs Oracle!
+				ao := activeOffloads[0]
+				activeOffloads = activeOffloads[1:]
+				if _, _, err := e.fs.RestoreLocalDir(ctx, ao.origPath); err != nil {
+					t.Fatalf("[seed=%d step=%d] RestoreLocalDir(%s): %v", seed, step, ao.origPath, err)
+				}
+				prefix := ao.vaultRel + "/"
+				for rel, in := range o.paths {
+					if strings.HasPrefix(rel, prefix) {
+						sub := strings.TrimPrefix(rel, prefix)
+						diskBytes, rerr := os.ReadFile(filepath.Join(ao.origPath, sub))
+						if rerr != nil || !bytes.Equal(diskBytes, in.data) {
+							t.Fatalf("[seed=%d step=%d] Restored %s mismatch: err=%v len=%d/%d",
+								seed, step, sub, rerr, len(diskBytes), len(in.data))
+						}
+						delete(o.paths, rel)
+						delete(o.pins, rel)
+						o.gcUnlinkedInode(in.id)
+					}
+				}
+				for d := range o.dirs {
+					if d == ao.vaultRel || strings.HasPrefix(d, prefix) {
+						delete(o.dirs, d)
+					}
+				}
+				executed = true
+				break
+			}
+			if len(activeOffloads) >= 2 || len(o.paths) >= 35 {
+				break
+			}
+			offSeq++
+			name := fmt.Sprintf("off_%03d", offSeq)
+			srcDir := filepath.Join(offloadBase, name)
+			_ = os.MkdirAll(srcDir, 0o755)
+			nFiles := rng.Intn(3) + 1
+			localFiles := make(map[string][]byte, nFiles)
+			for k := 0; k < nFiles; k++ {
+				fn := fmt.Sprintf("item_%d.dat", k)
+				raw := makePayload((rng.Intn(8) + 1) * 4096)
+				_ = os.WriteFile(filepath.Join(srcDir, fn), raw, 0o644)
+				localFiles[fn] = raw
+			}
+			vaultRel := "offloads/" + name
+			if _, err := e.fs.OffloadLocalDirWithOptions(OffloadOptions{
+				SrcDir:           srcDir,
+				MountPoint:       offloadMnt,
+				VaultRelPath:     "/" + vaultRel,
+				Policy:           "upload",
+				EvictAfterUpload: rng.Intn(2) == 0,
+			}); err != nil {
+				t.Fatalf("[seed=%d step=%d] OffloadLocalDirWithOptions(%s): %v", seed, step, name, err)
+			}
+			o.dirs["offloads"] = true
+			o.dirs[vaultRel] = true
+			for fn, raw := range localFiles {
+				in := &oracleInode{id: o.nextID, data: raw}
+				o.nextID++
+				o.paths[vaultRel+"/"+fn] = in
+				o.inodes[in.id] = in
+			}
+			activeOffloads = append(activeOffloads, activeOffload{origPath: srcDir, vaultRel: vaultRel})
+			executed = true
 		}
 
 		if executed {
@@ -1003,7 +1058,7 @@ func TestOracle01_SequentialStateMachineFuzz(t *testing.T) {
 	t.Logf("[ORACLE-01 SEQUENTIAL FUZZ] seed=%d executed=%d/%d ops | TransitionPairs=%d/%d (%.1f%%) | finalFiles=%d dirs=%d snaps=%d | missingSample=%v",
 		seed, executedTotal, totalSteps, coveredPairs, totalPairs, covPct, len(o.paths), len(o.dirs), len(o.snaps), missingSample)
 
-	if covPct < 85.0 {
+	if !testing.Short() && covPct < 85.0 {
 		t.Errorf("[ORACLE-01 FAIL] Transition-pair coverage too low: %.1f%% (%d/%d)", covPct, coveredPairs, totalPairs)
 	}
 }
@@ -1036,7 +1091,11 @@ func TestOracle02_ConcurrentChaosFuzzAndInvariants(t *testing.T) {
 		dirs[i] = d.Ino
 	}
 
-	runCtx, cancel := context.WithTimeout(ctx, 3*time.Second)
+	dur := 3 * time.Second
+	if testing.Short() {
+		dur = 400 * time.Millisecond
+	}
+	runCtx, cancel := context.WithTimeout(ctx, dur)
 	defer cancel()
 
 	var totalOps atomic.Int64
@@ -1176,13 +1235,13 @@ func TestOracle02_ConcurrentChaosFuzzAndInvariants(t *testing.T) {
 		t.Fatalf("[ORACLE-02 FAIL] Post-chaos FlushAll failed/hung: %v", err)
 	}
 
-	// Verify ALL Global Invariants post-chaos AND after full cold restart!
-	if err := e.meta.IntegrityCheck(); err != nil {
-		t.Fatalf("[ORACLE-02 FAIL] SQLite IntegrityCheck failed: %v", err)
-	}
-	if sb := dirBytes(e.cache.StagingDir()); sb != 0 {
-		t.Fatalf("[ORACLE-02 FAIL] Leaked staging bytes post-chaos: %d", sb)
-	}
+	// Verify ALL Global Invariants via unified harness checker!
+	assertGlobalInvariants(t, ctx, e.meta, e.cache, e.backend, "ORACLE-02", invariantOpts{
+		ExpectCleanStaging: true,
+		SSDCap:             e.ssdCap,
+		RAMCap:             e.ramCap,
+		CapSlack:           e.chunkCap,
+	})
 	_, _, _ = e.fs.Evict("/")
 
 	// Walk every surviving file, record SHA-256, then restart cold and verify 100% identical readback!

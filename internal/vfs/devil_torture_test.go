@@ -209,6 +209,7 @@ func newDevilEnv(t *testing.T, ssdCap, ramCap, packSize, chunkSize int64, getRTT
 
 // D1: Tiny Cache (8 MiB SSD / 4 MiB RAM) vs Oversized Pack (16 MiB = 4x RAM, 2x SSD) Sequential Stream!
 func TestDevil01_OversizedPackStreamTinyRAM(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D1")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 16<<20, 4<<20, 0, 0, 0)
 
@@ -261,6 +262,7 @@ func TestDevil01_OversizedPackStreamTinyRAM(t *testing.T) {
 
 // D2: Tiny Cache (8 MiB SSD / 4 MiB RAM) vs Oversized Small-File Pack (12 MiB = 120 x 100 KiB files = 3x RAM!)
 func TestDevil02_OversizedSmallPackScanTinyRAM(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D2")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 16<<20, 4<<20, 0, 0, 0)
 
@@ -315,6 +317,7 @@ func TestDevil02_OversizedSmallPackScanTinyRAM(t *testing.T) {
 
 // D3: Massive Over-Capacity Write Storm (40 MiB = 5x cache budget!) against realistic 4 MiB/s throttled cloud upload!
 func TestDevil03_OverCapWriteStormSlowCloud(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D3")
 	ctx := context.Background()
 	// 8 MiB cache budget, 4 MiB/s upload speed (realistic Google Drive!)
 	env := newDevilEnv(t, 8<<20, 4<<20, 8<<20, 2<<20, 10*time.Millisecond, 50*time.Millisecond, 12<<20)
@@ -419,6 +422,7 @@ func TestDevil03_OverCapWriteStormSlowCloud(t *testing.T) {
 
 // D4: Single Giant File (48 MiB = 6x SSD, 12x RAM) -> cold stream -> 40 random 64 KiB seeks -> 4 KiB middle overwrite (CoW)!
 func TestDevil04_SingleGiantFileOverCapReadWriteCoW(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D4")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 8<<20, 2<<20, 0, 0, 0)
 
@@ -498,6 +502,7 @@ func TestDevil04_SingleGiantFileOverCapReadWriteCoW(t *testing.T) {
 
 // D5: 16-Way Concurrent Over-Capacity Chaos (Mixed Read+Write+Seek+Delete+Rename+GC on 8 MiB SSD / 6 MiB RAM!)
 func TestDevil05_16WayConcurrentOverCapChaos(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D5")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 6<<20, 8<<20, 2<<20, 2*time.Millisecond, 5*time.Millisecond, 0)
 	env.fs.Start(ctx)
@@ -672,6 +677,7 @@ func TestDevil05_16WayConcurrentOverCapChaos(t *testing.T) {
 
 // D6: Pinned Files Exceed Cache Cap (10 MiB pinned inside 6 MiB SSD cache!) + 24 MiB unpinned pressure!
 func TestDevil06_PinnedExceedsCacheCap(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D6")
 	ctx := context.Background()
 	env := newDevilEnv(t, 6<<20, 4<<20, 8<<20, 2<<20, 0, 0, 0)
 
@@ -739,6 +745,7 @@ func TestDevil06_PinnedExceedsCacheCap(t *testing.T) {
 
 // D7: Real VFS Working-Set Phase Shift (Project A: 300x16KiB=4.8MiB x30 -> Project B: 20x256KiB=5.0MiB x15 on 8MiB SSD!)
 func TestDevil07_RealVFSPhaseShiftImmortality(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D7")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 2<<20, 4<<20, 2<<20, 0, 0, 0)
 
@@ -809,6 +816,7 @@ func TestDevil07_RealVFSPhaseShiftImmortality(t *testing.T) {
 
 // D8: 32-Goroutine Thundering Herd (Singleflight Coalescing) + Simultaneous Same-Inode Read/Write/Truncate/Unlink!
 func TestDevil08_ThunderingHerdAndSameInodeRace(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D8")
 	ctx := context.Background()
 	env := newDevilEnv(t, 16<<20, 8<<20, 8<<20, 4<<20, 80*time.Millisecond, 0, 0)
 
@@ -888,6 +896,7 @@ func TestDevil08_ThunderingHerdAndSameInodeRace(t *testing.T) {
 
 // D9: Sustained Low-Disk Floor (minFreeBytes > actual free disk) emergency trim while pinned files stay safe!
 func TestDevil09_LowDiskFloorEmergencyTrim(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D9")
 	ctx := context.Background()
 	env := newDevilEnv(t, 16<<20, 4<<20, 8<<20, 2<<20, 0, 0, 0)
 
@@ -941,6 +950,7 @@ func TestDevil09_LowDiskFloorEmergencyTrim(t *testing.T) {
 
 // D10: Rapid Restart / Crash Debris Cleanup + Live Concurrent GC Repack Under Active Readers!
 func TestDevil10_CrashRestartAndConcurrentGCRepack(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D10")
 	ctx := context.Background()
 	dir := t.TempDir()
 	dbPath := filepath.Join(dir, "meta.db")
@@ -1066,6 +1076,7 @@ func TestDevil10_CrashRestartAndConcurrentGCRepack(t *testing.T) {
 
 // D11: Network Fault Injection (503 Put failures, 429 Get failures, Canceled Contexts) -> zero data loss, zero cache poisoning!
 func TestDevil11_NetworkFaultsAndRecovery(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D11")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 2<<20, 1<<20, 5*time.Millisecond, 5*time.Millisecond, 0)
 
@@ -1134,6 +1145,7 @@ func TestDevil11_NetworkFaultsAndRecovery(t *testing.T) {
 
 // D12: Giant 10,000-File Single Directory + 16-Goroutine Concurrent Metadata Storm (SQLite WAL lock pressure!)
 func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D12")
 	ctx := context.Background()
 	env := newDevilEnv(t, 16<<20, 4<<20, 8<<20, 2<<20, 0, 0, 0)
 
@@ -1240,6 +1252,7 @@ func TestDevil12_GiantDir10kAndMetadataStorm(t *testing.T) {
 
 // D13: Zero-Byte, Exact Frame/Chunk Boundaries, Sparse Giant Holes, Truncate Shrink/Expand, and Concurrent Append-Log Storm!
 func TestDevil13_SparseHolesBoundaryAndAppendStorm(t *testing.T) {
+	skipInShort(t, "Tier-1 Devil Torture D13")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 4<<20, 2<<20, 0, 0, 0)
 	env.fs.Start(ctx)

@@ -239,6 +239,7 @@ func TestWeird_AIBatchOffloadDedupAndGitignoreSafety(t *testing.T) {
 // delete, overwrite via WriteHandle, truncate-to-0, grow small->large (>ChunkSize), rename, add new files,
 // and hold an open WriteHandle throughout active uploads.
 func TestWeird_ChaoticMidUploadMutations(t *testing.T) {
+	skipInShort(t, "Tier-1 Weird Scenarios")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -601,6 +602,7 @@ func TestWeird_CancelWithoutRestoreDoesNotBlockOtherFlush(t *testing.T) {
 
 // Scenario 5: Two-tier quiescence prevents intermittent 1 KB writes from shattering into tiny packs.
 func TestWeird_TwoTierQuiescencePrevents1KBPackStorm(t *testing.T) {
+	skipInShort(t, "Tier-1 Weird Scenarios")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -645,6 +647,7 @@ func TestWeird_TwoTierQuiescencePrevents1KBPackStorm(t *testing.T) {
 // Scenario 6: 50 separate 100%-live tiny packs -> GC Small-Pack Compaction merges them into 1 pack,
 // drastically reducing cold-read HTTP GETs, stays idempotent on 2nd run, and recovers cleanly on blank machine.
 func TestWeird_Tiny1KBPackCompactionAndColdReadSpeedup(t *testing.T) {
+	skipInShort(t, "Tier-1 Weird Scenarios")
 	ctx := context.Background()
 	pcfg := pack.DefaultConfig()
 	pcfg.Quiescence = 0
@@ -856,6 +859,7 @@ func TestWeird_DoubleOffloadAndSameBasenameCollision(t *testing.T) {
 
 // Scenario 9: Multi-goroutine chaos (concurrent writes, cold reads, deletes, snapshots, AND tiny+sparse GC) under -race!
 func TestWeird_ConcurrentReadWriteDeleteAndTinyGCChaos(t *testing.T) {
+	skipInShort(t, "Tier-1 Weird Scenarios")
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 
@@ -1208,4 +1212,170 @@ func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
 	}
 	t.Logf("FULL-STACK S3-GDSF PASS: 16 MiB movie stream SSD writes=%.2f MiB, post-scan GETs=0, post-restart GETs=0, cache=%+v",
 		float64(ssdWrDuringStream)/(1<<20), c2.Stats())
+}
+
+// Scenario 12 (Tier-0 regression from Oracle01 step 3154):
+// If a file is moved (`Rename`) OUT of an offloaded directory while its offload job is still
+// running, restoring or canceling the offload directory MUST NOT poison that moved file in
+// canceledInos (which would otherwise permanently blackhole it from FlushAll and leak staging).
+func TestWeird_OffloadRenameOutThenRestoreDoesNotPoisonUpload(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	work := t.TempDir()
+	mnt := filepath.Join(work, "mnt")
+	src := filepath.Join(work, "proj_move")
+	_ = os.MkdirAll(mnt, 0o755)
+	_ = os.MkdirAll(src, 0o755)
+
+	movedPayload, _ := crypto.RandomBytes(320 * 1024)
+	stayPayload, _ := crypto.RandomBytes(16 * 1024)
+	_ = os.WriteFile(filepath.Join(src, "move_me.bin"), movedPayload, 0o644)
+	_ = os.WriteFile(filepath.Join(src, "stay.bin"), stayPayload, 0o644)
+
+	if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           src,
+		MountPoint:       mnt,
+		VaultRelPath:     "/offloads/proj_move",
+		Policy:           PolicyUpload,
+		EvictAfterUpload: true,
+	}); err != nil {
+		t.Fatalf("OffloadLocalDirWithOptions: %v", err)
+	}
+
+	offDir, err := fs.LookupPath("/offloads/proj_move")
+	if err != nil {
+		t.Fatal(err)
+	}
+	keepDir, err := fs.Mkdir(1, "kept", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Move move_me.bin OUT of the offloaded subtree before RestoreLocalDir runs.
+	if err := fs.Rename(offDir.Ino, "move_me.bin", keepDir.Ino, "rescued.bin"); err != nil {
+		t.Fatalf("Rename out of offload: %v", err)
+	}
+
+	// Restore the offloaded directory (cancels its running job + deletes offload subtree).
+	restoredFiles, _, err := fs.RestoreLocalDir(ctx, src)
+	if err != nil {
+		t.Fatalf("RestoreLocalDir: %v", err)
+	}
+	if restoredFiles != 1 {
+		t.Fatalf("expected 1 remaining file restored (stay.bin), got %d", restoredFiles)
+	}
+	gotStay, err := os.ReadFile(filepath.Join(src, "stay.bin"))
+	if err != nil || !bytes.Equal(gotStay, stayPayload) {
+		t.Fatalf("restored stay.bin mismatch: err=%v len=%d", err, len(gotStay))
+	}
+
+	// FlushAll MUST upload rescued.bin cleanly and leave 0 bytes in staging!
+	fctx, cancel := context.WithTimeout(ctx, 5*time.Second)
+	defer cancel()
+	if err := fs.FlushAll(fctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	rescued, err := fs.LookupPath("/kept/rescued.bin")
+	if err != nil {
+		t.Fatalf("LookupPath(/kept/rescued.bin): %v", err)
+	}
+	if rescued.State == meta.StateLocalDirty {
+		t.Fatalf("rescued.bin was poisoned in canceledInos and NEVER uploaded! node=%+v", rescued)
+	}
+	if sb := dirBytes(fs.Cache().StagingDir()); sb != 0 {
+		t.Fatalf("staging leaked %d bytes after FlushAll", sb)
+	}
+	// Evict and verify cloud cold read of rescued.bin is 100% bit-exact!
+	_, _, _ = fs.Evict("/")
+	gotMoved, err := readAllVFS(ctx, fs, rescued.Ino, rescued.Size, 64*1024)
+	if err != nil || !bytes.Equal(gotMoved, movedPayload) {
+		t.Fatalf("cold cloud read of rescued.bin mismatch: err=%v len=%d/%d", err, len(gotMoved), len(movedPayload))
+	}
+}
+
+// Scenario 13 (Tier-0 regression from Oracle02 concurrent chaos):
+// Concurrent Evict("/") and Pin(hydrate=true) MUST use atomic CompareAndSetState so they can NEVER
+// clobber a concurrent writer's StateLocalDirty transition (silent data loss + staging leak).
+func TestWeird_EvictAndPinNeverClobberConcurrentDirtyWrite(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 10*time.Millisecond)
+
+	// Seed 20 clean cached files so Evict and Pin(hydrate=true) iterate over a real subtree.
+	inos := make([]int64, 20)
+	for i := range inos {
+		n, err := fs.CreateFile(1, fmt.Sprintf("cas_%02d.bin", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		inos[i] = n.Ino
+		if _, err := fs.WriteAt(ctx, n.Ino, bytes.Repeat([]byte{byte(i + 1)}, 8192), 0); err != nil {
+			t.Fatal(err)
+		}
+		fs.CloseFile(n.Ino)
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Hammer concurrent Evict("/"), Pin(hydrate=true/false), and WriteAt across all 20 files!
+	want := make([][]byte, len(inos))
+	var wg sync.WaitGroup
+	stop := make(chan struct{})
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _, _ = fs.Evict("/")
+			}
+		}
+	}()
+	go func() {
+		defer wg.Done()
+		for {
+			select {
+			case <-stop:
+				return
+			default:
+				_, _ = fs.Pin(ctx, "/", true, true)
+				_, _ = fs.Pin(ctx, "/", false, false)
+			}
+		}
+	}()
+
+	for round := 0; round < 3; round++ {
+		for i, ino := range inos {
+			payload := bytes.Repeat([]byte{byte(0x40 + round*30 + i)}, 12288)
+			if _, err := fs.WriteAt(ctx, ino, payload, 0); err != nil {
+				t.Fatalf("WriteAt round=%d i=%d: %v", round, i, err)
+			}
+			fs.CloseFile(ino)
+			want[i] = payload
+		}
+	}
+	close(stop)
+	wg.Wait()
+
+	// Unpin all, FlushAll, Evict("/"), and verify 0 leaked staging bytes + 100% bit-exact latest writes!
+	_, _ = fs.Pin(ctx, "/", false, false)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if sb := dirBytes(fs.Cache().StagingDir()); sb != 0 {
+		t.Fatalf("staging leaked %d bytes after Evict/Pin+Write race!", sb)
+	}
+	_, _, _ = fs.Evict("/")
+	for i, ino := range inos {
+		got, err := readAllVFS(ctx, fs, ino, int64(len(want[i])), 8192)
+		if err != nil || !bytes.Equal(got, want[i]) {
+			t.Fatalf("file %d corrupted/lost after Evict/Pin+Write race! err=%v len=%d/%d", i, err, len(got), len(want[i]))
+		}
+	}
 }

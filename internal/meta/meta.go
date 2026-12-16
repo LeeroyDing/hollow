@@ -648,6 +648,18 @@ func (s *Store) SetState(ino int64, state InodeState) error {
 	return err
 }
 
+// CompareAndSetState atomically transitions an inode's state iff its current state equals expected.
+// Prevents concurrent Evict (CachedClean -> CloudOnly) or Pin hydrate (CloudOnly -> CachedClean)
+// from ever clobbering a concurrent writer's StateLocalDirty transition.
+func (s *Store) CompareAndSetState(ino int64, expected InodeState, next InodeState) (bool, error) {
+	res, err := s.wdb.Exec(`UPDATE inodes SET state = ? WHERE ino = ? AND state = ?`, next, ino, expected)
+	if err != nil {
+		return false, err
+	}
+	n, _ := res.RowsAffected()
+	return n > 0, nil
+}
+
 func (s *Store) SetPinned(ino int64, pinned bool) error {
 	p := 0
 	if pinned {

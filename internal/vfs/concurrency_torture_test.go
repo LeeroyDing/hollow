@@ -223,6 +223,7 @@ func TestConcur02_64WayOversizedPackWindowThunderingHerd(t *testing.T) {
 
 // C3: 128-Way Hot Cache Lock Contention & P99 Tail Latency Under Continuous Eviction + Main Aging!
 func TestConcur03_128WayCacheContentionAndTailLatency(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C3")
 	ctx := context.Background()
 	env := newDevilEnv(t, 4<<20, 2<<20, 4<<20, 1<<20, 0, 0, 0)
 
@@ -328,6 +329,7 @@ func TestConcur03_128WayCacheContentionAndTailLatency(t *testing.T) {
 
 // C4: 64 Concurrent Writers Hitting Tight Staging Quota (8 MiB cap, 32 MiB written = 4x cap!) -> Zero Deadlock, Bounded Disk!
 func TestConcur04_64WritersStagingBackpressureStorm(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C4")
 	ctx := context.Background()
 	env := newDevilEnv(t, 4<<20, 4<<20, 4<<20, 2<<20, 5*time.Millisecond, 15*time.Millisecond, 24<<20)
 	env.cache.SetStagingMaxBytes(8 << 20) // tight 8 MiB staging cap!
@@ -441,6 +443,7 @@ func TestConcur04_64WritersStagingBackpressureStorm(t *testing.T) {
 
 // C5: Concurrent Same-Inode OpenWrite/WriteHandle/Close + FS.Truncate + Live Packer Race!
 func TestConcur05_SameInodeWriteHandleTruncateCloseRace(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C5")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 2<<20, 1<<20, 0, 0, 0)
 	env.fs.Start(ctx)
@@ -534,6 +537,7 @@ func TestConcur05_SameInodeWriteHandleTruncateCloseRace(t *testing.T) {
 
 // C6: Concurrent Rename + Unlink Cross-Directory Chaos -> Must NEVER Delete Staging File of a Renamed Living Inode!
 func TestConcur06_RenameUnlinkCrossDirStagingSafety(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C6")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 4<<20, 2<<20, 0, 0, 0)
 
@@ -632,6 +636,7 @@ func TestConcur06_RenameUnlinkCrossDirStagingSafety(t *testing.T) {
 
 // C7: All Control-Plane Operations Firing Simultaneously Alongside 24 Active Readers & Writers!
 func TestConcur07_AllControlOpsSimultaneousStorm(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C7")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 2<<20, 1<<20, 2*time.Millisecond, 2*time.Millisecond, 0)
 	env.fs.Start(ctx)
@@ -860,6 +865,7 @@ func TestConcur08_MultiOffloadParallelDedupAndCancel(t *testing.T) {
 
 // C9: MaxUploads=8 Parallel Packer Saturation With 50% Identical Cross-Dir Dedup Collisions!
 func TestConcur09_MaxUploads8ParallelDedupSaturation(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C9")
 	ctx := context.Background()
 	dir := t.TempDir()
 	m, _ := meta.Open(filepath.Join(dir, "meta.db"))
@@ -930,6 +936,7 @@ func TestConcur09_MaxUploads8ParallelDedupSaturation(t *testing.T) {
 
 // C10: 64 Concurrent Readers/Writers + Random Cancellations + Intermittent 429/503 Cloud Faults!
 func TestConcur10_64WayMixedCancelAndIntermittentFaults(t *testing.T) {
+	skipInShort(t, "Tier-1 High-Concurrency C10")
 	ctx := context.Background()
 	env := newDevilEnv(t, 8<<20, 4<<20, 2<<20, 1<<20, 10*time.Millisecond, 10*time.Millisecond, 0)
 

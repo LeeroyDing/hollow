@@ -90,6 +90,7 @@ type uploadJob struct {
 	dedupedFiles int
 	dedupedBytes int64
 	dedupSeen    map[int64]bool
+	canceledInos []int64
 }
 
 func newJobID() string {
@@ -321,19 +322,18 @@ func (f *FS) CancelJob(ctx context.Context, jobID string, restore bool) (*JobSta
 	now := time.Now()
 	j.state = "canceled"
 	j.finishedAt = &now
-	for _, ino := range j.initialInos {
-		f.canceledInos[ino] = true
-	}
 	rootIno := j.rootIno
 	origPath := j.origPath
 	f.jobsMu.Unlock()
 
-	// Also mark any newly added dirty files inside the subtree as skipped.
+	// Cancel ONLY files currently residing in the job's subtree (never stale initialInos
+	// that were already unlinked or renamed out into another directory in the vault!).
 	if nodes, err := f.meta.ListSubtreeInodes(rootIno); err == nil {
 		f.jobsMu.Lock()
 		for _, n := range nodes {
-			if n.Kind == meta.KindFile && n.State == meta.StateLocalDirty {
+			if n.Kind == meta.KindFile {
 				f.canceledInos[n.Ino] = true
+				j.canceledInos = append(j.canceledInos, n.Ino)
 			}
 		}
 		f.jobsMu.Unlock()
@@ -348,36 +348,50 @@ func (f *FS) CancelJob(ctx context.Context, jobID string, restore bool) (*JobSta
 	return &st, nil
 }
 
-func (f *FS) cancelJobsForOrigPath(origPath string) {
+func (f *FS) cancelJobsForOrigPath(origPath string, offloadRootIno int64) []int64 {
 	f.jobsMu.Lock()
-	var rootInos []int64
+	rootSet := map[int64]bool{}
+	if offloadRootIno > 0 {
+		rootSet[offloadRootIno] = true
+	}
+	var canceled []int64
 	now := time.Now()
 	for _, j := range f.jobs {
-		if j.origPath == origPath && j.state == "running" {
-			j.state = "canceled"
-			j.finishedAt = &now
-			for _, ino := range j.initialInos {
-				f.canceledInos[ino] = true
+		if j.origPath == origPath {
+			if j.state == "running" {
+				j.state = "canceled"
+				j.finishedAt = &now
+				if j.rootIno > 0 {
+					rootSet[j.rootIno] = true
+				}
 			}
-			rootInos = append(rootInos, j.rootIno)
+			// Include any inodes previously canceled by an earlier CancelJob(restore=false)
+			// so RestoreLocalDir clears them completely without leaking canceledInos entries.
+			canceled = append(canceled, j.canceledInos...)
+			j.canceledInos = nil
 		}
 	}
 	f.jobsMu.Unlock()
-	for _, r := range rootInos {
+
+	// Mark ONLY files currently inside the offloaded subtree so files previously moved
+	// out of the offloaded directory are never permanently poisoned in canceledInos.
+	for r := range rootSet {
 		if nodes, err := f.meta.ListSubtreeInodes(r); err == nil {
 			f.jobsMu.Lock()
 			for _, n := range nodes {
-				if n.Kind == meta.KindFile && n.State == meta.StateLocalDirty {
+				if n.Kind == meta.KindFile {
 					f.canceledInos[n.Ino] = true
+					canceled = append(canceled, n.Ino)
 				}
 			}
 			f.jobsMu.Unlock()
 		}
 	}
+	return canceled
 }
 
-func (f *FS) clearCanceledInos(refs []meta.StagedRef) {
-	if len(refs) == 0 {
+func (f *FS) clearCanceledInos(refs []meta.StagedRef, extraInos ...int64) {
+	if len(refs) == 0 && len(extraInos) == 0 {
 		return
 	}
 	f.jobsMu.Lock()
@@ -385,6 +399,20 @@ func (f *FS) clearCanceledInos(refs []meta.StagedRef) {
 		delete(f.canceledInos, r.Ino)
 		delete(f.inoToJob, r.Ino)
 	}
+	for _, ino := range extraInos {
+		delete(f.canceledInos, ino)
+		delete(f.inoToJob, ino)
+	}
+	f.jobsMu.Unlock()
+}
+
+func (f *FS) clearCanceledIno(ino int64) {
+	if ino <= 0 {
+		return
+	}
+	f.jobsMu.Lock()
+	delete(f.canceledInos, ino)
+	delete(f.inoToJob, ino)
 	f.jobsMu.Unlock()
 }
 

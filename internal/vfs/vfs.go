@@ -165,8 +165,9 @@ type FS struct {
 	inoStripes [1024]sync.Mutex
 
 	// Active open write handles (keeps staging *os.File open & blocks packer until closed).
-	writersMu sync.Mutex
-	writers   map[int64]*openWriter
+	writersMu     sync.Mutex
+	writers       map[int64]*openWriter
+	openingWrites map[int64]int // inodes currently inside OpenWrite's materializeLocked window
 
 	// Pinned blob hashes kept in RAM for O(1) LRU eviction protection.
 	pinMu       sync.RWMutex
@@ -228,7 +229,8 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		meta:        m,
 		cache:       c,
 		backend:     b,
-		writers:     make(map[int64]*openWriter),
+		writers:       make(map[int64]*openWriter),
+		openingWrites: make(map[int64]int),
 		pinnedBlobs: make(map[string]bool),
 		extCache:    make(map[int64]extCacheEntry),
 		packBlobs:    make(map[string][]meta.Blob),
@@ -568,6 +570,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 	mu.Lock()
 	defer mu.Unlock()
 	f.invalidateExtents([]int64{removed.Ino})
+	f.clearCanceledIno(removed.Ino)
 	if removed.State == meta.StateLocalDirty || removed.State == meta.StateLocalOnly {
 		f.cache.RemoveStagingFile(removed.Ino, removed.LocalPath)
 	} else {
@@ -598,6 +601,7 @@ func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName st
 		mu.Lock()
 		defer mu.Unlock()
 		f.invalidateExtents([]int64{replaced.Ino})
+		f.clearCanceledIno(replaced.Ino)
 		if replaced.State == meta.StateLocalDirty || replaced.State == meta.StateLocalOnly {
 			f.cache.RemoveStagingFile(replaced.Ino, replaced.LocalPath)
 		} else {
@@ -1898,7 +1902,7 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 		}
 		for _, n := range nodes {
 			if n.Kind == meta.KindFile && n.State == meta.StateCloudOnly {
-				_ = f.meta.SetState(n.Ino, meta.StateCachedClean)
+				_, _ = f.meta.CompareAndSetState(n.Ino, meta.StateCloudOnly, meta.StateCachedClean)
 			}
 		}
 	}
@@ -2030,7 +2034,7 @@ func (f *FS) Evict(relPath string) (evictedFiles int, freedBytes int64, err erro
 		}
 		freedBytes += fileFreed
 		if n.State == meta.StateCachedClean {
-			if err := f.meta.SetState(n.Ino, meta.StateCloudOnly); err == nil {
+			if changed, err := f.meta.CompareAndSetState(n.Ino, meta.StateCachedClean, meta.StateCloudOnly); err == nil && changed {
 				evictedFiles++
 			}
 		} else if fileFreed > 0 {

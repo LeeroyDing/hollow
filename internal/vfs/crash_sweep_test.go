@@ -158,6 +158,7 @@ func openCrashFS(t *testing.T, root string, masterKey [32]byte, backend store.Ba
 // TestCrash01_NthCloudIOFaultSweep fails EVERY single cloud I/O call (1..N) one by one across a full
 // write + large-file + snapshot + overwrite + delete + live-GC + snapshot-meta + cold-read workflow!
 func TestCrash01_NthCloudIOFaultSweep(t *testing.T) {
+	skipInShort(t, "Tier-1 Nth-Cloud-IO 18-pass sweep")
 	ctx := context.Background()
 	var mk [32]byte
 	mk[0] = 0x77
@@ -650,5 +651,125 @@ func TestCrash02_MidOperationPowerLossBoundaries(t *testing.T) {
 			}
 		}
 		t.Logf("[B7 PASS] Total local machine loss -> RecoverMetaDB restored %d/%d files (including multi-chunk large file) 100%% bit-exact!", len(want), len(want))
+	})
+
+	// -------------------------------------------------------------------------
+	// Boundary 8: Local Staging Write Failure (simulated ENOSPC / read-only staging dir) -> Graceful Error & Recovery!
+	// -------------------------------------------------------------------------
+	t.Run("B8_LocalDiskFullWriteFailure_GracefulRecovery", func(t *testing.T) {
+		dir := t.TempDir()
+		loc, _ := store.NewLocalDir(filepath.Join(dir, "cloud"), 0)
+		m, c, fs := openCrashFS(t, dir, mk, loc)
+		defer func() { fs.Stop(); _ = c.SaveIndex(); _ = m.Close() }()
+
+		orig, _ := crypto.RandomBytes(64 * 1024)
+		fn, _ := fs.CreateFile(1, "protected.bin", 0o644)
+		_, _ = fs.WriteAt(ctx, fn.Ino, orig, 0)
+		fs.CloseFile(fn.Ino)
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		_, _, _ = fs.Evict("/")
+
+		// Lock staging dir read-only (0500) to simulate local disk failure / ENOSPC during CoW & new writes!
+		stgDir := c.StagingDir()
+		if err := os.Chmod(stgDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		defer os.Chmod(stgDir, 0o700)
+
+		// CoW overwrite MUST fail cleanly (no panic, no state corruption) and preserve intact original cloud file!
+		if _, err := fs.WriteAt(ctx, fn.Ino, bytes.Repeat([]byte("X"), 32*1024), 0); err == nil {
+			t.Fatal("[B8 FAIL] expected WriteAt to fail when staging dir is non-writable")
+		}
+		if _, err := fs.OpenWrite(ctx, fn.Ino); err == nil {
+			t.Fatal("[B8 FAIL] expected OpenWrite CoW to fail when staging dir is non-writable")
+		}
+
+		// Original cloud file MUST still read back 100% intact!
+		gotOrig, err := readAllVFS(ctx, fs, fn.Ino, int64(len(orig)), 32*1024)
+		if err != nil || !bytes.Equal(gotOrig, orig) {
+			t.Fatalf("[B8 FAIL] original cloud file corrupted after local staging failure: err=%v", err)
+		}
+
+		// Restore local disk writability -> subsequent write + FlushAll + global invariants MUST succeed!
+		if err := os.Chmod(stgDir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		updated, _ := crypto.RandomBytes(80 * 1024)
+		if _, err := fs.WriteAt(ctx, fn.Ino, updated, 0); err != nil {
+			t.Fatalf("[B8 FAIL] post-recovery WriteAt: %v", err)
+		}
+		fs.CloseFile(fn.Ino)
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatalf("[B8 FAIL] post-recovery FlushAll: %v", err)
+		}
+		assertGlobalInvariants(t, ctx, m, c, loc, "B8_LocalDiskFull", invariantOpts{ExpectCleanStaging: true})
+		_, _, _ = fs.Evict("/")
+		gotUpd, err := readAllVFS(ctx, fs, fn.Ino, int64(len(updated)), 32*1024)
+		if err != nil || !bytes.Equal(gotUpd, updated) {
+			t.Fatalf("[B8 FAIL] post-recovery readback mismatch: err=%v", err)
+		}
+		t.Logf("[B8 PASS] Local staging write failure (simulated ENOSPC/EACCES) -> original cloud file intact, clean recovery!")
+	})
+
+	// -------------------------------------------------------------------------
+	// Boundary 9: Crash MID-Offload (after symlink + SQLite register, BEFORE cloud upload completes)!
+	// -------------------------------------------------------------------------
+	t.Run("B9_OffloadMidFlightCrashRecovery", func(t *testing.T) {
+		dir := t.TempDir()
+		loc, _ := store.NewLocalDir(filepath.Join(dir, "cloud"), 0)
+		m, _, fs := openCrashFS(t, dir, mk, loc)
+
+		mntDir := filepath.Join(t.TempDir(), "mnt")
+		_ = os.MkdirAll(mntDir, 0o755)
+		srcDir := filepath.Join(t.TempDir(), "cold_proj")
+		_ = os.MkdirAll(srcDir, 0o755)
+		want := map[string][]byte{}
+		for i := 0; i < 5; i++ {
+			p, _ := crypto.RandomBytes(48 * 1024)
+			name := fmt.Sprintf("f_%d.bin", i)
+			_ = os.WriteFile(filepath.Join(srcDir, name), p, 0o644)
+			want[name] = p
+		}
+
+		// Offload with packer NOT started (simulates sudden kill -9 right after atomic offload move + DB commit, before any PutPack!)
+		if _, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+			SrcDir:           srcDir,
+			MountPoint:       mntDir,
+			VaultRelPath:     "/offloads/cold_proj",
+			Policy:           "upload",
+			EvictAfterUpload: true,
+		}); err != nil {
+			t.Fatalf("[B9 FAIL] OffloadLocalDirWithOptions: %v", err)
+		}
+		crashDir := t.TempDir()
+		if err := copyDirRecursive(dir, crashDir); err != nil {
+			t.Fatal(err)
+		}
+		fs.Stop()
+		_ = m.Close()
+
+		// Reboot on crashed snapshot -> RecoverOnStartup + FlushAll must finish uploading every offloaded file!
+		loc2, _ := store.NewLocalDir(filepath.Join(crashDir, "cloud"), 0)
+		m2, c2, fs2 := openCrashFS(t, crashDir, mk, loc2)
+		defer func() { fs2.Stop(); _ = c2.SaveIndex(); _ = m2.Close() }()
+
+		if err := fs2.FlushAll(ctx); err != nil {
+			t.Fatalf("[B9 FAIL] post-crash FlushAll: %v", err)
+		}
+		assertGlobalInvariants(t, ctx, m2, c2, loc2, "B9_MidOffloadCrash", invariantOpts{ExpectCleanStaging: true})
+		_, _, _ = fs2.Evict("/")
+		for name, wp := range want {
+			n, err := fs2.LookupPath("/offloads/cold_proj/" + name)
+			if err != nil {
+				t.Fatalf("[B9 FAIL] LookupPath(%s): %v", name, err)
+			}
+			got, err := readAllVFS(ctx, fs2, n.Ino, n.Size, 32*1024)
+			if err != nil || !bytes.Equal(got, wp) {
+				t.Fatalf("[B9 FAIL] post-crash offloaded %s mismatch: err=%v", name, err)
+			}
+		}
+		t.Logf("[B9 PASS] Mid-Offload kill-9 crash -> all %d/%d offloaded files recovered, uploaded & verified 100%% bit-exact!", len(want), len(want))
 	})
 }

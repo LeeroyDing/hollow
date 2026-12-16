@@ -93,11 +93,16 @@ func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfi
 }
 
 type GDrive struct {
-	cfg      GDriveConfig
-	httpCli  *http.Client
-	ts       oauth2.TokenSource
-	limiter  *rate.Limiter
-	stats    Stats
+	cfg            GDriveConfig
+	httpCli        *http.Client
+	ts             oauth2.TokenSource
+	limiter        *rate.Limiter
+	stats          Stats
+	filesAPI       string
+	uploadAPI      string
+	multipartLimit int
+	resumableChunk int
+	backoffBase    time.Duration
 
 	folderMu sync.Mutex
 	folders  map[string]string // "parentID/name" -> folderID
@@ -148,11 +153,16 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 	ts := oauthCfg.TokenSource(tsCtx, &cfg.Token)
 
 	g := &GDrive{
-		cfg:     cfg,
-		httpCli: baseCli,
-		ts:      ts,
-		limiter: rate.NewLimiter(rate.Limit(cfg.RPSLimit), 32),
-		folders: make(map[string]string),
+		cfg:            cfg,
+		httpCli:        baseCli,
+		ts:             ts,
+		limiter:        rate.NewLimiter(rate.Limit(cfg.RPSLimit), 32),
+		filesAPI:       driveFilesAPI,
+		uploadAPI:      driveUploadAPI,
+		multipartLimit: 5 * 1024 * 1024,
+		resumableChunk: resumableChunkBytes,
+		backoffBase:    300 * time.Millisecond,
+		folders:        make(map[string]string),
 	}
 	// Ensure vault root, packs/, meta/ folders exist.
 	rootID, err := g.ensurePath(ctx, "root", strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
@@ -212,7 +222,12 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			lastErr = err
 		}
 		g.stats.Retries.Add(1)
-		backoff := time.Duration(300<<attempt)*time.Millisecond + time.Duration(rand.IntN(250))*time.Millisecond
+		base := g.backoffBase
+		if base <= 0 {
+			base = 300 * time.Millisecond
+		}
+		jitter := time.Duration(rand.IntN(max(1, int(base/time.Millisecond)))) * time.Millisecond
+		backoff := (base << attempt) + jitter
 		if backoff > 10*time.Second {
 			backoff = 10 * time.Second
 		}
@@ -254,7 +269,7 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 	// Search first
 	q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
 		strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
-	u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
+	u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	})
@@ -284,7 +299,7 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 		"parents":  []string{parentID},
 	})
 	resp, err = g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveFilesAPI+"?fields=id", bytes.NewReader(metaBody))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.filesAPI+"?fields=id", bytes.NewReader(metaBody))
 		if err != nil {
 			return nil, err
 		}
@@ -327,7 +342,11 @@ func (g *GDrive) PutSnapshot(ctx context.Context, name string, r io.Reader, size
 }
 
 func (g *GDrive) uploadBytes(ctx context.Context, parentID, filename string, data []byte) (string, error) {
-	if len(data) <= 5*1024*1024 {
+	limit := g.multipartLimit
+	if limit <= 0 {
+		limit = 5 * 1024 * 1024
+	}
+	if len(data) <= limit {
 		return g.uploadMultipart(ctx, parentID, filename, data)
 	}
 	return g.uploadResumable(ctx, parentID, filename, data)
@@ -364,7 +383,7 @@ func (g *GDrive) uploadMultipart(ctx context.Context, parentID, filename string,
 	raw := body.Bytes()
 	ct := "multipart/related; boundary=" + mw.Boundary()
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveUploadAPI+"?uploadType=multipart&fields=id,size", bytes.NewReader(raw))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=multipart&fields=id,size", bytes.NewReader(raw))
 		if err != nil {
 			return nil, err
 		}
@@ -395,7 +414,7 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 		"parents": []string{parentID},
 	})
 	initResp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, driveUploadAPI+"?uploadType=resumable&fields=id,size", bytes.NewReader(metaBody))
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.uploadAPI+"?uploadType=resumable&fields=id,size", bytes.NewReader(metaBody))
 		if err != nil {
 			return nil, err
 		}
@@ -413,9 +432,13 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 		return "", errors.New("gdrive resumable init missing Location header")
 	}
 
+	chunkSz := g.resumableChunk
+	if chunkSz <= 0 {
+		chunkSz = resumableChunkBytes
+	}
 	total := len(data)
 	for off := 0; off < total; {
-		end := off + resumableChunkBytes
+		end := off + chunkSz
 		if end > total {
 			end = total
 		}
@@ -457,7 +480,7 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 }
 
 func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error) {
-	u := driveFilesAPI + "/" + url.PathEscape(remoteID) + "?alt=media"
+	u := g.filesAPI + "/" + url.PathEscape(remoteID) + "?alt=media"
 	const maxAttempts = 5
 	var lastErr error
 	for attempt := 0; attempt < maxAttempts; attempt++ {
@@ -497,13 +520,23 @@ func (g *GDrive) GetRange(ctx context.Context, remoteID string, offset, length i
 			return nil, ctx.Err()
 		}
 		g.stats.Retries.Add(1)
-		time.Sleep(time.Duration(250<<attempt) * time.Millisecond)
+		base := g.backoffBase
+		if base <= 0 {
+			base = 250 * time.Millisecond
+		}
+		t := time.NewTimer(base << attempt)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return nil, ctx.Err()
+		case <-t.C:
+		}
 	}
 	return nil, lastErr
 }
 
 func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
-	u := driveFilesAPI + "/" + url.PathEscape(remoteID)
+	u := g.filesAPI + "/" + url.PathEscape(remoteID)
 	body := []byte(`{"trashed":true}`)
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPatch, u, bytes.NewReader(body))
@@ -521,7 +554,7 @@ func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
 }
 
 func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
-	u := driveFilesAPI + "/" + url.PathEscape(remoteID)
+	u := g.filesAPI + "/" + url.PathEscape(remoteID)
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	})
@@ -534,7 +567,7 @@ func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
 
 func (g *GDrive) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
 	q := fmt.Sprintf("'%s' in parents and trashed=false", g.metaID)
-	u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=files(id,name,size,modifiedTime)&pageSize=50"
+	u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=files(id,name,size,modifiedTime)&pageSize=50"
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 	})
@@ -572,7 +605,7 @@ func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 	pageToken := ""
 	for {
 		q := fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime)
-		u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id)&pageSize=500"
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id)&pageSize=500"
 		if pageToken != "" {
 			u += "&pageToken=" + url.QueryEscape(pageToken)
 		}
@@ -605,7 +638,7 @@ func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 		pt := ""
 		for {
 			q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
-			u := driveFilesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
+			u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
 			if pt != "" {
 				u += "&pageToken=" + url.QueryEscape(pt)
 			}

@@ -54,7 +54,19 @@ func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
 		f.writersMu.Unlock()
 		return &WriteHandle{fs: f, ino: ino, w: ow}, nil
 	}
+	// Mark ino as opening before materializeLocked bumps dirty_gen so Packer.runPass cannot
+	// dispatch an in-flight upload in the narrow gap before f.writers[ino] is published.
+	f.openingWrites[ino]++
 	f.writersMu.Unlock()
+	defer func() {
+		f.writersMu.Lock()
+		if f.openingWrites[ino] <= 1 {
+			delete(f.openingWrites, ino)
+		} else {
+			f.openingWrites[ino]--
+		}
+		f.writersMu.Unlock()
+	}()
 
 	node, err := f.meta.GetInode(ino)
 	if err != nil {
@@ -89,8 +101,9 @@ func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
 func (f *FS) isOpenForWrite(ino int64) bool {
 	f.writersMu.Lock()
 	_, ok := f.writers[ino]
+	opening := f.openingWrites[ino] > 0
 	f.writersMu.Unlock()
-	return ok
+	return ok || opening
 }
 
 func (f *FS) liveOpenSize(ino int64) (size int64, mtimeNS int64, ok bool) {
