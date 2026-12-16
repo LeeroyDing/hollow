@@ -24,6 +24,7 @@ import (
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
+	hsync "github.com/wspl/hollow/internal/sync"
 )
 
 // sfGroup is a context-safe, ref-counted single-flight deduplicator keyed by string:
@@ -130,6 +131,18 @@ type Config struct {
 	AutoGCInterval  time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
 	AutoGCGrace     time.Duration // minimum pack age before automatic GC touches it (default 24h)
 	AutoRepack      bool          // Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)
+
+	// Serverless multi-device sync (Stage 3 CRDT + Encrypted Per-Device Journals)
+	SyncEnabled          bool
+	DeviceID             string
+	SyncInterval         time.Duration // periodic background Pull+Push interval when SyncEnabled (0 = manual)
+	SyncProjOpts         hsync.ProjectionOptions
+	SyncProjOptsExplicit bool
+	SyncNowFn            func() time.Time
+	SyncDeviceActiveTTL  time.Duration
+	SyncPackGrace        time.Duration
+	SyncTombstoneGrace   time.Duration
+	SyncDedupLeaseTTL    time.Duration
 }
 
 func DefaultConfig() Config {
@@ -219,6 +232,9 @@ type FS struct {
 	deferDelMu sync.Mutex
 	deferDel   map[deferredStagingKey]deferredStagingDel
 
+	syncMu  sync.Mutex
+	syncEng *hsync.Engine
+
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
 	lastCommitAt     time.Time
@@ -278,6 +294,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	f.packer.SetSkipPredicate(f.isInodeUploadSkipped)
 	f.packer.SetFileSyncedCallback(f.onPackerFileSynced)
 	f.packer.SetStagingCleanup(f.safeRemoveStaged)
+	f.initSyncEngine()
 	return f
 }
 
@@ -479,6 +496,9 @@ func (f *FS) Stop() {
 		f.maintWG.Wait()
 	}
 	f.packer.Stop()
+	f.syncMu.Lock()
+	f.persistSyncStateLocked()
+	f.syncMu.Unlock()
 	_ = f.cache.SaveIndex()
 }
 func (f *FS) FlushAll(ctx context.Context) error {
@@ -712,22 +732,41 @@ func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) 
 	if isSnapIno(parent) || (parent == 1 && name == ".snapshots") {
 		return nil, meta.ErrReadOnly
 	}
-	return f.meta.Mkdir(parent, name, mode)
+	n, err := f.meta.Mkdir(parent, name, mode)
+	if err != nil {
+		return nil, err
+	}
+	f.syncOnMkdir(parent, n, name)
+	return n, nil
 }
 func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
-	return f.meta.MkdirAll(relPath, mode)
+	n, err := f.meta.MkdirAll(relPath, mode)
+	if err != nil {
+		return nil, err
+	}
+	f.syncEnsureDirChain(relPath)
+	return n, nil
 }
 func (f *FS) Symlink(parent int64, name, target string) (*meta.Inode, error) {
 	if isSnapIno(parent) {
 		return nil, meta.ErrReadOnly
 	}
-	return f.meta.Symlink(parent, name, target)
+	n, err := f.meta.Symlink(parent, name, target)
+	if err != nil {
+		return nil, err
+	}
+	f.syncOnSymlink(parent, n, name, target)
+	return n, nil
 }
 func (f *FS) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
 	if isSnapIno(ino) {
 		return meta.ErrReadOnly
 	}
-	return f.meta.SetAttr(ino, mode, mtimeNS)
+	if err := f.meta.SetAttr(ino, mode, mtimeNS); err != nil {
+		return err
+	}
+	f.syncOnChmod(ino, mode, mtimeNS)
+	return nil
 }
 
 func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, error) {
@@ -773,6 +812,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 	if _, ok := f.cache.RemoveStagingFileStatus(removed.Ino, lp); !ok {
 		f.enqueueDeferredStagingDel(removed.Ino, -1, lp)
 	}
+	f.syncOnUnlink(removed)
 	return nil
 }
 
@@ -780,10 +820,12 @@ func (f *FS) Rmdir(parent int64, name string) error {
 	if isSnapIno(parent) {
 		return meta.ErrReadOnly
 	}
-	if err := f.meta.Rmdir(parent, name); err != nil {
+	rem, err := f.meta.RmdirWithInfo(parent, name)
+	if err != nil {
 		return err
 	}
 	f.invalidateDirCache()
+	f.syncOnRemoveDir(rem.ObjID, rem.MergedObjs)
 	return nil
 }
 
@@ -791,11 +833,16 @@ func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName st
 	if isSnapIno(oldParent) || isSnapIno(newParent) {
 		return meta.ErrReadOnly
 	}
+	var moving *meta.Inode
+	if f.syncEng != nil {
+		moving, _ = f.meta.Lookup(oldParent, oldName)
+	}
 	replaced, err := f.meta.RenameWithInfo(oldParent, oldName, newParent, newName)
 	if err != nil {
 		return err
 	}
 	f.invalidateDirCache()
+	f.syncOnRename(moving, replaced, newParent, newName)
 	if replaced.Ino != 0 {
 		mu := f.inoLock(replaced.Ino)
 		mu.Lock()
@@ -891,6 +938,7 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 	}
 	f.invalidateExtents(inos)
 	f.clearCanceledInos(refs)
+	f.syncOnRemoveDir(target.ObjID, target.MergedObjs)
 
 	return &RemoveResult{
 		Path:              clean,

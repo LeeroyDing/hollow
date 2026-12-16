@@ -718,6 +718,35 @@ func (s *Store) ReadBlob(hash string, off int64, dest []byte) (int, bool, error)
 }
 
 // PutBlob stores a full decrypted blob using KindNormal admission policy.
+// ReadFullBlob reads the complete plaintext bytes of a cached blob from DRAM or SSD (without mutating eviction policy).
+func (s *Store) ReadFullBlob(hash string) ([]byte, bool, error) {
+	rel := s.blobRel(hash)
+	s.mu.Lock()
+	if el, ok := s.mDram[rel]; ok {
+		re := el.Value.(*ramEntry)
+		cp := make([]byte, len(re.data))
+		copy(cp, re.data)
+		s.mu.Unlock()
+		return cp, true, nil
+	}
+	_, onSSD := s.mSmall[rel]
+	if !onSSD {
+		_, onSSD = s.mMain[rel]
+	}
+	s.mu.Unlock()
+	if !onSSD {
+		return nil, false, nil
+	}
+	b, err := os.ReadFile(filepath.Join(s.cacheDir, rel))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false, nil
+		}
+		return nil, false, err
+	}
+	return b, true, nil
+}
+
 func (s *Store) PutBlob(hash string, data []byte) error {
 	return s.PutBlobWithKind(hash, data, KindNormal)
 }

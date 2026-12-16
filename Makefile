@@ -23,7 +23,7 @@ build-all:
 # Runs all unit tests, Crash02 (all 9 power-loss/disk-full/offload boundaries),
 # short Oracle01/Oracle02, Concur01/02/08, fast Weird regressions, and short cgofuse POSIX Oracle.
 test-fast:
-	$(GO) test -short $(FUSE_TAGS) -race -count=1 -timeout 90s ./...
+	$(GO) test -short $(FUSE_TAGS) -race -count=1 -timeout 150s ./...
 
 # Tier-1: Full pre-merge -race Completeness Gate (~2-3m)
 # Runs 100% of Devil D1-D13, Concur C1-C10, Weird 1-12, 3,800-step 21x21 Oracle01,

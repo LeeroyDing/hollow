@@ -1,7 +1,9 @@
 package meta
 
 import (
+	"crypto/rand"
 	"database/sql"
+	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
@@ -12,6 +14,14 @@ import (
 
 	_ "modernc.org/sqlite"
 )
+
+const RootObjID = "00000000000000000000000000000001"
+
+func newObjID() string {
+	var b [16]byte
+	_, _ = rand.Read(b[:])
+	return hex.EncodeToString(b[:])
+}
 
 type InodeKind int
 
@@ -79,19 +89,25 @@ type BlobMove struct {
 }
 
 type Inode struct {
-	Ino         int64
-	Kind        InodeKind
-	Mode        uint32
-	Size        int64
-	MtimeNS     int64
-	CtimeNS     int64
-	State       InodeState
-	Pinned      bool
-	EvictOnSync bool   // if true, packer commits directly to CLOUD_ONLY and deletes staging immediately
-	Target      string
-	LocalPath   string // optional direct path in staging for zero-copy offload imports
-	DirtyGen    int64  // incremented on every write so packer won't overwrite newer edits
-	ClosedAtNS  int64  // last close time for quiescence packing
+	Ino          int64
+	Kind         InodeKind
+	Mode         uint32
+	Size         int64
+	MtimeNS      int64
+	CtimeNS      int64
+	State        InodeState
+	Pinned       bool
+	EvictOnSync  bool   // if true, packer commits directly to CLOUD_ONLY and deletes staging immediately
+	Target       string
+	LocalPath    string // optional direct path in staging for zero-copy offload imports
+	DirtyGen     int64  // incremented on every write so packer won't overwrite newer edits
+	ClosedAtNS   int64  // last close time for quiescence packing
+	ObjID        string // globally unique 128-bit CRDT object ID
+	MergedObjs   string // comma-separated merged ObjIDs for Option A concurrent dir auto-merge
+	HeadRev      string // current committed CRDT revision OpID ("<dev>:<seq>")
+	BaseRev      string // HeadRev frozen on clean->dirty transition for causal conflict detection
+	ConflictRev  string // non-empty iff this inode is a projected MVR content conflict copy
+	ConflictKind string // "", "content", "name", "case"
 }
 
 type StagedRef struct {
@@ -101,9 +117,13 @@ type StagedRef struct {
 }
 
 type RemovedInode struct {
-	Ino       int64
-	State     InodeState
-	LocalPath string
+	Ino          int64
+	State        InodeState
+	LocalPath    string
+	ObjID        string
+	MergedObjs   string
+	ConflictRev  string
+	ConflictKind string
 }
 
 type DirEntry struct {
@@ -222,7 +242,19 @@ CREATE TABLE IF NOT EXISTS inodes (
 	target        TEXT NOT NULL DEFAULT '',
 	local_path    TEXT NOT NULL DEFAULT '',
 	dirty_gen     INTEGER NOT NULL DEFAULT 0,
-	closed_at_ns  INTEGER NOT NULL DEFAULT 0
+	closed_at_ns  INTEGER NOT NULL DEFAULT 0,
+	obj_id        TEXT NOT NULL DEFAULT '',
+	merged_objs   TEXT NOT NULL DEFAULT '',
+	head_rev      TEXT NOT NULL DEFAULT '',
+	base_rev      TEXT NOT NULL DEFAULT '',
+	conflict_rev  TEXT NOT NULL DEFAULT '',
+	conflict_kind TEXT NOT NULL DEFAULT ''
+);
+CREATE INDEX IF NOT EXISTS idx_inodes_obj ON inodes(obj_id, conflict_rev);
+
+CREATE TABLE IF NOT EXISTS sync_kv (
+	key   TEXT PRIMARY KEY,
+	value BLOB NOT NULL
 );
 
 CREATE TABLE IF NOT EXISTS dents (
@@ -323,18 +355,9 @@ func Open(dbPath string) (*Store, error) {
 		_ = wdb.Close()
 		return nil, fmt.Errorf("init schema: %w", err)
 	}
-	// Idempotent schema migrations for pre-existing vaults.
-	for _, stmt := range []string{
-		`ALTER TABLE inodes ADD COLUMN evict_on_sync INTEGER NOT NULL DEFAULT 0`,
-		`ALTER TABLE offloads ADD COLUMN vault_path TEXT NOT NULL DEFAULT ''`,
-		`ALTER TABLE offloads ADD COLUMN policy TEXT NOT NULL DEFAULT 'upload'`,
-		`ALTER TABLE offloads ADD COLUMN evict_on_sync INTEGER NOT NULL DEFAULT 0`,
-	} {
-		_, _ = wdb.Exec(stmt)
-	}
 	now := time.Now().UnixNano()
-	if _, err := wdb.Exec(`INSERT OR IGNORE INTO inodes (ino, kind, mode, size, mtime_ns, ctime_ns, state) VALUES (1, ?, ?, 0, ?, ?, ?)`,
-		KindDir, 0o755, now, now, StateCachedClean); err != nil {
+	if _, err := wdb.Exec(`INSERT OR IGNORE INTO inodes (ino, kind, mode, size, mtime_ns, ctime_ns, state, obj_id) VALUES (1, ?, ?, 0, ?, ?, ?, ?)`,
+		KindDir, 0o755, now, now, StateCachedClean, RootObjID); err != nil {
 		_ = wdb.Close()
 		return nil, err
 	}
@@ -380,13 +403,17 @@ func scanInode(sc rowScanner) (Inode, error) {
 	var ino Inode
 	var pinned, evict int
 	err := sc.Scan(&ino.Ino, &ino.Kind, &ino.Mode, &ino.Size, &ino.MtimeNS, &ino.CtimeNS,
-		&ino.State, &pinned, &evict, &ino.Target, &ino.LocalPath, &ino.DirtyGen, &ino.ClosedAtNS)
+		&ino.State, &pinned, &evict, &ino.Target, &ino.LocalPath, &ino.DirtyGen, &ino.ClosedAtNS,
+		&ino.ObjID, &ino.MergedObjs, &ino.HeadRev, &ino.BaseRev, &ino.ConflictRev, &ino.ConflictKind)
 	ino.Pinned = pinned != 0
 	ino.EvictOnSync = evict != 0
 	return ino, err
 }
 
-const inodeCols = `ino, kind, mode, size, mtime_ns, ctime_ns, state, pinned, evict_on_sync, target, local_path, dirty_gen, closed_at_ns`
+const (
+	inodeCols  = `ino, kind, mode, size, mtime_ns, ctime_ns, state, pinned, evict_on_sync, target, local_path, dirty_gen, closed_at_ns, obj_id, merged_objs, head_rev, base_rev, conflict_rev, conflict_kind`
+	inodeColsI = `i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns, i.obj_id, i.merged_objs, i.head_rev, i.base_rev, i.conflict_rev, i.conflict_kind`
+)
 
 func (s *Store) GetInode(ino int64) (*Inode, error) {
 	row := s.rdb.QueryRow(`SELECT `+inodeCols+` FROM inodes WHERE ino = ?`, ino)
@@ -402,7 +429,7 @@ func (s *Store) GetInode(ino int64) (*Inode, error) {
 
 func (s *Store) Lookup(parentIno int64, name string) (*Inode, error) {
 	row := s.rdb.QueryRow(`
-		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT `+inodeColsI+`
 		FROM dents d JOIN inodes i ON d.child_ino = i.ino
 		WHERE d.parent_ino = ? AND d.name = ?`, parentIno, name)
 	n, err := scanInode(row)
@@ -439,7 +466,7 @@ func (s *Store) LookupPath(relPath string) (*Inode, error) {
 
 func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
 	rows, err := s.rdb.Query(`
-		SELECT d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.name, `+inodeColsI+`
 		FROM dents d JOIN inodes i ON d.child_ino = i.ino
 		WHERE d.parent_ino = ?
 		ORDER BY d.name`, parentIno)
@@ -453,7 +480,8 @@ func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
 		var n Inode
 		var pinned, evict int
 		if err := rows.Scan(&name, &n.Ino, &n.Kind, &n.Mode, &n.Size, &n.MtimeNS, &n.CtimeNS,
-			&n.State, &pinned, &evict, &n.Target, &n.LocalPath, &n.DirtyGen, &n.ClosedAtNS); err != nil {
+			&n.State, &pinned, &evict, &n.Target, &n.LocalPath, &n.DirtyGen, &n.ClosedAtNS,
+			&n.ObjID, &n.MergedObjs, &n.HeadRev, &n.BaseRev, &n.ConflictRev, &n.ConflictKind); err != nil {
 			return nil, err
 		}
 		n.Pinned = pinned != 0
@@ -504,9 +532,10 @@ func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode 
 	if evictOnSync {
 		evictInt = 1
 	}
-	res, err := tx.Exec(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, evict_on_sync, target, local_path, dirty_gen, closed_at_ns)
-		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
-		kind, mode, size, mtimeNS, now, state, evictInt, target, localPath, dirtyGen, now)
+	objID := newObjID()
+	res, err := tx.Exec(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, evict_on_sync, target, local_path, dirty_gen, closed_at_ns, obj_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+		kind, mode, size, mtimeNS, now, state, evictInt, target, localPath, dirtyGen, now, objID)
 	if err != nil {
 		return nil, err
 	}
@@ -536,6 +565,7 @@ func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode 
 		LocalPath:   localPath,
 		DirtyGen:    dirtyGen,
 		ClosedAtNS:  now,
+		ObjID:       objID,
 	}, nil
 }
 
@@ -593,11 +623,11 @@ func (s *Store) MarkDirty(ino int64, size int64, mtimeNS int64, localPath string
 	}
 	defer tx.Rollback()
 	if localPath != "" {
-		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, local_path = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
-			size, mtimeNS, now, StateLocalDirty, localPath, ino)
+		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, base_rev = CASE WHEN state != ? AND base_rev = '' THEN head_rev ELSE base_rev END, state = ?, local_path = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
+			size, mtimeNS, now, StateLocalDirty, StateLocalDirty, localPath, ino)
 	} else {
-		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
-			size, mtimeNS, now, StateLocalDirty, ino)
+		_, err = tx.Exec(`UPDATE inodes SET size = ?, mtime_ns = ?, ctime_ns = ?, base_rev = CASE WHEN state != ? AND base_rev = '' THEN head_rev ELSE base_rev END, state = ?, dirty_gen = dirty_gen + 1 WHERE ino = ?`,
+			size, mtimeNS, now, StateLocalDirty, StateLocalDirty, ino)
 	}
 	if err != nil {
 		return 0, err
@@ -683,8 +713,8 @@ func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, erro
 	defer tx.Rollback()
 	var rem RemovedInode
 	var kind InodeKind
-	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
-		parentIno, name).Scan(&rem.Ino, &kind, &rem.State, &rem.LocalPath)
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path, i.obj_id, i.merged_objs, i.conflict_rev, i.conflict_kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		parentIno, name).Scan(&rem.Ino, &kind, &rem.State, &rem.LocalPath, &rem.ObjID, &rem.MergedObjs, &rem.ConflictRev, &rem.ConflictKind)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RemovedInode{}, ErrNotFound
 	}
@@ -766,8 +796,8 @@ func (s *Store) RenameWithInfo(oldParent int64, oldName string, newParent int64,
 	// Check destination
 	var dst RemovedInode
 	var dstKind InodeKind
-	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
-		newParent, newName).Scan(&dst.Ino, &dstKind, &dst.State, &dst.LocalPath)
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path, i.obj_id, i.merged_objs, i.conflict_rev, i.conflict_kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		newParent, newName).Scan(&dst.Ino, &dstKind, &dst.State, &dst.LocalPath, &dst.ObjID, &dst.MergedObjs, &dst.ConflictRev, &dst.ConflictKind)
 	if err == nil {
 		if dst.Ino == child {
 			return RemovedInode{}, nil
@@ -875,7 +905,8 @@ func scanDirtyFiles(rows *sql.Rows) ([]DirtyFile, error) {
 		var pinned, evict int
 		if err := rows.Scan(&df.ParentIno, &df.ParentMtimeNS, &df.Name, &df.Inode.Ino, &df.Inode.Kind, &df.Inode.Mode,
 			&df.Inode.Size, &df.Inode.MtimeNS, &df.Inode.CtimeNS, &df.Inode.State, &pinned, &evict,
-			&df.Inode.Target, &df.Inode.LocalPath, &df.Inode.DirtyGen, &df.Inode.ClosedAtNS); err != nil {
+			&df.Inode.Target, &df.Inode.LocalPath, &df.Inode.DirtyGen, &df.Inode.ClosedAtNS,
+			&df.Inode.ObjID, &df.Inode.MergedObjs, &df.Inode.HeadRev, &df.Inode.BaseRev, &df.Inode.ConflictRev, &df.Inode.ConflictKind); err != nil {
 			return nil, err
 		}
 		df.Inode.Pinned = pinned != 0
@@ -890,7 +921,7 @@ func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, er
 		limit = 4000
 	}
 	rows, err := s.rdb.Query(`
-		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
 		FROM inodes i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
@@ -910,7 +941,7 @@ func (s *Store) ListDirtySmallReady(closedBeforeNS int64, maxSize int64, limit i
 		limit = 4000
 	}
 	rows, err := s.rdb.Query(`
-		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
 		FROM inodes i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
@@ -929,7 +960,7 @@ func (s *Store) ListDirtyLargeReady(closedBeforeNS int64, minSize int64, limit i
 		limit = 256
 	}
 	rows, err := s.rdb.Query(`
-		SELECT d.parent_ino, p.mtime_ns, d.name, i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
 		FROM inodes i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
@@ -1003,7 +1034,7 @@ func (s *Store) ListSubtreeInodes(rootIno int64) ([]Inode, error) {
 			UNION ALL
 			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
 		)
-		SELECT i.ino, i.kind, i.mode, i.size, i.mtime_ns, i.ctime_ns, i.state, i.pinned, i.evict_on_sync, i.target, i.local_path, i.dirty_gen, i.closed_at_ns
+		SELECT `+inodeColsI+`
 		FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
 	if err != nil {
 		return nil, err

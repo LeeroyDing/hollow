@@ -109,6 +109,7 @@ type GDrive struct {
 	rootID   string            // vault root folder ID
 	packsID  string            // vault/packs folder ID
 	metaID   string            // vault/meta folder ID
+	syncID   string            // vault/sync folder ID (lazily ensured)
 }
 
 func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
@@ -681,6 +682,186 @@ func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 		}
 	}
 	return out, nil
+}
+
+func encodeSyncDriveName(objPath string) string {
+	return strings.ReplaceAll(strings.TrimPrefix(objPath, "/"), "/", "__")
+}
+
+func decodeSyncDriveName(name string) string {
+	return strings.ReplaceAll(name, "__", "/")
+}
+
+func (g *GDrive) ensureSyncFolder(ctx context.Context) (string, error) {
+	g.folderMu.Lock()
+	sid := g.syncID
+	g.folderMu.Unlock()
+	if sid != "" {
+		return sid, nil
+	}
+	sid, err := g.ensureFolder(ctx, g.rootID, "sync")
+	if err != nil {
+		return "", err
+	}
+	g.folderMu.Lock()
+	g.syncID = sid
+	g.folderMu.Unlock()
+	return sid, nil
+}
+
+// PutObject uploads an encrypted sync metadata object (journal/checkpoint/heartbeat) into vault/sync/.
+func (g *GDrive) PutObject(ctx context.Context, objPath string, data []byte) (string, error) {
+	sid, err := g.ensureSyncFolder(ctx)
+	if err != nil {
+		return "", err
+	}
+	return g.uploadBytes(ctx, sid, encodeSyncDriveName(objPath), data)
+}
+
+// ListObjects lists all non-trashed sync objects under vault/sync/ matching prefix.
+func (g *GDrive) ListObjects(ctx context.Context, prefix string) ([]SnapshotInfo, error) {
+	sid, err := g.ensureSyncFolder(ctx)
+	if err != nil {
+		return nil, err
+	}
+	cleanPfx := strings.TrimPrefix(prefix, "/")
+	var out []SnapshotInfo
+	pageToken := ""
+	for {
+		q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return nil, err
+		}
+		var res struct {
+			NextPageToken string `json:"nextPageToken"`
+			Files         []struct {
+				ID           string `json:"id"`
+				Name         string `json:"name"`
+				Size         int64  `json:"size,string"`
+				ModifiedTime string `json:"modifiedTime"`
+			} `json:"files"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
+			return nil, err
+		}
+		for _, f := range res.Files {
+			decoded := decodeSyncDriveName(f.Name)
+			if cleanPfx != "" && !strings.HasPrefix(decoded, cleanPfx) {
+				continue
+			}
+			mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+			out = append(out, SnapshotInfo{
+				Name:     decoded,
+				RemoteID: f.ID,
+				Size:     f.Size,
+				ModTime:  mt,
+			})
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	return out, nil
+}
+
+// PollSyncChanges uses Google Drive's native changes.list API so multi-device polling takes 1 HTTP GET.
+func (g *GDrive) PollSyncChanges(ctx context.Context, pageToken string) (string, []SnapshotInfo, bool, error) {
+	sid, err := g.ensureSyncFolder(ctx)
+	if err != nil {
+		return "", nil, false, err
+	}
+	changesAPI := strings.TrimSuffix(g.filesAPI, "/files") + "/changes"
+	if pageToken == "" {
+		u := changesAPI + "/startPageToken"
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return "", nil, false, err
+		}
+		var res struct {
+			StartPageToken string `json:"startPageToken"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", nil, false, err
+		}
+		return res.StartPageToken, nil, false, nil
+	}
+
+	var out []SnapshotInfo
+	curTok := pageToken
+	for {
+		u := changesAPI + "?pageToken=" + url.QueryEscape(curTok) +
+			"&fields=nextPageToken,newStartPageToken,changes(removed,file(id,name,parents,size,modifiedTime,trashed))&pageSize=500"
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return "", nil, false, err
+		}
+		var res struct {
+			NextPageToken     string `json:"nextPageToken"`
+			NewStartPageToken string `json:"newStartPageToken"`
+			Changes           []struct {
+				Removed bool `json:"removed"`
+				File    *struct {
+					ID           string   `json:"id"`
+					Name         string   `json:"name"`
+					Parents      []string `json:"parents"`
+					Size         int64    `json:"size,string"`
+					ModifiedTime string   `json:"modifiedTime"`
+					Trashed      bool     `json:"trashed"`
+				} `json:"file"`
+			} `json:"changes"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", nil, false, err
+		}
+		for _, ch := range res.Changes {
+			if ch.Removed || ch.File == nil || ch.File.Trashed {
+				continue
+			}
+			inSync := false
+			for _, p := range ch.File.Parents {
+				if p == sid {
+					inSync = true
+					break
+				}
+			}
+			if !inSync {
+				continue
+			}
+			mt, _ := time.Parse(time.RFC3339, ch.File.ModifiedTime)
+			out = append(out, SnapshotInfo{
+				Name:     decodeSyncDriveName(ch.File.Name),
+				RemoteID: ch.File.ID,
+				Size:     ch.File.Size,
+				ModTime:  mt,
+			})
+		}
+		if res.NextPageToken != "" {
+			curTok = res.NextPageToken
+			continue
+		}
+		if res.NewStartPageToken != "" {
+			return res.NewStartPageToken, out, false, nil
+		}
+		return curTok, out, false, nil
+	}
 }
 
 // VaultRootID returns the Drive folder ID of the vault root (for cleanup/inspection).

@@ -102,6 +102,11 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	nowNS := time.Now().UnixNano()
 	graceCutoff := nowNS - opt.GracePeriod.Nanoseconds()
 
+	if f.syncEng != nil && !opt.DryRun {
+		_, _ = f.SyncPull(ctx)
+	}
+	packHardAllowed := make(map[string]bool)
+
 	rep := &GCReport{DryRun: opt.DryRun}
 	var deadPacks []meta.PackGCInfo
 	var sparsePacks []meta.PackGCInfo
@@ -122,6 +127,14 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			continue
 		}
 		if len(info.LiveBlobs) == 0 {
+			if f.syncEng != nil {
+				canTomb, canHard, _ := f.syncEng.GCPackSafety(info.Pack.PackID, nil)
+				if !canTomb && !canHard {
+					rep.SkippedGrace++
+					continue
+				}
+				packHardAllowed[info.Pack.PackID] = canHard
+			}
 			deadPacks = append(deadPacks, info)
 			rep.DeadPacks++
 			rep.ReclaimableBytes += info.Pack.Size
@@ -489,6 +502,23 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	// Invalidate in-memory extent & pack caches immediately so readers use the new pack locations.
 	f.invalidateAllCaches()
 
+	if f.syncEng != nil && (len(newPacks) > 0 || len(removedPackIDs) > 0) {
+		for _, np := range newPacks {
+			if npBlobs, _, berr := f.meta.GetPackBlobs(np.PackID); berr == nil {
+				f.syncOnPackUploaded(np, npBlobs)
+			}
+		}
+		f.syncMu.Lock()
+		for _, pid := range removedPackIDs {
+			f.syncEng.TombstonePack(pid)
+		}
+		f.persistSyncStateLocked()
+		f.syncMu.Unlock()
+		if _, perr := f.SyncPush(ctx); perr != nil {
+			log.Printf("gc: warning pushing pack tombstones: %v", perr)
+		}
+	}
+
 	// Stage 3b: MANDATORY cloud metadata snapshot BEFORE removing any old pack on cloud!
 	// If this fails, we keep old packs intact so disaster recovery can never see dangling pack IDs.
 	if !opt.SkipSnapshot && len(removedPackIDs) > 0 {
@@ -535,7 +565,14 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 				defer delWG.Done()
 				defer func() { <-delSem }()
 				var derr error
-				if opt.Permanent {
+				allowHard := opt.Permanent
+				if f.syncEng != nil && strings.HasPrefix(dt.label, "old pack ") {
+					pid := strings.TrimPrefix(dt.label, "old pack ")
+					if !packHardAllowed[pid] {
+						allowHard = false
+					}
+				}
+				if allowHard {
 					derr = f.backend.Delete(ctx, dt.remoteID)
 				} else {
 					derr = f.backend.Trash(ctx, dt.remoteID)
@@ -851,10 +888,15 @@ func (f *FS) startMaintenance(ctx context.Context) {
 	f.maintWG.Add(1)
 	go func() {
 		defer f.maintWG.Done()
-		ticker := time.NewTicker(15 * time.Second)
+		tickPeriod := 15 * time.Second
+		if f.syncEng != nil && f.cfg.SyncInterval > 0 && f.cfg.SyncInterval < tickPeriod {
+			tickPeriod = f.cfg.SyncInterval
+		}
+		ticker := time.NewTicker(tickPeriod)
 		defer ticker.Stop()
 		lastAutoGC := time.Now()
 		lastIndexSave := time.Now()
+		lastSync := time.Now()
 
 		for {
 			select {
@@ -886,6 +928,13 @@ func (f *FS) startMaintenance(ctx context.Context) {
 				if time.Since(lastIndexSave) >= 60*time.Second {
 					lastIndexSave = time.Now()
 					_ = f.cache.SaveIndex()
+				}
+				// 1c. Periodic serverless multi-device sync (Pull remote journals + Push committed outbox).
+				if f.syncEng != nil && f.cfg.SyncInterval > 0 && time.Since(lastSync) >= f.cfg.SyncInterval {
+					lastSync = time.Now()
+					if _, serr := f.SyncNow(ctx, false); serr != nil {
+						log.Printf("auto-sync warning: %v", serr)
+					}
 				}
 				// 2. Gear-1 Safe Auto-GC: reclaim 0%-live dead packs only (0 bandwidth!) after GracePeriod.
 				if f.cfg.AutoGCInterval > 0 && time.Since(lastAutoGC) >= f.cfg.AutoGCInterval && f.packer.ActiveUploads() == 0 {

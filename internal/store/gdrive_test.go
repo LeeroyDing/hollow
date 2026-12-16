@@ -125,6 +125,39 @@ func (f *fakeDriveServer) handle(w http.ResponseWriter, r *http.Request) {
 	case strings.HasPrefix(r.URL.Path, "/upload/session/") && r.Method == http.MethodPut:
 		f.handleResumablePut(w, r)
 		return
+	case r.URL.Path == "/changes/startPageToken" && r.Method == http.MethodGet:
+		f.mu.Lock()
+		tok := fmt.Sprintf("%d", len(f.items)+1)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{"startPageToken": tok})
+		return
+	case r.URL.Path == "/changes" && r.Method == http.MethodGet:
+		f.mu.Lock()
+		var changes []map[string]any
+		for _, it := range f.items {
+			if !it.Trashed {
+				changes = append(changes, map[string]any{
+					"removed": false,
+					"file": map[string]any{
+						"id":           it.ID,
+						"name":         it.Name,
+						"parents":      []string{it.ParentID},
+						"size":         fmt.Sprintf("%d", len(it.Data)),
+						"modifiedTime": it.ModTime.Format(time.RFC3339),
+						"trashed":      false,
+					},
+				})
+			}
+		}
+		newTok := fmt.Sprintf("%d", len(f.items)+1)
+		f.mu.Unlock()
+		w.Header().Set("Content-Type", "application/json")
+		_ = json.NewEncoder(w).Encode(map[string]any{
+			"newStartPageToken": newTok,
+			"changes":           changes,
+		})
+		return
 	case r.URL.Path == "/files" && r.Method == http.MethodGet:
 		f.handleList(w, r)
 		return
@@ -526,5 +559,28 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 	packsAfter, err := g.ListPacks(ctx)
 	if err != nil || len(packsAfter) != 2 {
 		t.Fatalf("ListPacks after Trash+Delete expected 2, got %d err=%v", len(packsAfter), err)
+	}
+
+	// 8. SyncObjectStore + Drive changes.list PollSyncChanges!
+	startTok, _, _, err := g.PollSyncChanges(ctx, "")
+	if err != nil || startTok == "" {
+		t.Fatalf("PollSyncChanges(init) failed: tok=%q err=%v", startTok, err)
+	}
+	syncPayload := []byte("encrypted-gdrive-journal-payload")
+	syncID, err := g.PutObject(ctx, "journals/winlab-1/seq_000000000001.jnl.enc", syncPayload)
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	listed, err := g.ListObjects(ctx, "journals/")
+	if err != nil || len(listed) != 1 || listed[0].Name != "journals/winlab-1/seq_000000000001.jnl.enc" {
+		t.Fatalf("ListObjects(journals/) unexpected: %+v err=%v", listed, err)
+	}
+	gotSync, err := g.GetRange(ctx, syncID, 0, -1)
+	if err != nil || !bytes.Equal(gotSync, syncPayload) {
+		t.Fatalf("GetRange sync object mismatch: err=%v", err)
+	}
+	nextTok, changed, reset, err := g.PollSyncChanges(ctx, startTok)
+	if err != nil || reset || nextTok == "" || len(changed) != 1 || changed[0].Name != "journals/winlab-1/seq_000000000001.jnl.enc" {
+		t.Fatalf("PollSyncChanges unexpected: next=%q reset=%v changed=%+v err=%v", nextTok, reset, changed, err)
 	}
 }

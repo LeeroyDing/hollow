@@ -7,6 +7,7 @@
 #   W5: Fast atomic 'hollow rm -r' + 'hollow gc --dead-only --permanent' + 0 staging leak check
 #   W6: Unmount + Cold Remount H:\ with empty cache dir -> 100% SHA-256 bit-exact cloud verification
 #   W7: Real WinFsp directory mountpoint (C:\...\HollowMnt instead of drive letter) + cloud readback
+#   W8: Live Dual-Device Multi-Mount WinFsp CRDT Sync (H: + I: concurrent edits, conflict unlink resolution, Option A dir merge)
 param(
     [string]$Drive = "H:",
     [string]$HollowBin = ""
@@ -321,7 +322,81 @@ try {
         throw "W7 WinFsp directory mount atomic.txt mismatch!"
     }
     Write-Host "[W7 PASS] WinFsp directory mountpoint ($dirMount) cold cloud readback verified!"
-    Write-Host "=== [PASS] Tier-2 Live Windows 11 + WinFsp Suite COMPLETE (W1-W7) ==="
+    Stop-HollowMount
+
+    # --- W8: Live Dual-Device WinFsp Multi-Mount CRDT Sync (H: + I: sharing one encrypted cloud vault!) ---
+    $SyncCloud = Join-Path $Work "sync_cloud"
+    $SyncDataA = Join-Path $Work "sync_dev_a"
+    $SyncDataB = Join-Path $Work "sync_dev_b"
+    $SyncDriveA = $Drive
+    $SyncDriveB = "I:"
+    if (Test-Path "$SyncDriveB\") {
+        $SyncDriveB = Join-Path $Work "SyncMountB"
+    }
+    New-Item -ItemType Directory -Force -Path $SyncCloud, $SyncDataA, $SyncDataB | Out-Null
+    $sharedKey = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef"
+    Invoke-HollowCli @("init", "--data-dir", $SyncDataA, "--backend", "localdir", "--local-dir", $SyncCloud, "--master-key", $sharedKey) | Out-Null
+    Invoke-HollowCli @("init", "--data-dir", $SyncDataB, "--backend", "localdir", "--local-dir", $SyncCloud, "--master-key", $sharedKey) | Out-Null
+
+    $procA = $null
+    $procB = $null
+    try {
+        $argsA = @("mount", "--data-dir", $SyncDataA, "--mode", "fuse", "--volname", "HollowSyncA", "--sync", "--device-id", "win-dev-a", "--sync-interval", "0s", "--quiescence", "1s", "--tiny-quiescence", "1s", "--auto-gc", "0s", "--auto-snapshot=false", "--min-free-mb", "0", $SyncDriveA)
+        $argsB = @("mount", "--data-dir", $SyncDataB, "--mode", "fuse", "--volname", "HollowSyncB", "--sync", "--device-id", "win-dev-b", "--sync-interval", "0s", "--quiescence", "1s", "--tiny-quiescence", "1s", "--auto-gc", "0s", "--auto-snapshot=false", "--min-free-mb", "0", $SyncDriveB)
+        $procA = Start-Process -FilePath $HollowBin -ArgumentList $argsA -PassThru -WindowStyle Hidden
+        $procB = Start-Process -FilePath $HollowBin -ArgumentList $argsB -PassThru -WindowStyle Hidden
+
+        $probeA = Get-MountProbe $SyncDriveA
+        $probeB = Get-MountProbe $SyncDriveB
+        for ($i = 0; $i -lt 100; $i++) {
+            if ((Test-Path (Join-Path $SyncDataA "hollow.sock")) -and (Test-Path $probeA) -and (Test-Path (Join-Path $SyncDataB "hollow.sock")) -and (Test-Path $probeB)) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        if (-not (Test-Path $probeA) -or -not (Test-Path $probeB)) { throw "W8 failed to mount dual WinFsp sync drives!" }
+
+        # 1. Create /shared/doc.txt on Drive A -> sync -> verify on Drive B!
+        New-Item -ItemType Directory -Force -Path (Join-Path $probeA "shared") | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $probeA "shared\doc.txt"), "base-v0")
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
+        if ([System.IO.File]::ReadAllText((Join-Path $probeB "shared\doc.txt")) -ne "base-v0") { throw "W8 initial sync mismatch!" }
+
+        # 2. Divergent offline concurrent edits on BOTH WinFsp drives + Option A concurrent mkdir 'team'!
+        [System.IO.File]::WriteAllText((Join-Path $probeA "shared\doc.txt"), "edited-on-win-dev-a")
+        [System.IO.File]::WriteAllText((Join-Path $probeB "shared\doc.txt"), "edited-on-win-dev-b")
+        New-Item -ItemType Directory -Force -Path (Join-Path $probeA "team") | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $probeA "team\a.txt"), "alpha")
+        New-Item -ItemType Directory -Force -Path (Join-Path $probeB "team") | Out-Null
+        [System.IO.File]::WriteAllText((Join-Path $probeB "team\b.txt"), "beta")
+
+        # Two sync rounds converge both drives
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
+
+        # Option A merged dir 'team' has BOTH a.txt and b.txt on BOTH WinFsp drives!
+        if ([System.IO.File]::ReadAllText((Join-Path $probeA "team\b.txt")) -ne "beta") { throw "W8 Option A merge missing team\b.txt on A!" }
+        if ([System.IO.File]::ReadAllText((Join-Path $probeB "team\a.txt")) -ne "alpha") { throw "W8 Option A merge missing team\a.txt on B!" }
+
+        # Conflict preserved BOTH versions on BOTH drives; deleting conflict copy on Drive B resolves it on Drive A!
+        $confs = Invoke-HollowCli @("conflicts", "--data-dir", $SyncDataB, "--json") | ConvertFrom-Json
+        if ($confs.Count -ne 1) { throw "W8 expected 1 conflict, got $($confs.Count)" }
+        $confRel = $confs[0].path.TrimStart("/").Replace("/", "\")
+        $confFullB = Join-Path $probeB $confRel
+        if (-not (Test-Path $confFullB)) { throw "W8 conflict file not visible on WinFsp Drive B: $confFullB" }
+        Remove-Item -Force $confFullB
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataB) | Out-Null
+        Invoke-HollowCli @("sync", "--data-dir", $SyncDataA) | Out-Null
+        $confsAfter = Invoke-HollowCli @("conflicts", "--data-dir", $SyncDataA, "--json") | ConvertFrom-Json
+        if ($confsAfter.Count -ne 0) { throw "W8 conflict still present on Drive A after delete on Drive B!" }
+
+        Write-Host "[W8 PASS] Live Dual-Device WinFsp CRDT Sync ($SyncDriveA <-> $SyncDriveB): concurrent edits, conflict delete resolution, & Option A dir merge 100% verified!"
+    } finally {
+        if ($null -ne $procA -and -not $procA.HasExited) { Stop-Process -Id $procA.Id -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $procB -and -not $procB.HasExited) { Stop-Process -Id $procB.Id -Force -ErrorAction SilentlyContinue }
+        Start-Sleep -Milliseconds 500
+    }
+    Write-Host "=== [PASS] Tier-2 Live Windows 11 + WinFsp Suite COMPLETE (W1-W8) ==="
 } finally {
     Stop-HollowMount
     Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue

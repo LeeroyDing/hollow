@@ -1,0 +1,171 @@
+package hsync
+
+import (
+	"encoding/json"
+	"fmt"
+
+	"github.com/wspl/hollow/internal/crypto"
+)
+
+const (
+	WireFormatVersion = 1
+
+	PrefixJournals    = "journals/"
+	PrefixCheckpoints = "checkpoints/"
+	PrefixDevices     = "devices/"
+)
+
+var (
+	journalAAD    = []byte("hollow-sync-journal-v1")
+	checkpointAAD = []byte("hollow-sync-checkpoint-v1")
+	heartbeatAAD  = []byte("hollow-sync-heartbeat-v1")
+)
+
+// BlobRecord describes one encrypted blob's location inside an immutable .hpk pack.
+type BlobRecord struct {
+	Hash       string `json:"h"`
+	PackID     string `json:"p"`
+	RemoteID   string `json:"r"`
+	PackOffset int64  `json:"o"`
+	EncLen     int64  `json:"e"`
+	RawLen     int64  `json:"raw"`
+	Flags      uint8  `json:"f"`
+}
+
+// PackRecord describes an immutable cloud .hpk pack and all blobs it contains.
+// Carrying PackRecords inside the JournalBatch guarantees the Pack-Before-Journal invariant:
+// every remote device receives blob/pack locations atomically with the ops referencing them.
+type PackRecord struct {
+	PackID       string       `json:"id"`
+	RemoteID     string       `json:"rid"`
+	Size         int64        `json:"sz"`
+	BlobCount    int          `json:"bc"`
+	CreatedNS    int64        `json:"ts"`
+	OriginDevice string       `json:"dev"`
+	Blobs        []BlobRecord `json:"blobs"`
+}
+
+// JournalBatch is an immutable, append-only batch of CRDT operations authored by one device.
+// Stored encrypted at journals/<DeviceID>/seq_<BatchSeq>.jnl.enc.
+type JournalBatch struct {
+	Version  uint32        `json:"v"`
+	DeviceID string        `json:"dev"`
+	BatchSeq uint64        `json:"bseq"`
+	HLC      HLC           `json:"hlc"`
+	VV       VersionVector `json:"vv"`
+	Packs    []PackRecord  `json:"packs,omitempty"`
+	Ops      []Op          `json:"ops"`
+}
+
+func JournalObjectPath(deviceID string, batchSeq uint64) string {
+	return fmt.Sprintf("%s%s/seq_%012d.jnl.enc", PrefixJournals, deviceID, batchSeq)
+}
+
+func EncodeJournalBatch(masterKey [32]byte, b *JournalBatch) ([]byte, error) {
+	if b.Version == 0 {
+		b.Version = WireFormatVersion
+	}
+	raw, err := json.Marshal(b)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.EncryptEnvelope(masterKey, journalAAD, raw)
+}
+
+func DecodeJournalBatch(masterKey [32]byte, enc []byte) (*JournalBatch, error) {
+	raw, err := crypto.DecryptEnvelope(masterKey, journalAAD, enc)
+	if err != nil {
+		return nil, err
+	}
+	var b JournalBatch
+	if err := json.Unmarshal(raw, &b); err != nil {
+		return nil, fmt.Errorf("decode journal batch: %w", err)
+	}
+	if b.Version != WireFormatVersion {
+		return nil, fmt.Errorf("unsupported journal version %d", b.Version)
+	}
+	return &b, nil
+}
+
+// DeviceHeartbeat advertises a device's liveness and causal observation watermark (for multi-device GC).
+// Stored encrypted at devices/<DeviceID>/hb_<Seq>.hb.enc (append-only, lock-free).
+type DeviceHeartbeat struct {
+	Version    uint32        `json:"v"`
+	DeviceID   string        `json:"dev"`
+	Hostname   string        `json:"host,omitempty"`
+	OS         string        `json:"os,omitempty"`
+	Seq        uint64        `json:"seq"`
+	HLC        HLC           `json:"hlc"`
+	SeenAtNS   int64         `json:"ts"`
+	ObservedVV VersionVector `json:"vv"`
+}
+
+func HeartbeatObjectPath(deviceID string, seq uint64) string {
+	return fmt.Sprintf("%s%s/hb_%012d.hb.enc", PrefixDevices, deviceID, seq)
+}
+
+func EncodeHeartbeat(masterKey [32]byte, hb *DeviceHeartbeat) ([]byte, error) {
+	if hb.Version == 0 {
+		hb.Version = WireFormatVersion
+	}
+	raw, err := json.Marshal(hb)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.EncryptEnvelope(masterKey, heartbeatAAD, raw)
+}
+
+func DecodeHeartbeat(masterKey [32]byte, enc []byte) (*DeviceHeartbeat, error) {
+	raw, err := crypto.DecryptEnvelope(masterKey, heartbeatAAD, enc)
+	if err != nil {
+		return nil, err
+	}
+	var hb DeviceHeartbeat
+	if err := json.Unmarshal(raw, &hb); err != nil {
+		return nil, fmt.Errorf("decode heartbeat: %w", err)
+	}
+	return &hb, nil
+}
+
+// Checkpoint captures a compacted, self-contained CRDT state so newly joining devices
+// do not need to replay the entire history of journals from day zero.
+type Checkpoint struct {
+	Version        uint32                    `json:"v"`
+	DeviceID       string                    `json:"dev"`
+	HLC            HLC                       `json:"hlc"`
+	StableHLC      HLC                       `json:"stable_hlc"`
+	VV             VersionVector             `json:"vv"`
+	MoveOps        []Op                      `json:"move_ops"`
+	Revs           map[string][]FileRevision `json:"revs"`
+	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
+	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
+	PackTombstones []packTombstone           `json:"pack_tombstones,omitempty"`
+	Packs          []PackRecord              `json:"packs,omitempty"`
+}
+
+func CheckpointObjectPath(hlc HLC, deviceID string) string {
+	return fmt.Sprintf("%scp_%016d_%06d_%s.snap.enc", PrefixCheckpoints, hlc.PhysMS, hlc.Logical, deviceID)
+}
+
+func EncodeCheckpoint(masterKey [32]byte, cp *Checkpoint) ([]byte, error) {
+	if cp.Version == 0 {
+		cp.Version = WireFormatVersion
+	}
+	raw, err := json.Marshal(cp)
+	if err != nil {
+		return nil, err
+	}
+	return crypto.EncryptEnvelope(masterKey, checkpointAAD, raw)
+}
+
+func DecodeCheckpoint(masterKey [32]byte, enc []byte) (*Checkpoint, error) {
+	raw, err := crypto.DecryptEnvelope(masterKey, checkpointAAD, enc)
+	if err != nil {
+		return nil, err
+	}
+	var cp Checkpoint
+	if err := json.Unmarshal(raw, &cp); err != nil {
+		return nil, fmt.Errorf("decode checkpoint: %w", err)
+	}
+	return &cp, nil
+}

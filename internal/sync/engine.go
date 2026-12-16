@@ -1,0 +1,1166 @@
+package hsync
+
+import (
+	"context"
+	"encoding/json"
+	"fmt"
+	"sort"
+	"sync"
+	"time"
+
+	"github.com/wspl/hollow/internal/meta"
+)
+
+// CloudObject describes a metadata object stored under a prefix (journals/, checkpoints/, devices/).
+type CloudObject struct {
+	Path     string
+	RemoteID string
+	Size     int64
+	ModTime  time.Time
+}
+
+// ObjectStore is the minimal serverless object-store interface required by the Sync Engine.
+// Any dumb object store (Google Drive, S3, R2, LocalDir) satisfies this without server-side locks.
+type ObjectStore interface {
+	PutObject(ctx context.Context, objPath string, data []byte) (remoteID string, err error)
+	ListObjects(ctx context.Context, prefix string) ([]CloudObject, error)
+	GetObject(ctx context.Context, remoteID string) ([]byte, error)
+	TrashObject(ctx context.Context, remoteID string) error
+	DeleteObject(ctx context.Context, remoteID string) error
+}
+
+// ChangeFeed is an optional fast incremental polling interface (implemented by Google Drive changes.list).
+type ChangeFeed interface {
+	PollChanges(ctx context.Context, pageToken string) (newToken string, objs []CloudObject, fullReset bool, err error)
+}
+
+// RepackMissingBlobFn is invoked during Pre-Push Audit if an offline device's outbox references
+// a blob whose only pack was remotely tombstoned/GC'd while the device was partitioned.
+// It uploads the blob into a fresh immutable pack and returns the new PackRecord.
+type RepackMissingBlobFn func(ctx context.Context, missingHashes []string) (*PackRecord, error)
+
+// EngineConfig configures multi-device sync, offline dedup guardrails, and safe GC horizons.
+type EngineConfig struct {
+	DeviceID        string
+	Hostname        string
+	OS              string
+	MasterKey       [32]byte
+	NowFn           func() time.Time
+	DeviceActiveTTL time.Duration // devices unseen longer than this do not block GC (default 14d)
+	PackGrace       time.Duration // minimum pack age before multi-device GC can tombstone it (default 24h)
+	TombstoneGrace  time.Duration // minimum time after PackTombstone before physical delete (default 24h)
+	DedupLeaseTTL   time.Duration // offline duration after which local packer stops deduping against remote packs (default 12h)
+	ProjOptions     ProjectionOptions
+}
+
+func (c *EngineConfig) fillDefaults() {
+	if c.NowFn == nil {
+		c.NowFn = time.Now
+	}
+	if c.DeviceActiveTTL <= 0 {
+		c.DeviceActiveTTL = 14 * 24 * time.Hour
+	}
+	if c.PackGrace <= 0 {
+		c.PackGrace = 24 * time.Hour
+	}
+	if c.TombstoneGrace <= 0 {
+		c.TombstoneGrace = 24 * time.Hour
+	}
+	if c.DedupLeaseTTL <= 0 {
+		c.DedupLeaseTTL = 12 * time.Hour
+	}
+}
+
+// Engine manages one device's serverless CRDT sync state, outbox, pack catalog, and multi-device GC safety.
+type Engine struct {
+	mu    sync.Mutex
+	cfg   EngineConfig
+	store ObjectStore
+	clock *Clock
+
+	State *CRDTState
+
+	// Local sequence counters
+	nextOpSeq    uint64
+	nextBatchSeq uint64
+	nextHBSeq    uint64
+
+	// Outbox (committed local packs & CRDT ops waiting to be pushed to cloud journals)
+	pendingPacks map[string]PackRecord
+	pendingOps   []Op
+
+	// Known pack & multi-location blob catalog (handles identical blobs uploaded concurrently by 2 devices!)
+	packs    map[string]PackRecord
+	blobLocs map[string][]BlobRecord // blobHash -> all known pack locations
+
+	// Remote observation state
+	appliedObjects map[string]bool // remote object paths already applied (idempotent)
+	devices        map[string]DeviceHeartbeat
+	changeToken    string
+	lastPullAt     time.Time
+	stableHLC      HLC
+}
+
+func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
+	cfg.fillDefaults()
+	return &Engine{
+		cfg:            cfg,
+		store:          st,
+		clock:          NewClock(cfg.DeviceID, cfg.NowFn),
+		State:          NewCRDTState(),
+		pendingPacks:   make(map[string]PackRecord),
+		packs:          make(map[string]PackRecord),
+		blobLocs:       make(map[string][]BlobRecord),
+		appliedObjects: make(map[string]bool),
+		devices:        make(map[string]DeviceHeartbeat),
+	}
+}
+
+func (e *Engine) DeviceID() string { return e.cfg.DeviceID }
+
+func (e *Engine) nextOpIDLocked() OpID {
+	e.nextOpSeq++
+	return OpID{Device: e.cfg.DeviceID, Seq: e.nextOpSeq}
+}
+
+// RegisterLocalPack records a freshly uploaded immutable .hpk pack (Data-Before-Journal invariant).
+// Must be called ONLY AFTER backend PutPack has succeeded.
+func (e *Engine) RegisterLocalPack(pr PackRecord) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if pr.OriginDevice == "" {
+		pr.OriginDevice = e.cfg.DeviceID
+	}
+	e.indexPackLocked(pr)
+	e.pendingPacks[pr.PackID] = pr
+}
+
+func (e *Engine) indexPackLocked(pr PackRecord) {
+	e.packs[pr.PackID] = pr
+	for _, b := range pr.Blobs {
+		if b.PackID == "" {
+			b.PackID = pr.PackID
+		}
+		if b.RemoteID == "" {
+			b.RemoteID = pr.RemoteID
+		}
+		locs := e.blobLocs[b.Hash]
+		found := false
+		for _, existing := range locs {
+			if existing.PackID == b.PackID && existing.PackOffset == b.PackOffset {
+				found = true
+				break
+			}
+		}
+		if !found {
+			e.blobLocs[b.Hash] = append(locs, b)
+		}
+	}
+}
+
+// RecordLocalOp stamps a new local op with HLC + OpID, applies it locally to CRDTState,
+// and appends it to the sync outbox.
+func (e *Engine) RecordLocalOp(op Op) Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.recordLocalOpLocked(op)
+}
+
+func (e *Engine) recordLocalOpLocked(op Op) Op {
+	op.ID = e.nextOpIDLocked()
+	op.HLC = e.clock.Tick()
+	if op.Type == OpMove && op.ParentObjID == TrashObjID && op.CausalVV == nil {
+		op.CausalVV = e.State.VV.Clone()
+	}
+	if op.Type == OpPackTombstone && op.CausalVV == nil {
+		op.CausalVV = e.State.VV.Clone()
+	}
+	e.State.Apply(op)
+	e.pendingOps = append(e.pendingOps, op)
+	return op
+}
+
+// LocalCreateDir creates a new directory under parentObjID.
+func (e *Engine) LocalCreateDir(parentObjID, name string, mode uint32) (objID string, op Op) {
+	return e.LocalCreateDirWithID(NewObjID(), parentObjID, name, mode)
+}
+
+// LocalCreateDirWithID creates a directory using a caller-assigned ObjID.
+func (e *Engine) LocalCreateDirWithID(objID, parentObjID, name string, mode uint32) (string, Op) {
+	if mode == 0 {
+		mode = 0o755
+	}
+	if objID == "" {
+		objID = NewObjID()
+	}
+	op := e.RecordLocalOp(Op{
+		Type:        OpMove,
+		ObjID:       objID,
+		ParentObjID: parentObjID,
+		Name:        name,
+		Kind:        meta.KindDir,
+		Mode:        mode,
+	})
+	return objID, op
+}
+
+// LocalCreateSymlinkWithID creates a symlink using a caller-assigned ObjID.
+func (e *Engine) LocalCreateSymlinkWithID(objID, parentObjID, name, target string, mode uint32, mtimeNS int64) (string, Op, Op) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if mode == 0 {
+		mode = 0o777
+	}
+	if objID == "" {
+		objID = NewObjID()
+	}
+	moveOp := e.recordLocalOpLocked(Op{
+		Type:        OpMove,
+		ObjID:       objID,
+		ParentObjID: parentObjID,
+		Name:        name,
+		Kind:        meta.KindSymlink,
+		Mode:        mode,
+		Target:      target,
+	})
+	putOp := e.recordLocalOpLocked(Op{
+		Type:        OpPutContent,
+		ObjID:       objID,
+		Kind:        meta.KindSymlink,
+		Mode:        mode,
+		MtimeNS:     mtimeNS,
+		Target:      target,
+		ContentHash: ContentFingerprint(meta.KindSymlink, 0, target, nil),
+	})
+	return objID, moveOp, putOp
+}
+
+// LocalCreateAndPutFile atomically records a new file's Move + PutContent (after its blobs are packed).
+func (e *Engine) LocalCreateAndPutFile(parentObjID, name string, mode uint32, size, mtimeNS int64, extents []ExtentRef) (objID string, moveOp, putOp Op) {
+	return e.LocalCreateAndPutFileWithID(NewObjID(), parentObjID, name, mode, size, mtimeNS, extents)
+}
+
+// LocalCreateAndPutFileWithID atomically records a new file's Move + PutContent with a caller-assigned ObjID.
+func (e *Engine) LocalCreateAndPutFileWithID(objID, parentObjID, name string, mode uint32, size, mtimeNS int64, extents []ExtentRef) (string, Op, Op) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if mode == 0 {
+		mode = 0o644
+	}
+	if objID == "" {
+		objID = NewObjID()
+	}
+	moveOp := e.recordLocalOpLocked(Op{
+		Type:        OpMove,
+		ObjID:       objID,
+		ParentObjID: parentObjID,
+		Name:        name,
+		Kind:        meta.KindFile,
+		Mode:        mode,
+	})
+	putOp := e.recordLocalOpLocked(Op{
+		Type:        OpPutContent,
+		ObjID:       objID,
+		Kind:        meta.KindFile,
+		Mode:        mode,
+		Size:        size,
+		MtimeNS:     mtimeNS,
+		ContentHash: ContentFingerprint(meta.KindFile, size, "", extents),
+		Extents:     extents,
+	})
+	return objID, moveOp, putOp
+}
+
+// HasObj returns true if objID is already present in the CRDT node table.
+func (e *Engine) HasObj(objID string) bool {
+	e.mu.Lock()
+	_, ok := e.State.Nodes[objID]
+	e.mu.Unlock()
+	return ok
+}
+
+// LocalPutContent records a new revision on an existing file ObjID descending from explicit baseParents.
+// Using explicit baseParents (the head(s) observed when editing began) guarantees that a concurrent
+// remote edit arriving while a local WriteHandle is open is NEVER silently overwritten!
+func (e *Engine) LocalPutContent(objID string, baseParents []OpID, mode uint32, size, mtimeNS int64, extents []ExtentRef) Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	if baseParents == nil {
+		heads := e.State.ActiveHeads(objID)
+		if len(heads) > 0 {
+			// Supersede ONLY the primary winning head so existing unresolved conflict copies stay safe!
+			baseParents = []OpID{heads[0].OpID}
+		}
+	}
+	return e.recordLocalOpLocked(Op{
+		Type:        OpPutContent,
+		ObjID:       objID,
+		Parents:     baseParents,
+		Kind:        meta.KindFile,
+		Mode:        mode,
+		Size:        size,
+		MtimeNS:     mtimeNS,
+		ContentHash: ContentFingerprint(meta.KindFile, size, "", extents),
+		Extents:     extents,
+	})
+}
+
+// LocalChmod records an HLC-ordered attribute update.
+func (e *Engine) LocalChmod(objID string, mode uint32, mtimeNS int64) Op {
+	return e.RecordLocalOp(Op{
+		Type:    OpChmod,
+		ObjID:   objID,
+		Mode:    mode,
+		MtimeNS: mtimeNS,
+	})
+}
+
+// LivePacks returns all currently known non-tombstoned PackRecords (for SQLite synchronization).
+func (e *Engine) LivePacks() []PackRecord {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := make([]PackRecord, 0, len(e.packs))
+	for pid, pr := range e.packs {
+		if _, tomb := e.State.PackTombstones[pid]; tomb {
+			continue
+		}
+		out = append(out, pr)
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].PackID < out[j].PackID })
+	return out
+}
+
+// EngineStats summarizes live sync status for CLI/UDS reporting.
+type EngineStats struct {
+	DeviceID       string            `json:"device_id"`
+	PendingOps     int               `json:"pending_ops"`
+	PendingPacks   int               `json:"pending_packs"`
+	KnownPacks     int               `json:"known_packs"`
+	TombstonedPack int               `json:"tombstoned_packs"`
+	BatchSeq       uint64            `json:"batch_seq"`
+	OpSeq          uint64            `json:"op_seq"`
+	LastPullAtNS   int64             `json:"last_pull_at_ns"`
+	ActiveDevices  []DeviceHeartbeat `json:"active_devices"`
+	Conflicts      int               `json:"conflicts"`
+}
+
+func (e *Engine) Stats() EngineStats {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	proj := e.State.Project(e.cfg.ProjOptions)
+	var lp int64
+	if !e.lastPullAt.IsZero() {
+		lp = e.lastPullAt.UnixNano()
+	}
+	return EngineStats{
+		DeviceID:       e.cfg.DeviceID,
+		PendingOps:     len(e.pendingOps),
+		PendingPacks:   len(e.pendingPacks),
+		KnownPacks:     len(e.packs),
+		TombstonedPack: len(e.State.PackTombstones),
+		BatchSeq:       e.nextBatchSeq,
+		OpSeq:          e.nextOpSeq,
+		LastPullAtNS:   lp,
+		ActiveDevices:  e.activeDevicesLocked(),
+		Conflicts:      len(proj.Conflicts),
+	}
+}
+
+type engineSnapshot struct {
+	Version        uint32                    `json:"v"`
+	DeviceID       string                    `json:"dev"`
+	NextOpSeq      uint64                    `json:"next_op"`
+	NextBatchSeq   uint64                    `json:"next_batch"`
+	NextHBSeq      uint64                    `json:"next_hb"`
+	ClockLast      HLC                       `json:"clock_last"`
+	VV             VersionVector             `json:"vv"`
+	MoveOps        []Op                      `json:"move_ops"`
+	Revs           map[string][]FileRevision `json:"revs"`
+	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
+	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
+	PackTombstones []packTombstone           `json:"pack_tombstones,omitempty"`
+	Packs          []PackRecord              `json:"packs,omitempty"`
+	PendingPacks   []PackRecord              `json:"pending_packs,omitempty"`
+	PendingOps     []Op                      `json:"pending_ops,omitempty"`
+	AppliedObjects []string                  `json:"applied_objs,omitempty"`
+	Devices        []DeviceHeartbeat         `json:"devices,omitempty"`
+	ChangeToken    string                    `json:"change_token,omitempty"`
+	LastPullAtNS   int64                     `json:"last_pull_ns,omitempty"`
+	StableHLC      HLC                       `json:"stable_hlc,omitempty"`
+}
+
+// MarshalSnapshot serializes the full Engine state for durable atomic storage in SQLite.
+func (e *Engine) MarshalSnapshot() ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	moveOps := make([]Op, len(e.State.MoveLog))
+	for i, ent := range e.State.MoveLog {
+		moveOps[i] = ent.op
+	}
+	revs := make(map[string][]FileRevision, len(e.State.Revs))
+	for id, rm := range e.State.Revs {
+		list := make([]FileRevision, 0, len(rm))
+		for _, r := range rm {
+			list = append(list, r)
+		}
+		revs[id] = list
+	}
+	dropped := make(map[string][]OpID, len(e.State.DroppedRevs))
+	for id, dm := range e.State.DroppedRevs {
+		list := make([]OpID, 0, len(dm))
+		for oid := range dm {
+			list = append(list, oid)
+		}
+		dropped[id] = list
+	}
+	attrs := make(map[string]attrLWW, len(e.State.Attrs))
+	for id, a := range e.State.Attrs {
+		attrs[id] = a
+	}
+	tombs := make([]packTombstone, 0, len(e.State.PackTombstones))
+	for _, pt := range e.State.PackTombstones {
+		tombs = append(tombs, pt)
+	}
+	packs := make([]PackRecord, 0, len(e.packs))
+	for _, pr := range e.packs {
+		packs = append(packs, pr)
+	}
+	pendPacks := make([]PackRecord, 0, len(e.pendingPacks))
+	for _, pr := range e.pendingPacks {
+		pendPacks = append(pendPacks, pr)
+	}
+	pendOps := make([]Op, len(e.pendingOps))
+	copy(pendOps, e.pendingOps)
+	applied := make([]string, 0, len(e.appliedObjects))
+	for p := range e.appliedObjects {
+		applied = append(applied, p)
+	}
+	devs := make([]DeviceHeartbeat, 0, len(e.devices))
+	for _, hb := range e.devices {
+		devs = append(devs, hb)
+	}
+	var lp int64
+	if !e.lastPullAt.IsZero() {
+		lp = e.lastPullAt.UnixNano()
+	}
+
+	e.clock.mu.Lock()
+	clkLast := e.clock.last
+	e.clock.mu.Unlock()
+
+	snap := engineSnapshot{
+		Version:        WireFormatVersion,
+		DeviceID:       e.cfg.DeviceID,
+		NextOpSeq:      e.nextOpSeq,
+		NextBatchSeq:   e.nextBatchSeq,
+		NextHBSeq:      e.nextHBSeq,
+		ClockLast:      clkLast,
+		VV:             e.State.VV.Clone(),
+		MoveOps:        moveOps,
+		Revs:           revs,
+		DroppedRevs:    dropped,
+		Attrs:          attrs,
+		PackTombstones: tombs,
+		Packs:          packs,
+		PendingPacks:   pendPacks,
+		PendingOps:     pendOps,
+		AppliedObjects: applied,
+		Devices:        devs,
+		ChangeToken:    e.changeToken,
+		LastPullAtNS:   lp,
+		StableHLC:      e.stableHLC,
+	}
+	return json.Marshal(snap)
+}
+
+// UnmarshalSnapshot restores durable Engine state from bytes produced by MarshalSnapshot.
+func (e *Engine) UnmarshalSnapshot(raw []byte) error {
+	var snap engineSnapshot
+	if err := json.Unmarshal(raw, &snap); err != nil {
+		return fmt.Errorf("unmarshal sync engine snapshot: %w", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	e.State = NewCRDTState()
+	e.nextOpSeq = snap.NextOpSeq
+	e.nextBatchSeq = snap.NextBatchSeq
+	e.nextHBSeq = snap.NextHBSeq
+	e.clock.SetLast(snap.ClockLast)
+	e.stableHLC = snap.StableHLC
+	e.changeToken = snap.ChangeToken
+	if snap.LastPullAtNS > 0 {
+		e.lastPullAt = time.Unix(0, snap.LastPullAtNS)
+	}
+
+	e.packs = make(map[string]PackRecord, len(snap.Packs))
+	e.blobLocs = make(map[string][]BlobRecord)
+	for _, pr := range snap.Packs {
+		e.indexPackLocked(pr)
+	}
+	e.pendingPacks = make(map[string]PackRecord, len(snap.PendingPacks))
+	for _, pr := range snap.PendingPacks {
+		e.pendingPacks[pr.PackID] = pr
+	}
+	e.pendingOps = make([]Op, len(snap.PendingOps))
+	copy(e.pendingOps, snap.PendingOps)
+
+	for _, op := range snap.MoveOps {
+		e.State.Apply(op)
+	}
+	for id, list := range snap.Revs {
+		rm := make(map[OpID]FileRevision, len(list))
+		for _, r := range list {
+			rm[r.OpID] = r
+			e.State.SeenOps[r.OpID] = true
+			e.State.VV.Record(r.OpID)
+		}
+		e.State.Revs[id] = rm
+	}
+	for id, list := range snap.DroppedRevs {
+		dm := make(map[OpID]bool, len(list))
+		for _, oid := range list {
+			dm[oid] = true
+		}
+		e.State.DroppedRevs[id] = dm
+	}
+	for id, a := range snap.Attrs {
+		e.State.Attrs[id] = a
+	}
+	for _, pt := range snap.PackTombstones {
+		e.State.PackTombstones[pt.PackID] = pt
+	}
+	e.State.VV.Merge(snap.VV)
+
+	e.appliedObjects = make(map[string]bool, len(snap.AppliedObjects))
+	for _, p := range snap.AppliedObjects {
+		e.appliedObjects[p] = true
+	}
+	e.devices = make(map[string]DeviceHeartbeat, len(snap.Devices))
+	for _, hb := range snap.Devices {
+		e.devices[hb.DeviceID] = hb
+	}
+	return nil
+}
+
+// ParseOpID parses "<device>:<seq>" into an OpID.
+func ParseOpID(s string) (OpID, error) {
+	if s == "" {
+		return OpID{}, nil
+	}
+	for i := len(s) - 1; i >= 0; i-- {
+		if s[i] == ':' {
+			var seq uint64
+			if _, err := fmt.Sscanf(s[i+1:], "%d", &seq); err != nil {
+				return OpID{}, fmt.Errorf("invalid op_id %q: %w", s, err)
+			}
+			return OpID{Device: s[:i], Seq: seq}, nil
+		}
+	}
+	return OpID{}, fmt.Errorf("invalid op_id %q", s)
+}
+
+// LocalMove moves or renames one or more ObjIDs (pass all MergedObjIDs for Option A merged dirs!).
+func (e *Engine) LocalMove(objIDs []string, newParentObjID, newName string) []Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	ops := make([]Op, 0, len(objIDs))
+	for _, id := range objIDs {
+		ops = append(ops, e.recordLocalOpLocked(Op{
+			Type:        OpMove,
+			ObjID:       id,
+			ParentObjID: newParentObjID,
+			Name:        newName,
+		}))
+	}
+	return ops
+}
+
+// LocalDelete moves one or more ObjIDs to TRASH_ROOT with the current causal VersionVector.
+func (e *Engine) LocalDelete(objIDs ...string) []Op {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	vv := e.State.VV.Clone()
+	ops := make([]Op, 0, len(objIDs))
+	for _, id := range objIDs {
+		ops = append(ops, e.recordLocalOpLocked(Op{
+			Type:        OpMove,
+			ObjID:       id,
+			ParentObjID: TrashObjID,
+			CausalVV:    vv.Clone(),
+		}))
+	}
+	return ops
+}
+
+// LocalResolveConflict drops a specific concurrent conflict head on objID.
+func (e *Engine) LocalResolveConflict(objID string, dropRev OpID) Op {
+	return e.RecordLocalOp(Op{
+		Type:    OpResolveConflict,
+		ObjID:   objID,
+		DropRev: dropRev,
+	})
+}
+
+// Project computes the deterministic POSIX projection of the current CRDT state.
+func (e *Engine) Project() *Projection {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.State.Project(e.cfg.ProjOptions)
+}
+
+// ProjectWith computes the deterministic POSIX projection using explicit options.
+func (e *Engine) ProjectWith(opt ProjectionOptions) *Projection {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.State.Project(opt)
+}
+
+// LookupLiveBlob returns a live (non-tombstoned) BlobRecord for hash if available.
+func (e *Engine) LookupLiveBlob(hash string) (BlobRecord, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.lookupLiveBlobLocked(hash)
+}
+
+func (e *Engine) lookupLiveBlobLocked(hash string) (BlobRecord, bool) {
+	locs := e.blobLocs[hash]
+	for _, loc := range locs {
+		if _, tomb := e.State.PackTombstones[loc.PackID]; !tomb {
+			return loc, true
+		}
+	}
+	return BlobRecord{}, false
+}
+
+// CanDedupAgainstBlob enforces the Offline Dedup Guard:
+// local Packer may reuse an existing cloud blob ONLY if it lives in a non-tombstoned pack that is
+// either locally created OR verified live within DedupLeaseTTL.
+func (e *Engine) CanDedupAgainstBlob(hash string) (BlobRecord, bool) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	now := e.cfg.NowFn()
+	offlineTooLong := !e.lastPullAt.IsZero() && now.Sub(e.lastPullAt) > e.cfg.DedupLeaseTTL
+	for _, loc := range e.blobLocs[hash] {
+		if _, tomb := e.State.PackTombstones[loc.PackID]; tomb {
+			continue
+		}
+		pr, ok := e.packs[loc.PackID]
+		if !ok {
+			continue
+		}
+		if pr.OriginDevice == e.cfg.DeviceID || !offlineTooLong {
+			return loc, true
+		}
+	}
+	return BlobRecord{}, false
+}
+
+// Pull fetches and idempotently applies all newly published checkpoints, journals, and device heartbeats.
+func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
+	var objs []CloudObject
+	usedFeed := false
+	if cf, ok := e.store.(ChangeFeed); ok {
+		e.mu.Lock()
+		tok := e.changeToken
+		e.mu.Unlock()
+		if tok != "" {
+			newTok, changed, reset, ferr := cf.PollChanges(ctx, tok)
+			if ferr == nil && !reset {
+				usedFeed = true
+				objs = changed
+				e.mu.Lock()
+				e.changeToken = newTok
+				e.mu.Unlock()
+			}
+		}
+	}
+	if !usedFeed {
+		var initTok string
+		if cf, ok := e.store.(ChangeFeed); ok {
+			if tok, _, _, ferr := cf.PollChanges(ctx, ""); ferr == nil {
+				initTok = tok
+			}
+		}
+		for _, pfx := range []string{PrefixCheckpoints, PrefixJournals, PrefixDevices} {
+			list, lerr := e.store.ListObjects(ctx, pfx)
+			if lerr != nil {
+				return 0, fmt.Errorf("list %s: %w", pfx, lerr)
+			}
+			objs = append(objs, list...)
+		}
+		if initTok != "" {
+			e.mu.Lock()
+			e.changeToken = initTok
+			e.mu.Unlock()
+		}
+	}
+
+	var cpObjs, jnlObjs, hbObjs []CloudObject
+	e.mu.Lock()
+	for _, o := range objs {
+		if e.appliedObjects[o.Path] {
+			continue
+		}
+		switch {
+		case hasPrefix(o.Path, PrefixCheckpoints):
+			cpObjs = append(cpObjs, o)
+		case hasPrefix(o.Path, PrefixJournals):
+			jnlObjs = append(jnlObjs, o)
+		case hasPrefix(o.Path, PrefixDevices):
+			hbObjs = append(hbObjs, o)
+		}
+	}
+	e.mu.Unlock()
+
+	sort.Slice(cpObjs, func(i, j int) bool { return cpObjs[i].Path < cpObjs[j].Path })
+	sort.Slice(jnlObjs, func(i, j int) bool { return jnlObjs[i].Path < jnlObjs[j].Path })
+	sort.Slice(hbObjs, func(i, j int) bool { return hbObjs[i].Path < hbObjs[j].Path })
+
+	if len(cpObjs) > 0 {
+		latest := cpObjs[len(cpObjs)-1]
+		enc, gerr := e.store.GetObject(ctx, latest.RemoteID)
+		if gerr != nil {
+			return 0, fmt.Errorf("get checkpoint %s: %w", latest.Path, gerr)
+		}
+		cp, derr := DecodeCheckpoint(e.cfg.MasterKey, enc)
+		if derr != nil {
+			return 0, fmt.Errorf("decode checkpoint %s: %w", latest.Path, derr)
+		}
+		e.mu.Lock()
+		appliedOps += e.applyCheckpointLocked(cp)
+		for _, o := range cpObjs {
+			e.appliedObjects[o.Path] = true
+		}
+		e.mu.Unlock()
+	}
+
+	for _, o := range jnlObjs {
+		enc, gerr := e.store.GetObject(ctx, o.RemoteID)
+		if gerr != nil {
+			return appliedOps, fmt.Errorf("get journal %s: %w", o.Path, gerr)
+		}
+		batch, derr := DecodeJournalBatch(e.cfg.MasterKey, enc)
+		if derr != nil {
+			return appliedOps, fmt.Errorf("decode journal %s: %w", o.Path, derr)
+		}
+		e.mu.Lock()
+		e.clock.Observe(batch.HLC)
+		for _, pr := range batch.Packs {
+			e.indexPackLocked(pr)
+		}
+		for _, op := range batch.Ops {
+			e.clock.Observe(op.HLC)
+			if e.State.Apply(op) {
+				appliedOps++
+			}
+		}
+		e.appliedObjects[o.Path] = true
+		e.mu.Unlock()
+	}
+
+	for _, o := range hbObjs {
+		enc, gerr := e.store.GetObject(ctx, o.RemoteID)
+		if gerr != nil {
+			continue
+		}
+		hb, derr := DecodeHeartbeat(e.cfg.MasterKey, enc)
+		if derr != nil {
+			continue
+		}
+		e.mu.Lock()
+		cur, ok := e.devices[hb.DeviceID]
+		if !ok || hb.Seq > cur.Seq {
+			e.devices[hb.DeviceID] = *hb
+		}
+		e.appliedObjects[o.Path] = true
+		e.mu.Unlock()
+	}
+
+	e.mu.Lock()
+	e.lastPullAt = e.cfg.NowFn()
+	e.mu.Unlock()
+	return appliedOps, nil
+}
+
+func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
+	applied := 0
+	e.clock.Observe(cp.HLC)
+	if cp.StableHLC.Compare(e.stableHLC) > 0 {
+		e.stableHLC = cp.StableHLC
+	}
+	for _, pr := range cp.Packs {
+		e.indexPackLocked(pr)
+	}
+	for _, op := range cp.MoveOps {
+		if e.State.Apply(op) {
+			applied++
+		}
+	}
+	for objID, revs := range cp.Revs {
+		rm, ok := e.State.Revs[objID]
+		if !ok {
+			rm = make(map[OpID]FileRevision, len(revs))
+			e.State.Revs[objID] = rm
+		}
+		for _, r := range revs {
+			if _, exists := rm[r.OpID]; !exists {
+				rm[r.OpID] = r
+				e.State.SeenOps[r.OpID] = true
+				e.State.VV.Record(r.OpID)
+				applied++
+			}
+		}
+	}
+	for objID, drops := range cp.DroppedRevs {
+		dm, ok := e.State.DroppedRevs[objID]
+		if !ok {
+			dm = make(map[OpID]bool, len(drops))
+			e.State.DroppedRevs[objID] = dm
+		}
+		for _, id := range drops {
+			dm[id] = true
+		}
+	}
+	for objID, a := range cp.Attrs {
+		cur, ok := e.State.Attrs[objID]
+		if !ok || a.HLC.Compare(cur.HLC) > 0 {
+			e.State.Attrs[objID] = a
+		}
+	}
+	for _, pt := range cp.PackTombstones {
+		cur, ok := e.State.PackTombstones[pt.PackID]
+		if !ok || pt.HLC.Compare(cur.HLC) > 0 {
+			e.State.PackTombstones[pt.PackID] = pt
+		}
+	}
+	e.State.VV.Merge(cp.VV)
+	return applied
+}
+
+// Push runs Pull + Pre-Push Audit (re-uploading any blob whose pack was tombstoned while offline),
+// rebases any ancient outbox op older than StableHLC, uploads ONE encrypted JournalBatch, and publishes a heartbeat.
+func (e *Engine) Push(ctx context.Context, repackMissing RepackMissingBlobFn) (pushedOps int, err error) {
+	if _, err := e.Pull(ctx); err != nil {
+		return 0, fmt.Errorf("pre-push pull: %w", err)
+	}
+
+	e.mu.Lock()
+	if len(e.pendingOps) == 0 && len(e.pendingPacks) == 0 {
+		e.mu.Unlock()
+		_ = e.PublishHeartbeat(ctx)
+		return 0, nil
+	}
+	missingSet := make(map[string]bool)
+	for _, op := range e.pendingOps {
+		if op.Type != OpPutContent {
+			continue
+		}
+		for _, ext := range op.Extents {
+			if _, ok := e.lookupLiveBlobLocked(ext.BlobHash); !ok {
+				missingSet[ext.BlobHash] = true
+			}
+		}
+	}
+	e.mu.Unlock()
+
+	if len(missingSet) > 0 {
+		if repackMissing == nil {
+			return 0, fmt.Errorf("pre-push audit: %d blobs belong to tombstoned/deleted packs and no repack callback provided", len(missingSet))
+		}
+		hashes := make([]string, 0, len(missingSet))
+		for h := range missingSet {
+			hashes = append(hashes, h)
+		}
+		sort.Strings(hashes)
+		freshPack, rerr := repackMissing(ctx, hashes)
+		if rerr != nil {
+			return 0, fmt.Errorf("pre-push audit repack %d blobs: %w", len(hashes), rerr)
+		}
+		if freshPack != nil {
+			e.RegisterLocalPack(*freshPack)
+		}
+	}
+
+	e.mu.Lock()
+	if !e.stableHLC.IsZero() {
+		for i := range e.pendingOps {
+			if e.pendingOps[i].HLC.Compare(e.stableHLC) <= 0 {
+				e.pendingOps[i].HLC = e.clock.Tick()
+				e.State.Apply(e.pendingOps[i])
+			}
+		}
+	}
+	packs := make([]PackRecord, 0, len(e.pendingPacks))
+	for _, pr := range e.pendingPacks {
+		packs = append(packs, pr)
+	}
+	sort.Slice(packs, func(i, j int) bool { return packs[i].PackID < packs[j].PackID })
+
+	ops := make([]Op, len(e.pendingOps))
+	copy(ops, e.pendingOps)
+
+	batchSeq := e.nextBatchSeq + 1
+	batch := &JournalBatch{
+		Version:  WireFormatVersion,
+		DeviceID: e.cfg.DeviceID,
+		BatchSeq: batchSeq,
+		HLC:      e.clock.Tick(),
+		VV:       e.State.VV.Clone(),
+		Packs:    packs,
+		Ops:      ops,
+	}
+	objPath := JournalObjectPath(e.cfg.DeviceID, batchSeq)
+	e.mu.Unlock()
+
+	enc, err := EncodeJournalBatch(e.cfg.MasterKey, batch)
+	if err != nil {
+		return 0, err
+	}
+	if _, err := e.store.PutObject(ctx, objPath, enc); err != nil {
+		return 0, fmt.Errorf("put journal %s: %w", objPath, err)
+	}
+
+	e.mu.Lock()
+	e.nextBatchSeq = batchSeq
+	e.appliedObjects[objPath] = true
+	for _, pr := range packs {
+		delete(e.pendingPacks, pr.PackID)
+	}
+	if len(ops) <= len(e.pendingOps) {
+		e.pendingOps = e.pendingOps[len(ops):]
+	} else {
+		e.pendingOps = nil
+	}
+	e.mu.Unlock()
+
+	_ = e.PublishHeartbeat(ctx)
+	return len(ops), nil
+}
+
+// PublishHeartbeat writes an encrypted DeviceHeartbeat advertising this device's ObservedVV.
+func (e *Engine) PublishHeartbeat(ctx context.Context) error {
+	e.mu.Lock()
+	seq := e.nextHBSeq + 1
+	hb := &DeviceHeartbeat{
+		Version:    WireFormatVersion,
+		DeviceID:   e.cfg.DeviceID,
+		Hostname:   e.cfg.Hostname,
+		OS:         e.cfg.OS,
+		Seq:        seq,
+		HLC:        e.clock.Tick(),
+		SeenAtNS:   e.cfg.NowFn().UnixNano(),
+		ObservedVV: e.State.VV.Clone(),
+	}
+	objPath := HeartbeatObjectPath(e.cfg.DeviceID, seq)
+	e.mu.Unlock()
+
+	enc, err := EncodeHeartbeat(e.cfg.MasterKey, hb)
+	if err != nil {
+		return err
+	}
+	if _, err := e.store.PutObject(ctx, objPath, enc); err != nil {
+		return err
+	}
+	e.mu.Lock()
+	e.nextHBSeq = seq
+	e.devices[e.cfg.DeviceID] = *hb
+	e.appliedObjects[objPath] = true
+	e.mu.Unlock()
+	return nil
+}
+
+// WriteCheckpoint persists a full encrypted Checkpoint to cloud so new devices catch up in 1 GET.
+func (e *Engine) WriteCheckpoint(ctx context.Context) (string, error) {
+	e.mu.Lock()
+	moveOps := make([]Op, len(e.State.MoveLog))
+	for i, ent := range e.State.MoveLog {
+		moveOps[i] = ent.op
+	}
+	revs := make(map[string][]FileRevision, len(e.State.Revs))
+	for id, rm := range e.State.Revs {
+		list := make([]FileRevision, 0, len(rm))
+		for _, r := range rm {
+			list = append(list, r)
+		}
+		revs[id] = list
+	}
+	dropped := make(map[string][]OpID, len(e.State.DroppedRevs))
+	for id, dm := range e.State.DroppedRevs {
+		list := make([]OpID, 0, len(dm))
+		for oid := range dm {
+			list = append(list, oid)
+		}
+		dropped[id] = list
+	}
+	attrs := make(map[string]attrLWW, len(e.State.Attrs))
+	for id, a := range e.State.Attrs {
+		attrs[id] = a
+	}
+	tombs := make([]packTombstone, 0, len(e.State.PackTombstones))
+	for _, pt := range e.State.PackTombstones {
+		tombs = append(tombs, pt)
+	}
+	packs := make([]PackRecord, 0, len(e.packs))
+	for _, pr := range e.packs {
+		packs = append(packs, pr)
+	}
+	hlc := e.clock.Tick()
+	cp := &Checkpoint{
+		Version:        WireFormatVersion,
+		DeviceID:       e.cfg.DeviceID,
+		HLC:            hlc,
+		StableHLC:      e.stableHLC,
+		VV:             e.State.VV.Clone(),
+		MoveOps:        moveOps,
+		Revs:           revs,
+		DroppedRevs:    dropped,
+		Attrs:          attrs,
+		PackTombstones: tombs,
+		Packs:          packs,
+	}
+	objPath := CheckpointObjectPath(hlc, e.cfg.DeviceID)
+	e.mu.Unlock()
+
+	enc, err := EncodeCheckpoint(e.cfg.MasterKey, cp)
+	if err != nil {
+		return "", err
+	}
+	if _, err := e.store.PutObject(ctx, objPath, enc); err != nil {
+		return "", err
+	}
+	e.mu.Lock()
+	e.appliedObjects[objPath] = true
+	e.mu.Unlock()
+	return objPath, nil
+}
+
+// ActiveDevices returns all devices seen within DeviceActiveTTL.
+func (e *Engine) ActiveDevices() []DeviceHeartbeat {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	return e.activeDevicesLocked()
+}
+
+func (e *Engine) activeDevicesLocked() []DeviceHeartbeat {
+	now := e.cfg.NowFn()
+	var out []DeviceHeartbeat
+	for _, hb := range e.devices {
+		if now.Sub(time.Unix(0, hb.SeenAtNS)) <= e.cfg.DeviceActiveTTL {
+			out = append(out, hb)
+		}
+	}
+	sort.Slice(out, func(i, j int) bool { return out[i].DeviceID < out[j].DeviceID })
+	return out
+}
+
+// GCPackSafety evaluates whether packID can safely be tombstoned (Phase 1) or physically deleted (Phase 2)
+// across a multi-device vault without risking dangling blobs on any offline device.
+func (e *Engine) GCPackSafety(packID string, extraPinnedBlobs map[string]bool) (canTombstone bool, canHardDelete bool, reason string) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+
+	pr, ok := e.packs[packID]
+	if !ok {
+		return false, false, "unknown pack"
+	}
+
+	proj := e.State.Project(ProjectionOptions{})
+	neededBlobs := make(map[string]bool, len(proj.LiveBlobs)+len(extraPinnedBlobs))
+	for h := range proj.LiveBlobs {
+		neededBlobs[h] = true
+	}
+	for h := range extraPinnedBlobs {
+		neededBlobs[h] = true
+	}
+
+	// Protect blobs of recently trashed nodes whose Delete has NOT yet been observed by all active devices!
+	activeDevs := e.activeDevicesLocked()
+	for id, n := range e.State.Nodes {
+		if n.ParentObjID != TrashObjID {
+			continue
+		}
+		deleteObservedByAll := true
+		for _, dev := range activeDevs {
+			if dev.DeviceID == e.cfg.DeviceID {
+				continue
+			}
+			if !dev.ObservedVV.Observed(n.LastMoveOpID) {
+				deleteObservedByAll = false
+				break
+			}
+		}
+		if !deleteObservedByAll {
+			for _, rev := range e.State.Revs[id] {
+				for _, ext := range rev.Extents {
+					neededBlobs[ext.BlobHash] = true
+				}
+			}
+		}
+	}
+
+	for _, b := range pr.Blobs {
+		if !neededBlobs[b.Hash] {
+			continue
+		}
+		hasOtherLivePack := false
+		for _, loc := range e.blobLocs[b.Hash] {
+			if loc.PackID == packID {
+				continue
+			}
+			if _, tomb := e.State.PackTombstones[loc.PackID]; !tomb {
+				hasOtherLivePack = true
+				break
+			}
+		}
+		if !hasOtherLivePack {
+			return false, false, "contains live or unstabilized blob " + shortHex(b.Hash)
+		}
+	}
+
+	multiDevice := false
+	for _, d := range activeDevs {
+		if d.DeviceID != e.cfg.DeviceID {
+			multiDevice = true
+			break
+		}
+	}
+
+	now := e.cfg.NowFn()
+	pt, alreadyTombstoned := e.State.PackTombstones[packID]
+	if !alreadyTombstoned {
+		if multiDevice && pr.CreatedNS > 0 && now.Sub(time.Unix(0, pr.CreatedNS)) < e.cfg.PackGrace {
+			return false, false, "within multi-device pack grace period"
+		}
+		return true, !multiDevice, "ready for phase-1 tombstone"
+	}
+
+	if !multiDevice {
+		return false, true, "single-device tombstoned pack ready for hard delete"
+	}
+	if now.Sub(time.UnixMilli(pt.HLC.PhysMS)) < e.cfg.TombstoneGrace {
+		return false, false, "within phase-2 tombstone grace period"
+	}
+	for _, d := range activeDevs {
+		if d.DeviceID == e.cfg.DeviceID {
+			continue
+		}
+		if !d.ObservedVV.Observed(pt.OpID) {
+			return false, false, "active device " + d.DeviceID + " has not observed tombstone yet"
+		}
+	}
+	return false, true, "safe for phase-2 physical delete"
+}
+
+// TombstonePack emits an OpPackTombstone into the CRDT log (Phase 1 of multi-device safe GC).
+func (e *Engine) TombstonePack(packID string) Op {
+	return e.RecordLocalOp(Op{
+		Type:   OpPackTombstone,
+		PackID: packID,
+	})
+}
+
+func hasPrefix(s, pfx string) bool {
+	return len(s) >= len(pfx) && s[:len(pfx)] == pfx
+}

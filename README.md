@@ -25,6 +25,7 @@ It lets you transparently offload cold project directories and media archives to
 - **Client-side encryption & dedup**: Content-addressed BLAKE3-256 deduplication, optional fast Zstd compression, and per-blob/per-64 KiB-frame XChaCha20-Poly1305 AEAD encryption.
 - **Pack-based storage for high-RTT clouds**: Groups small files by directory into immutable `16–64 MiB` `.hpk` packs to eliminate per-file API overhead, with adaptive single-range, directory-pack, and sequential lookahead cold reads.
 - **Cloud-tuned cache engine (`S3-GDSF + GhostBig + SeqBypass`)**: Two-tier DRAM ring + persistent SSD cache that isolates one-hit scans, bypasses SSD writes for sequential streams, prioritizes media head/tail metadata frames, and enforces low-disk safety floors (`--min-free-mb`).
+- **Serverless multi-device CRDT sync**: Lock-free, end-to-end encrypted per-device journals (`journals/`, `checkpoints/`, `devices/`) over dumb object storage (including Google Drive `changes.list`), using Kleppmann Move-Tree CRDT (cycle-free), causal Edit-Wins deletion/resurrection, per-file multi-value conflict copies (zero conflict storms), Option A concurrent directory auto-merge, and two-phase multi-device safe GC.
 - **Snapshots, two-gear GC, & disaster recovery**: Instant read-only `.snapshots/<name>/` views, zero-bandwidth dead-pack GC (Gear 1), zero-decrypt sparse/tiny-pack compaction (Gear 2), and encrypted cloud metadata snapshots for blank-machine recovery.
 
 ## Build
@@ -85,6 +86,25 @@ hollow flush
 hollow pin /offloads/old-project
 hollow evict /offloads/old-project
 hollow restore ~/Projects/old-project
+```
+
+### Serverless Multi-Device Sync
+
+```bash
+# On a second machine (macOS / Linux / Windows), join the same vault using the master key:
+hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vault
+
+# Mount with serverless CRDT sync enabled on each device:
+hollow mount --sync --device-id macbook ~/HollowMnt
+hollow mount --sync --device-id winlab H:
+
+# Inspect sync state, active peers, and conflicts (all support --json)
+hollow sync
+hollow sync status --json
+hollow sync checkpoint
+hollow devices --json
+hollow conflicts --json
+hollow resolve "/path/to/file (conflict-winlab-3).txt"   # or simply delete the conflict file in Finder/Explorer
 ```
 
 ### Snapshots, GC & Disaster Recovery

@@ -43,3 +43,16 @@ type Backend interface {
 	// Stats returns transfer counters.
 	Stats() *Stats
 }
+
+// SyncObjectStore extends Backend with prefix-based encrypted metadata objects
+// (journals/, checkpoints/, devices/) for lock-free multi-device sync.
+type SyncObjectStore interface {
+	PutObject(ctx context.Context, objPath string, data []byte) (remoteID string, err error)
+	ListObjects(ctx context.Context, prefix string) ([]SnapshotInfo, error)
+}
+
+// SyncChangeFeed provides incremental change polling (e.g. Google Drive changes.list)
+// so multi-device polling costs a single HTTP request regardless of device count.
+type SyncChangeFeed interface {
+	PollSyncChanges(ctx context.Context, pageToken string) (newToken string, objs []SnapshotInfo, fullReset bool, err error)
+}

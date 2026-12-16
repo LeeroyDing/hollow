@@ -127,7 +127,6 @@ func normalizePolicy(p string) (string, error) {
 
 func (f *FS) onPackerFileSynced(events []pack.FileSyncEvent) {
 	f.jobsMu.Lock()
-	defer f.jobsMu.Unlock()
 	for _, ev := range events {
 		jid, ok := f.inoToJob[ev.Ino]
 		if !ok {
@@ -143,6 +142,13 @@ func (f *FS) onPackerFileSynced(events []pack.FileSyncEvent) {
 			if ev.FullyDeduped {
 				j.dedupedFiles++
 			}
+		}
+	}
+	f.jobsMu.Unlock()
+
+	if f.syncEng != nil {
+		for _, ev := range events {
+			f.syncOnFileCommitted(ev)
 		}
 	}
 }
@@ -659,6 +665,8 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		removeAllForce(stagedRoot)
 	}
 
+	f.syncEnsureDirChain(vaultRelPath)
+	f.syncEnsureSubtreeStructure(rootDir.Ino)
 	_ = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
 	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos)
 	f.packer.Notify()

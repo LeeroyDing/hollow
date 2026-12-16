@@ -135,6 +135,14 @@ func main() {
 		err = runPurge(args)
 	case "snap":
 		err = runSnap(args)
+	case "sync":
+		err = runSync(args)
+	case "devices":
+		err = runDevices(args)
+	case "conflicts":
+		err = runConflicts(args)
+	case "resolve":
+		err = runResolve(args)
 	case "snapshot":
 		err = runSnapshot(args)
 	case "recover":
@@ -170,6 +178,10 @@ Commands:
   job      Manage upload jobs (cancel [--restore] <job_id>)
   restore  Hydrate an offloaded folder back into a real local directory
   snap     Manage point-in-time filesystem snapshots (create | list | delete)
+  sync     Run serverless multi-device CRDT sync (now | status | checkpoint)
+  devices  List active devices participating in multi-device sync
+  conflicts List projected conflict copies across the vault
+  resolve  Resolve a projected conflict copy by path
   gc       Reclaim dead packs, compact sparse packs & merge tiny packs (zero-decrypt)
   rm       Fast atomic delete of a file or subtree (bypasses FUSE IPC; use -r for dirs)
   purge    Delete a path from active tree AND all snapshots, then scrub cloud packs
@@ -193,14 +205,24 @@ func runInit(args []string) error {
 	rcloneSec := fs.String("rclone-section", "gdrive", "section name in rclone.conf")
 	vaultFolder := fs.String("vault-folder", "hollow-vault", "folder path on Google Drive")
 	proxyURL := fs.String("proxy", "", "optional HTTP/HTTPS proxy URL (else uses HTTPS_PROXY)")
+	masterKeyHex := fs.String("master-key", "", "optional 64-hex master key to join an existing multi-device vault")
 	_ = fs.Parse(args)
 
 	if err := os.MkdirAll(*dataDir, 0o700); err != nil {
 		return err
 	}
-	keyBytes, err := crypto.RandomBytes(32)
-	if err != nil {
-		return err
+	mkHex := strings.TrimSpace(*masterKeyHex)
+	if mkHex != "" {
+		kb, err := hex.DecodeString(mkHex)
+		if err != nil || len(kb) != 32 {
+			return errors.New("--master-key must be 64 hex characters (32 bytes)")
+		}
+	} else {
+		keyBytes, err := crypto.RandomBytes(32)
+		if err != nil {
+			return err
+		}
+		mkHex = hex.EncodeToString(keyBytes)
 	}
 	cfg := VaultConfig{
 		Backend:     *backend,
@@ -209,7 +231,7 @@ func runInit(args []string) error {
 		RcloneSec:   *rcloneSec,
 		VaultFolder: *vaultFolder,
 		ProxyURL:    *proxyURL,
-		MasterKey:   hex.EncodeToString(keyBytes),
+		MasterKey:   mkHex,
 	}
 	if cfg.Backend == "localdir" && cfg.LocalDir == "" {
 		cfg.LocalDir = filepath.Join(*dataDir, "cloud-local")
@@ -270,6 +292,9 @@ func runMount(args []string) error {
 	autoGC := fs.Duration("auto-gc", time.Hour, "Gear-1 automatic dead-pack GC interval (0 disables; 0 bandwidth, uses Trash)")
 	autoGCGrace := fs.Duration("auto-gc-grace", 24*time.Hour, "minimum pack age before automatic GC removes a 0%-live pack")
 	autoRepack := fs.Bool("auto-repack", false, "Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)")
+	syncEnabled := fs.Bool("sync", false, "enable serverless multi-device CRDT sync (encrypted per-device journals)")
+	deviceID := fs.String("device-id", "", "optional explicit device ID for multi-device sync (auto-generated & persisted if empty)")
+	syncInterval := fs.Duration("sync-interval", 5*time.Second, "background sync pull/push interval when --sync is enabled (0 disables background loop)")
 	_ = fs.Parse(args)
 
 	if fs.NArg() < 1 {
@@ -347,6 +372,9 @@ func runMount(args []string) error {
 	vcfg.AutoGCInterval = *autoGC
 	vcfg.AutoGCGrace = *autoGCGrace
 	vcfg.AutoRepack = *autoRepack
+	vcfg.SyncEnabled = *syncEnabled
+	vcfg.DeviceID = *deviceID
+	vcfg.SyncInterval = *syncInterval
 	hfs := vfs.New(vcfg, pcfg, masterKey, m, c, backend)
 	hfs.Start(ctx)
 	defer hfs.Stop()
@@ -885,4 +913,127 @@ func runSnap(args []string) error {
 	default:
 		return fmt.Errorf("unknown snap subcommand %q (expected create|list|delete)", sub)
 	}
+}
+
+func runSync(args []string) error {
+	sub := "now"
+	subArgs := args
+	if len(args) > 0 && !strings.HasPrefix(args[0], "-") {
+		sub = args[0]
+		subArgs = args[1:]
+	}
+	fs := flag.NewFlagSet("sync", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+	noFlush := fs.Bool("no-flush", false, "skip flushing pending dirty files before syncing")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(subArgs)
+
+	cli := control.NewClient(sockPath(*dataDir))
+	switch sub {
+	case "now":
+		rep, err := cli.SyncNow(!*noFlush)
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(rep)
+		}
+		fmt.Printf("synced device=%s pulled=%d pushed=%d conflicts=%d active_devices=%d\n",
+			rep.DeviceID, rep.PulledOps, rep.PushedOps, rep.Conflicts, rep.ActiveDevs)
+		return nil
+	case "status":
+		st, err := cli.SyncStatus()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(st)
+		}
+		fmt.Printf("Device:        %s\n", st.DeviceID)
+		fmt.Printf("Journal Seq:   batch=%d op=%d (pending_ops=%d pending_packs=%d)\n", st.BatchSeq, st.OpSeq, st.PendingOps, st.PendingPacks)
+		fmt.Printf("Packs:         known=%d tombstoned=%d\n", st.KnownPacks, st.TombstonedPack)
+		fmt.Printf("Conflicts:     %d\n", st.Conflicts)
+		fmt.Printf("Active Devs:   %d\n", len(st.ActiveDevices))
+		return nil
+	case "checkpoint":
+		resp, err := cli.SyncCheckpoint()
+		if err != nil {
+			return err
+		}
+		if *asJSON {
+			return printJSON(resp)
+		}
+		fmt.Printf("uploaded encrypted sync checkpoint: %s\n", resp.Path)
+		return nil
+	default:
+		return fmt.Errorf("unknown sync subcommand %q (expected now|status|checkpoint)", sub)
+	}
+}
+
+func runDevices(args []string) error {
+	fs := flag.NewFlagSet("devices", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	cli := control.NewClient(sockPath(*dataDir))
+	st, err := cli.SyncStatus()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(st.ActiveDevices)
+	}
+	if len(st.ActiveDevices) == 0 {
+		fmt.Println("no active devices seen yet (run 'hollow sync' first)")
+		return nil
+	}
+	for _, d := range st.ActiveDevices {
+		self := ""
+		if d.DeviceID == st.DeviceID {
+			self = " (this device)"
+		}
+		fmt.Printf("%-20s  os=%-8s  hb_seq=%-5d  seen=%s%s\n",
+			d.DeviceID, d.OS, d.Seq, time.Unix(0, d.SeenAtNS).Format("2006-01-02 15:04:05"), self)
+	}
+	return nil
+}
+
+func runConflicts(args []string) error {
+	fs := flag.NewFlagSet("conflicts", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	cli := control.NewClient(sockPath(*dataDir))
+	list, err := cli.SyncConflicts()
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(list)
+	}
+	if len(list) == 0 {
+		fmt.Println("no unresolved conflicts")
+		return nil
+	}
+	for _, c := range list {
+		fmt.Printf("[%-7s] %s  (primary=%s size=%d rev=%s)\n", c.Kind, c.Path, c.PrimaryPath, c.Size, c.RevID)
+	}
+	return nil
+}
+
+func runResolve(args []string) error {
+	fs := flag.NewFlagSet("resolve", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
+	_ = fs.Parse(args)
+	if fs.NArg() < 1 {
+		return errors.New("usage: hollow resolve [--data-dir ...] <conflict-vault-path>")
+	}
+	cli := control.NewClient(sockPath(*dataDir))
+	if err := cli.SyncResolve(fs.Arg(0)); err != nil {
+		return err
+	}
+	fmt.Printf("resolved conflict %s\n", fs.Arg(0))
+	return nil
 }

@@ -176,4 +176,49 @@ func TestControlServerAndClientAllEndpoints(t *testing.T) {
 	if _, err := cli.CancelJob("nonexistent_job", false); err == nil {
 		t.Error("expected error canceling nonexistent job")
 	}
+
+	// 6. Sync control endpoints (when sync enabled on a separate control server)
+	dir2 := t.TempDir()
+	m2, err := meta.Open(filepath.Join(dir2, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m2.Close()
+	c2, err := cache.New(filepath.Join(dir2, "stg"), filepath.Join(dir2, "cache"), 8<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	vcfg2 := vfs.DefaultConfig()
+	vcfg2.SyncEnabled = true
+	vcfg2.DeviceID = "ctrl-sync-dev"
+	fs2 := vfs.New(vcfg2, pcfg, mk, m2, c2, b)
+	fs2.Start(ctx)
+	defer fs2.Stop()
+
+	sock2 := filepath.Join(sockDir, "s2.sock")
+	srv2, err := StartServer(sock2, mnt, fs2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv2.Close()
+	cli2 := NewClient(sock2)
+
+	if _, err := fs2.Mkdir(1, "synced_dir", 0o755); err != nil {
+		t.Fatal(err)
+	}
+	srep, err := cli2.SyncNow(true)
+	if err != nil || srep.DeviceID != "ctrl-sync-dev" || srep.PushedOps < 1 {
+		t.Fatalf("SyncNow: %+v err=%v", srep, err)
+	}
+	sst, err := cli2.SyncStatus()
+	if err != nil || sst.DeviceID != "ctrl-sync-dev" {
+		t.Fatalf("SyncStatus: %+v err=%v", sst, err)
+	}
+	cpResp, err := cli2.SyncCheckpoint()
+	if err != nil || cpResp.Path == "" {
+		t.Fatalf("SyncCheckpoint: %+v err=%v", cpResp, err)
+	}
+	if confs, err := cli2.SyncConflicts(); err != nil || len(confs) != 0 {
+		t.Fatalf("SyncConflicts: %+v err=%v", confs, err)
+	}
 }

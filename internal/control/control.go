@@ -14,6 +14,7 @@ import (
 
 	"github.com/wspl/hollow/internal/cache"
 	"github.com/wspl/hollow/internal/meta"
+	hsync "github.com/wspl/hollow/internal/sync"
 	"github.com/wspl/hollow/internal/vfs"
 )
 
@@ -83,6 +84,14 @@ type SnapReq struct {
 	Note string `json:"note,omitempty"`
 }
 
+type SyncNowReq struct {
+	Flush bool `json:"flush"`
+}
+
+type SyncCheckpointResp struct {
+	Path string `json:"path"`
+}
+
 type PathReq struct {
 	Path      string `json:"path"`
 	VaultPath string `json:"vault_path,omitempty"`
@@ -144,6 +153,11 @@ func StartServer(sockPath, mountPoint string, hfs *vfs.FS) (*Server, error) {
 	mux.HandleFunc("/snap/create", s.handleSnapCreate)
 	mux.HandleFunc("/snap/list", s.handleSnapList)
 	mux.HandleFunc("/snap/delete", s.handleSnapDelete)
+	mux.HandleFunc("/sync/now", s.handleSyncNow)
+	mux.HandleFunc("/sync/status", s.handleSyncStatus)
+	mux.HandleFunc("/sync/checkpoint", s.handleSyncCheckpoint)
+	mux.HandleFunc("/sync/conflicts", s.handleSyncConflicts)
+	mux.HandleFunc("/sync/resolve", s.handleSyncResolve)
 
 	s.srv = &http.Server{Handler: mux}
 	go func() { _ = s.srv.Serve(ln) }()
@@ -393,6 +407,56 @@ func (s *Server) handleSnapDelete(w http.ResponseWriter, r *http.Request) {
 	writeJSON(w, map[string]string{"deleted": req.Name})
 }
 
+func (s *Server) handleSyncNow(w http.ResponseWriter, r *http.Request) {
+	var req SyncNowReq
+	_ = json.NewDecoder(r.Body).Decode(&req)
+	rep, err := s.hfs.SyncNow(r.Context(), req.Flush)
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, rep)
+}
+
+func (s *Server) handleSyncStatus(w http.ResponseWriter, r *http.Request) {
+	st := s.hfs.SyncStatus()
+	if st == nil {
+		http.Error(w, "multi-device sync is not enabled on this mount", 400)
+		return
+	}
+	writeJSON(w, st)
+}
+
+func (s *Server) handleSyncCheckpoint(w http.ResponseWriter, r *http.Request) {
+	p, err := s.hfs.WriteSyncCheckpoint(r.Context())
+	if err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, SyncCheckpointResp{Path: p})
+}
+
+func (s *Server) handleSyncConflicts(w http.ResponseWriter, r *http.Request) {
+	list := s.hfs.SyncConflicts()
+	if list == nil {
+		list = []vfs.ConflictInfo{}
+	}
+	writeJSON(w, list)
+}
+
+func (s *Server) handleSyncResolve(w http.ResponseWriter, r *http.Request) {
+	var req PathReq
+	if err := json.NewDecoder(r.Body).Decode(&req); err != nil {
+		http.Error(w, err.Error(), 400)
+		return
+	}
+	if err := s.hfs.ResolveConflict(req.Path); err != nil {
+		http.Error(w, err.Error(), 500)
+		return
+	}
+	writeJSON(w, map[string]string{"status": "ok"})
+}
+
 // Client talks to a running hollow mount daemon over its Unix domain socket.
 type Client struct {
 	hc *http.Client
@@ -501,4 +565,23 @@ func (c *Client) SnapList() ([]meta.SnapshotRecord, error) {
 }
 func (c *Client) SnapDelete(name string) error {
 	return c.call(http.MethodPost, "/snap/delete", SnapReq{Name: name}, nil)
+}
+func (c *Client) SyncNow(flush bool) (*vfs.SyncReport, error) {
+	var out vfs.SyncReport
+	return &out, c.call(http.MethodPost, "/sync/now", SyncNowReq{Flush: flush}, &out)
+}
+func (c *Client) SyncStatus() (*hsync.EngineStats, error) {
+	var out hsync.EngineStats
+	return &out, c.call(http.MethodGet, "/sync/status", nil, &out)
+}
+func (c *Client) SyncCheckpoint() (*SyncCheckpointResp, error) {
+	var out SyncCheckpointResp
+	return &out, c.call(http.MethodPost, "/sync/checkpoint", nil, &out)
+}
+func (c *Client) SyncConflicts() ([]vfs.ConflictInfo, error) {
+	var out []vfs.ConflictInfo
+	return out, c.call(http.MethodGet, "/sync/conflicts", nil, &out)
+}
+func (c *Client) SyncResolve(conflictPath string) error {
+	return c.call(http.MethodPost, "/sync/resolve", PathReq{Path: conflictPath}, nil)
 }

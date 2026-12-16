@@ -300,8 +300,9 @@ func DecryptFrames(masterKey [32]byte, blobHash [32]byte, startFrame uint64, enc
 
 var snapshotAAD = []byte("hollow-meta-snapshot-v1")
 
-// EncryptSnapshot Zstd-compresses and XChaCha20-Poly1305 encrypts a SQLite metadata snapshot.
-func EncryptSnapshot(masterKey [32]byte, raw []byte) ([]byte, error) {
+// EncryptEnvelope Zstd-compresses and XChaCha20-Poly1305 encrypts an arbitrary metadata payload
+// bound to a domain-separated authenticated associated data (AAD) tag.
+func EncryptEnvelope(masterKey [32]byte, aad []byte, raw []byte) ([]byte, error) {
 	aead, err := chacha20poly1305.NewX(masterKey[:])
 	if err != nil {
 		return nil, err
@@ -313,22 +314,32 @@ func EncryptSnapshot(masterKey [32]byte, raw []byte) ([]byte, error) {
 	}
 	out := make([]byte, len(nonce), len(nonce)+len(comp)+chacha20poly1305.Overhead)
 	copy(out, nonce)
-	return aead.Seal(out, nonce, comp, snapshotAAD), nil
+	return aead.Seal(out, nonce, comp, aad), nil
 }
 
-// DecryptSnapshot decrypts and Zstd-decompresses a metadata snapshot produced by EncryptSnapshot.
-func DecryptSnapshot(masterKey [32]byte, enc []byte) ([]byte, error) {
+// DecryptEnvelope decrypts and Zstd-decompresses a payload produced by EncryptEnvelope.
+func DecryptEnvelope(masterKey [32]byte, aad []byte, enc []byte) ([]byte, error) {
 	if len(enc) < chacha20poly1305.NonceSizeX+chacha20poly1305.Overhead {
-		return nil, errors.New("snapshot ciphertext too short")
+		return nil, errors.New("envelope ciphertext too short")
 	}
 	aead, err := chacha20poly1305.NewX(masterKey[:])
 	if err != nil {
 		return nil, err
 	}
 	nonce := enc[:chacha20poly1305.NonceSizeX]
-	comp, err := aead.Open(nil, nonce, enc[chacha20poly1305.NonceSizeX:], snapshotAAD)
+	comp, err := aead.Open(nil, nonce, enc[chacha20poly1305.NonceSizeX:], aad)
 	if err != nil {
-		return nil, fmt.Errorf("decrypt snapshot: %w", err)
+		return nil, fmt.Errorf("decrypt envelope: %w", err)
 	}
 	return zstdDec.DecodeAll(comp, nil)
+}
+
+// EncryptSnapshot Zstd-compresses and XChaCha20-Poly1305 encrypts a SQLite metadata snapshot.
+func EncryptSnapshot(masterKey [32]byte, raw []byte) ([]byte, error) {
+	return EncryptEnvelope(masterKey, snapshotAAD, raw)
+}
+
+// DecryptSnapshot decrypts and Zstd-decompresses a metadata snapshot produced by EncryptSnapshot.
+func DecryptSnapshot(masterKey [32]byte, enc []byte) ([]byte, error) {
+	return DecryptEnvelope(masterKey, snapshotAAD, enc)
 }

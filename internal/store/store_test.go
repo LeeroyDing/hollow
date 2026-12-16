@@ -34,4 +34,22 @@ func TestLocalDirBackend(t *testing.T) {
 	if err := b.Delete(ctx, rid); err != nil {
 		t.Fatal(err)
 	}
+
+	// Verify SyncObjectStore PutObject + ListObjects + GetRange
+	jData := []byte("encrypted-journal-batch-1")
+	jRid, err := b.PutObject(ctx, "journals/mac-a1/seq_000000000001.jnl.enc", jData)
+	if err != nil {
+		t.Fatalf("PutObject: %v", err)
+	}
+	if _, err := b.PutObject(ctx, "devices/mac-a1/hb_000000000001.hb.enc", []byte("hb")); err != nil {
+		t.Fatalf("PutObject hb: %v", err)
+	}
+	jnls, err := b.ListObjects(ctx, "journals/")
+	if err != nil || len(jnls) != 1 || jnls[0].Name != "journals/mac-a1/seq_000000000001.jnl.enc" {
+		t.Fatalf("ListObjects(journals/) unexpected: %+v err=%v", jnls, err)
+	}
+	gotJ, err := b.GetRange(ctx, jRid, 0, -1)
+	if err != nil || !bytes.Equal(gotJ, jData) {
+		t.Fatalf("GetRange sync object mismatch: err=%v got=%q", err, string(gotJ))
+	}
 }

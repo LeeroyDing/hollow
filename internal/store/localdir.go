@@ -220,4 +220,61 @@ func (l *LocalDir) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 	return out, nil
 }
 
+func (l *LocalDir) PutObject(ctx context.Context, objPath string, data []byte) (string, error) {
+	if err := l.sleep(ctx); err != nil {
+		return "", err
+	}
+	clean := strings.TrimPrefix(filepath.ToSlash(objPath), "/")
+	p := filepath.Join(l.root, "sync", filepath.FromSlash(clean))
+	if err := os.MkdirAll(filepath.Dir(p), 0o700); err != nil {
+		return "", err
+	}
+	tmp := p + ".tmp"
+	if err := os.WriteFile(tmp, data, 0o600); err != nil {
+		return "", err
+	}
+	if err := os.Rename(tmp, p); err != nil {
+		_ = os.Remove(tmp)
+		return "", err
+	}
+	l.stats.PutRequests.Add(1)
+	l.stats.PutBytes.Add(int64(len(data)))
+	return filepath.ToSlash(filepath.Join("sync", filepath.FromSlash(clean))), nil
+}
+
+func (l *LocalDir) ListObjects(ctx context.Context, prefix string) ([]SnapshotInfo, error) {
+	if err := l.sleep(ctx); err != nil {
+		return nil, err
+	}
+	syncRoot := filepath.Join(l.root, "sync")
+	cleanPfx := strings.TrimPrefix(filepath.ToSlash(prefix), "/")
+	var out []SnapshotInfo
+	_ = filepath.WalkDir(syncRoot, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
+			return nil
+		}
+		rel, rerr := filepath.Rel(syncRoot, p)
+		if rerr != nil {
+			return nil
+		}
+		relSlash := filepath.ToSlash(rel)
+		if cleanPfx != "" && !strings.HasPrefix(relSlash, cleanPfx) {
+			return nil
+		}
+		fi, ierr := d.Info()
+		if ierr != nil {
+			return nil
+		}
+		out = append(out, SnapshotInfo{
+			Name:     relSlash,
+			RemoteID: "sync/" + relSlash,
+			Size:     fi.Size(),
+			ModTime:  fi.ModTime(),
+		})
+		return nil
+	})
+	sort.Slice(out, func(i, j int) bool { return out[i].Name < out[j].Name })
+	return out, nil
+}
+
 func (l *LocalDir) Stats() *Stats { return &l.stats }

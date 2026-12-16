@@ -22,6 +22,10 @@ import (
 
 type FileSyncEvent struct {
 	Ino          int64
+	ParentIno    int64
+	Name         string
+	Inode        meta.Inode
+	Extents      []meta.Extent
 	RawBytes     int64
 	DedupedBytes int64
 	FullyDeduped bool
@@ -64,11 +68,13 @@ type Packer struct {
 	meta          *meta.Store
 	cache         *cache.Store
 	backend       store.Backend
-	onCommit      func(inos []int64) // callback to invalidate VFS extent caches
-	onFileSynced  func(events []FileSyncEvent)
-	isOpenWriter  func(ino int64) bool
-	skipIno       func(ino int64) bool
-	cleanupStaged func(ino int64, expectedGen int64, localPath string)
+	onCommit       func(inos []int64) // callback to invalidate VFS extent caches
+	onPackUploaded func(pk meta.Pack, blobs []meta.Blob)
+	onFileSynced   func(events []FileSyncEvent)
+	isOpenWriter   func(ino int64) bool
+	skipIno        func(ino int64) bool
+	dedupGuard     func(blobHash string) bool
+	cleanupStaged  func(ino int64, expectedGen int64, localPath string)
 
 	mu       sync.Mutex
 	inFlight map[int64]bool
@@ -173,6 +179,12 @@ func (p *Packer) unpinBlobs(hashes []string) {
 // checkAndPinExistingBlob atomically checks if hash exists in SQLite blobs and pins it
 // against live CommitGC until the caller finishes CommitPack and calls unpinBlobs.
 func (p *Packer) checkAndPinExistingBlob(hash string) bool {
+	p.mu.Lock()
+	guard := p.dedupGuard
+	p.mu.Unlock()
+	if guard != nil && !guard(hash) {
+		return false
+	}
 	p.gcMu.RLock()
 	p.blobMu.Lock()
 	p.pinnedBlobs[hash]++
@@ -261,6 +273,21 @@ func (p *Packer) SetOpenWriteChecker(fn func(ino int64) bool) {
 func (p *Packer) SetSkipPredicate(fn func(ino int64) bool) {
 	p.mu.Lock()
 	p.skipIno = fn
+	p.mu.Unlock()
+}
+
+// SetPackUploadedCallback installs a callback invoked right after a new immutable pack commits to SQLite.
+func (p *Packer) SetPackUploadedCallback(fn func(pk meta.Pack, blobs []meta.Blob)) {
+	p.mu.Lock()
+	p.onPackUploaded = fn
+	p.mu.Unlock()
+}
+
+// SetBlobDedupGuard installs an offline-safety predicate for content deduplication.
+// Returning false forces Packer to include the blob in a fresh pack rather than referencing a remote pack.
+func (p *Packer) SetBlobDedupGuard(fn func(blobHash string) bool) {
+	p.mu.Lock()
+	p.dedupGuard = fn
 	p.mu.Unlock()
 }
 
@@ -711,7 +738,12 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 					Extents:     nil,
 					NewState:    emptyState,
 				})
-				syncEvents[df.Inode.Ino] = FileSyncEvent{Ino: df.Inode.Ino}
+				syncEvents[df.Inode.Ino] = FileSyncEvent{
+					Ino:       df.Inode.Ino,
+					ParentIno: df.ParentIno,
+					Name:      df.Name,
+					Inode:     df.Inode,
+				}
 				continue
 			}
 
@@ -762,14 +794,22 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 				newState = meta.StateCachedClean
 				toCache = append(toCache, stagedBlob{hash: hHex, raw: raw})
 			}
+			exts := []meta.Extent{{FileOffset: 0, Length: int64(len(raw)), BlobHash: hHex}}
 			fileCommits = append(fileCommits, meta.FileExtentCommit{
 				Ino:         df.Inode.Ino,
 				ExpectedGen: df.Inode.DirtyGen,
 				Size:        int64(len(raw)),
-				Extents:     []meta.Extent{{FileOffset: 0, Length: int64(len(raw)), BlobHash: hHex}},
+				Extents:     exts,
 				NewState:    newState,
 			})
-			ev := FileSyncEvent{Ino: df.Inode.Ino, RawBytes: int64(len(raw))}
+			ev := FileSyncEvent{
+				Ino:       df.Inode.Ino,
+				ParentIno: df.ParentIno,
+				Name:      df.Name,
+				Inode:     df.Inode,
+				Extents:   exts,
+				RawBytes:  int64(len(raw)),
+			}
 			if alreadyExists {
 				ev.DedupedBytes = int64(len(raw))
 				ev.FullyDeduped = true
@@ -826,6 +866,14 @@ func (p *Packer) processSmallBatch(ctx context.Context, files []meta.DirtyFile) 
 	committed, err := p.meta.CommitPack(uploadedPack, newBlobs, fileCommits)
 	if err != nil {
 		return 0, err
+	}
+	if uploadedPack != nil {
+		p.mu.Lock()
+		packCB := p.onPackUploaded
+		p.mu.Unlock()
+		if packCB != nil {
+			packCB(*uploadedPack, newBlobs)
+		}
 	}
 	committedOK = true
 	released = true
@@ -937,6 +985,12 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 			if _, err := p.meta.CommitPack(&pk, blobs, nil); err != nil {
 				setErr(err)
 				return
+			}
+			p.mu.Lock()
+			packCB := p.onPackUploaded
+			p.mu.Unlock()
+			if packCB != nil {
+				packCB(pk, blobs)
 			}
 			packCommitted = true
 		}()
@@ -1134,6 +1188,10 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 			p.removeStaged(rf.df.Inode.Ino, rf.df.Inode.DirtyGen, rf.df.Inode.LocalPath)
 			syncEvents = append(syncEvents, FileSyncEvent{
 				Ino:          rf.df.Inode.Ino,
+				ParentIno:    rf.df.ParentIno,
+				Name:         rf.df.Name,
+				Inode:        rf.df.Inode,
+				Extents:      rf.commit.Extents,
 				RawBytes:     rf.commit.Size,
 				DedupedBytes: rf.dedupedBytes,
 				FullyDeduped: rf.dedupedBytes == rf.commit.Size && rf.commit.Size > 0,
