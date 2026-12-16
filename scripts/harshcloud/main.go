@@ -9,6 +9,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/md5"
 	"crypto/rand"
 	"encoding/hex"
 	"encoding/json"
@@ -26,6 +27,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -128,13 +130,17 @@ func (s *shaper) wrap(next http.Handler) http.Handler {
 		s.requests.Add(1)
 		switch r.Method {
 		case http.MethodGet, http.MethodHead:
-			if strings.Contains(r.URL.RawQuery, "q=") {
+			if strings.Contains(r.URL.RawQuery, "q=") || strings.Contains(r.URL.RawQuery, "list-type=") || strings.HasSuffix(r.URL.Path, "/") {
 				s.listReqs.Add(1)
 			} else {
 				s.getReqs.Add(1)
 			}
 		case http.MethodPost, http.MethodPut:
-			s.putReqs.Add(1)
+			if r.URL.Query().Has("delete") {
+				s.delReqs.Add(1)
+			} else {
+				s.putReqs.Add(1)
+			}
 		case http.MethodDelete, http.MethodPatch:
 			s.delReqs.Add(1)
 		case "PROPFIND":
@@ -634,6 +640,537 @@ func escapeURLPath(p string) string {
 	return strings.Join(parts, "/")
 }
 
+// =========================================================================
+// Minimal Path-Style S3 Server (for JuiceFS, rclone S3, s3fs-fuse)
+// =========================================================================
+
+type s3Server struct {
+	rootDir string
+	mpDir   string
+	mu      sync.Mutex
+}
+
+func newS3Server(rootDir string) *s3Server {
+	mp := filepath.Join(rootDir, "_multipart")
+	_ = os.MkdirAll(rootDir, 0o700)
+	_ = os.MkdirAll(mp, 0o700)
+	return &s3Server{rootDir: rootDir, mpDir: mp}
+}
+
+func (s *s3Server) bucketDir(bucket string) string {
+	return filepath.Join(s.rootDir, "b_"+bucket)
+}
+
+func (s *s3Server) objPath(bucket, key string) (string, error) {
+	clean := path.Clean("/" + key)
+	if strings.Contains(clean, "..") {
+		return "", fmt.Errorf("invalid key")
+	}
+	return filepath.Join(s.bucketDir(bucket), filepath.FromSlash(strings.TrimPrefix(clean, "/"))), nil
+}
+
+func writeS3Error(w http.ResponseWriter, code int, errCode, msg string) {
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(code)
+	fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><Error><Code>%s</Code><Message>%s</Message></Error>`, errCode, msg)
+}
+
+func (s *s3Server) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	trimmed := strings.TrimPrefix(r.URL.Path, "/")
+	if trimmed == "" {
+		// ListBuckets
+		w.Header().Set("Content-Type", "application/xml")
+		_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><ListAllMyBucketsResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Buckets></Buckets></ListAllMyBucketsResult>`))
+		return
+	}
+	parts := strings.SplitN(trimmed, "/", 2)
+	bucket := parts[0]
+	key := ""
+	if len(parts) == 2 {
+		key = parts[1]
+	}
+	bDir := s.bucketDir(bucket)
+	q := r.URL.Query()
+
+	// Bucket-level operations
+	if key == "" {
+		switch r.Method {
+		case http.MethodPut:
+			_ = os.MkdirAll(bDir, 0o755)
+			w.WriteHeader(200)
+			return
+		case http.MethodHead:
+			_ = os.MkdirAll(bDir, 0o755)
+			w.WriteHeader(200)
+			return
+		case http.MethodPost:
+			if q.Has("delete") {
+				s.handleBatchDelete(w, r, bucket)
+				return
+			}
+			w.WriteHeader(200)
+			return
+		case http.MethodGet:
+			if q.Has("location") {
+				w.Header().Set("Content-Type", "application/xml")
+				_, _ = w.Write([]byte(`<?xml version="1.0" encoding="UTF-8"?><LocationConstraint xmlns="http://s3.amazonaws.com/doc/2006-03-01/">us-east-1</LocationConstraint>`))
+				return
+			}
+			s.handleListObjects(w, r, bucket)
+			return
+		default:
+			writeS3Error(w, 405, "MethodNotAllowed", "method not allowed")
+			return
+		}
+	}
+
+	// Object-level multipart operations
+	if q.Has("uploads") && r.Method == http.MethodPost {
+		uid := randID()
+		_ = os.MkdirAll(filepath.Join(s.mpDir, uid), 0o700)
+		w.Header().Set("Content-Type", "application/xml")
+		fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><InitiateMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>%s</Bucket><Key>%s</Key><UploadId>%s</UploadId></InitiateMultipartUploadResult>`,
+			xmlEscape(bucket), xmlEscape(key), uid)
+		return
+	}
+	if uid := q.Get("uploadId"); uid != "" {
+		switch r.Method {
+		case http.MethodPut:
+			pnum, err := strconv.Atoi(q.Get("partNumber"))
+			if err != nil || pnum < 1 {
+				writeS3Error(w, 400, "InvalidArgument", "bad partNumber")
+				return
+			}
+			partFile := filepath.Join(s.mpDir, uid, fmt.Sprintf("%06d", pnum))
+			f, err := os.Create(partFile)
+			if err != nil {
+				writeS3Error(w, 500, "InternalError", err.Error())
+				return
+			}
+			h := md5.New()
+			_, cerr := io.Copy(io.MultiWriter(f, h), r.Body)
+			_ = f.Close()
+			if cerr != nil {
+				writeS3Error(w, 500, "InternalError", cerr.Error())
+				return
+			}
+			w.Header().Set("ETag", `"`+hex.EncodeToString(h.Sum(nil))+`"`)
+			w.WriteHeader(200)
+			return
+		case http.MethodPost:
+			// CompleteMultipartUpload
+			_, _ = io.Copy(io.Discard, r.Body)
+			abs, err := s.objPath(bucket, key)
+			if err != nil {
+				writeS3Error(w, 400, "InvalidKey", err.Error())
+				return
+			}
+			_ = os.MkdirAll(filepath.Dir(abs), 0o755)
+			pdir := filepath.Join(s.mpDir, uid)
+			entries, err := os.ReadDir(pdir)
+			if err != nil {
+				writeS3Error(w, 404, "NoSuchUpload", err.Error())
+				return
+			}
+			sort.Slice(entries, func(i, j int) bool { return entries[i].Name() < entries[j].Name() })
+			tmp := abs + ".s3tmp." + randID()
+			out, err := os.Create(tmp)
+			if err != nil {
+				writeS3Error(w, 500, "InternalError", err.Error())
+				return
+			}
+			h := md5.New()
+			for _, e := range entries {
+				pf, perr := os.Open(filepath.Join(pdir, e.Name()))
+				if perr != nil {
+					_ = out.Close()
+					_ = os.Remove(tmp)
+					writeS3Error(w, 500, "InternalError", perr.Error())
+					return
+				}
+				_, _ = io.Copy(io.MultiWriter(out, h), pf)
+				_ = pf.Close()
+			}
+			_ = out.Close()
+			_ = os.Rename(tmp, abs)
+			_ = os.RemoveAll(pdir)
+			etag := `"` + hex.EncodeToString(h.Sum(nil)) + `"`
+			w.Header().Set("Content-Type", "application/xml")
+			w.Header().Set("ETag", etag)
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CompleteMultipartUploadResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/"><Bucket>%s</Bucket><Key>%s</Key><ETag>%s</ETag></CompleteMultipartUploadResult>`,
+				xmlEscape(bucket), xmlEscape(key), xmlEscape(etag))
+			return
+		case http.MethodDelete:
+			_ = os.RemoveAll(filepath.Join(s.mpDir, uid))
+			w.WriteHeader(204)
+			return
+		}
+	}
+
+	abs, err := s.objPath(bucket, key)
+	if err != nil {
+		writeS3Error(w, 400, "InvalidKey", err.Error())
+		return
+	}
+
+	switch r.Method {
+	case http.MethodPut:
+		if copySrc := r.Header.Get("X-Amz-Copy-Source"); copySrc != "" {
+			// Minimal CopyObject support
+			dec, _ := url.PathUnescape(strings.TrimPrefix(copySrc, "/"))
+			sp := strings.SplitN(dec, "/", 2)
+			if len(sp) != 2 {
+				writeS3Error(w, 400, "InvalidArgument", "bad copy source")
+				return
+			}
+			srcAbs, err := s.objPath(sp[0], sp[1])
+			if err != nil {
+				writeS3Error(w, 404, "NoSuchKey", "not found")
+				return
+			}
+			data, err := os.ReadFile(srcAbs)
+			if err != nil {
+				writeS3Error(w, 404, "NoSuchKey", "not found")
+				return
+			}
+			_ = os.MkdirAll(filepath.Dir(abs), 0o755)
+			_ = os.WriteFile(abs, data, 0o644)
+			sum := md5.Sum(data)
+			etag := `"` + hex.EncodeToString(sum[:]) + `"`
+			w.Header().Set("Content-Type", "application/xml")
+			fmt.Fprintf(w, `<?xml version="1.0" encoding="UTF-8"?><CopyObjectResult><ETag>%s</ETag><LastModified>%s</LastModified></CopyObjectResult>`,
+				xmlEscape(etag), time.Now().UTC().Format(time.RFC3339))
+			return
+		}
+		_ = os.MkdirAll(filepath.Dir(abs), 0o755)
+		tmp := abs + ".s3tmp." + randID()
+		f, err := os.Create(tmp)
+		if err != nil {
+			writeS3Error(w, 500, "InternalError", err.Error())
+			return
+		}
+		h := md5.New()
+		_, cerr := io.Copy(io.MultiWriter(f, h), r.Body)
+		_ = f.Close()
+		if cerr != nil {
+			_ = os.Remove(tmp)
+			writeS3Error(w, 500, "InternalError", cerr.Error())
+			return
+		}
+		if err := os.Rename(tmp, abs); err != nil {
+			_ = os.Remove(tmp)
+			writeS3Error(w, 500, "InternalError", err.Error())
+			return
+		}
+		w.Header().Set("ETag", `"`+hex.EncodeToString(h.Sum(nil))+`"`)
+		w.WriteHeader(200)
+	case http.MethodGet, http.MethodHead:
+		f, err := os.Open(abs)
+		if err != nil {
+			writeS3Error(w, 404, "NoSuchKey", "The specified key does not exist.")
+			return
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil || fi.IsDir() {
+			writeS3Error(w, 404, "NoSuchKey", "The specified key does not exist.")
+			return
+		}
+		w.Header().Set("ETag", fmt.Sprintf(`"%x-%x"`, fi.Size(), fi.ModTime().UnixNano()))
+		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	case http.MethodDelete:
+		_ = os.Remove(abs)
+		w.WriteHeader(204)
+	default:
+		writeS3Error(w, 405, "MethodNotAllowed", "method not allowed")
+	}
+}
+
+func (s *s3Server) handleBatchDelete(w http.ResponseWriter, r *http.Request, bucket string) {
+	var req struct {
+		Objects []struct {
+			Key string `xml:"Key"`
+		} `xml:"Object"`
+	}
+	_ = xml.NewDecoder(r.Body).Decode(&req)
+	var buf bytes.Buffer
+	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><DeleteResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	for _, obj := range req.Objects {
+		if abs, err := s.objPath(bucket, obj.Key); err == nil {
+			_ = os.Remove(abs)
+		}
+		fmt.Fprintf(&buf, `<Deleted><Key>%s</Key></Deleted>`, xmlEscape(obj.Key))
+	}
+	buf.WriteString(`</DeleteResult>`)
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(200)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func (s *s3Server) handleListObjects(w http.ResponseWriter, r *http.Request, bucket string) {
+	bDir := s.bucketDir(bucket)
+	_ = os.MkdirAll(bDir, 0o755)
+	q := r.URL.Query()
+	prefix := q.Get("prefix")
+	delim := q.Get("delimiter")
+	isV2 := q.Get("list-type") == "2"
+	startAfter := q.Get("start-after")
+	if marker := q.Get("marker"); marker != "" {
+		startAfter = marker
+	}
+	if cont := q.Get("continuation-token"); cont != "" {
+		startAfter = cont
+	}
+	maxKeys := 1000
+	if mk, err := strconv.Atoi(q.Get("max-keys")); err == nil && mk > 0 && mk < 1000 {
+		maxKeys = mk
+	}
+
+	type objInfo struct {
+		key     string
+		size    int64
+		modTime time.Time
+	}
+	var all []objInfo
+	_ = filepath.WalkDir(bDir, func(p string, d os.DirEntry, err error) error {
+		if err != nil || d.IsDir() {
+			return nil
+		}
+		if strings.Contains(d.Name(), ".s3tmp.") {
+			return nil
+		}
+		rel, err := filepath.Rel(bDir, p)
+		if err != nil {
+			return nil
+		}
+		k := filepath.ToSlash(rel)
+		if prefix != "" && !strings.HasPrefix(k, prefix) {
+			return nil
+		}
+		fi, err := d.Info()
+		if err != nil {
+			return nil
+		}
+		all = append(all, objInfo{key: k, size: fi.Size(), modTime: fi.ModTime().UTC()})
+		return nil
+	})
+	sort.Slice(all, func(i, j int) bool { return all[i].key < all[j].key })
+
+	var contents []objInfo
+	cpSeen := make(map[string]bool)
+	var commonPrefixes []string
+	truncated := false
+	nextToken := ""
+
+	for _, o := range all {
+		if delim != "" {
+			rest := strings.TrimPrefix(o.key, prefix)
+			if idx := strings.Index(rest, delim); idx >= 0 {
+				cp := prefix + rest[:idx+len(delim)]
+				if startAfter != "" && cp <= startAfter {
+					continue
+				}
+				if !cpSeen[cp] {
+					if len(contents)+len(commonPrefixes) >= maxKeys {
+						truncated = true
+						break
+					}
+					cpSeen[cp] = true
+					commonPrefixes = append(commonPrefixes, cp)
+					nextToken = cp
+				}
+				continue
+			}
+		}
+		if startAfter != "" && o.key <= startAfter {
+			continue
+		}
+		if len(contents)+len(commonPrefixes) >= maxKeys {
+			truncated = true
+			break
+		}
+		contents = append(contents, o)
+		nextToken = o.key
+	}
+
+	var buf bytes.Buffer
+	buf.WriteString(`<?xml version="1.0" encoding="UTF-8"?><ListBucketResult xmlns="http://s3.amazonaws.com/doc/2006-03-01/">`)
+	fmt.Fprintf(&buf, `<Name>%s</Name><Prefix>%s</Prefix><MaxKeys>%d</MaxKeys><IsTruncated>%v</IsTruncated>`,
+		xmlEscape(bucket), xmlEscape(prefix), maxKeys, truncated)
+	if isV2 {
+		fmt.Fprintf(&buf, `<KeyCount>%d</KeyCount>`, len(contents)+len(commonPrefixes))
+		if truncated {
+			fmt.Fprintf(&buf, `<NextContinuationToken>%s</NextContinuationToken>`, xmlEscape(nextToken))
+		}
+	} else if truncated {
+		fmt.Fprintf(&buf, `<NextMarker>%s</NextMarker>`, xmlEscape(nextToken))
+	}
+	if delim != "" {
+		fmt.Fprintf(&buf, `<Delimiter>%s</Delimiter>`, xmlEscape(delim))
+	}
+	for _, o := range contents {
+		fmt.Fprintf(&buf, `<Contents><Key>%s</Key><LastModified>%s</LastModified><ETag>"%x-%x"</ETag><Size>%d</Size><StorageClass>STANDARD</StorageClass></Contents>`,
+			xmlEscape(o.key), o.modTime.Format("2006-01-02T15:04:05.000Z"), o.size, o.modTime.UnixNano(), o.size)
+	}
+	for _, cp := range commonPrefixes {
+		fmt.Fprintf(&buf, `<CommonPrefixes><Prefix>%s</Prefix></CommonPrefixes>`, xmlEscape(cp))
+	}
+	buf.WriteString(`</ListBucketResult>`)
+	w.Header().Set("Content-Type", "application/xml")
+	w.WriteHeader(200)
+	_, _ = w.Write(buf.Bytes())
+}
+
+func xmlEscape(s string) string {
+	var b bytes.Buffer
+	_ = xml.EscapeText(&b, []byte(s))
+	return b.String()
+}
+
+// =========================================================================
+// Minimal Restic REST Server v2 (for restic backup + restic mount)
+// =========================================================================
+
+type resticServer struct {
+	rootDir string
+}
+
+func newResticServer(rootDir string) *resticServer {
+	_ = os.MkdirAll(rootDir, 0o700)
+	return &resticServer{rootDir: rootDir}
+}
+
+func (rs *resticServer) ServeHTTP(w http.ResponseWriter, r *http.Request) {
+	rel := strings.TrimPrefix(r.URL.Path, "/restic")
+	rel = strings.TrimPrefix(rel, "/")
+
+	// POST /restic/?create=true -> initialize repository layout
+	if rel == "" {
+		if r.Method == http.MethodPost {
+			for _, sub := range []string{"data", "keys", "locks", "snapshots", "index"} {
+				_ = os.MkdirAll(filepath.Join(rs.rootDir, sub), 0o755)
+			}
+			w.WriteHeader(200)
+			return
+		}
+		w.WriteHeader(200)
+		return
+	}
+
+	if rel == "config" {
+		rs.handleBlob(w, r, filepath.Join(rs.rootDir, "config"))
+		return
+	}
+
+	parts := strings.SplitN(rel, "/", 2)
+	typ := parts[0]
+	switch typ {
+	case "data", "keys", "locks", "snapshots", "index":
+	default:
+		http.Error(w, "invalid type", 404)
+		return
+	}
+	dir := filepath.Join(rs.rootDir, typ)
+	_ = os.MkdirAll(dir, 0o755)
+
+	name := ""
+	if len(parts) == 2 {
+		name = parts[1]
+	}
+	if name == "" {
+		if r.Method != http.MethodGet {
+			http.Error(w, "method not allowed", 405)
+			return
+		}
+		entries, err := os.ReadDir(dir)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		if strings.Contains(r.Header.Get("Accept"), "rest.v2") {
+			type item struct {
+				Name string `json:"name"`
+				Size int64  `json:"size"`
+			}
+			out := make([]item, 0, len(entries))
+			for _, e := range entries {
+				if e.IsDir() || strings.Contains(e.Name(), ".rtmp.") {
+					continue
+				}
+				fi, err := e.Info()
+				if err != nil {
+					continue
+				}
+				out = append(out, item{Name: e.Name(), Size: fi.Size()})
+			}
+			w.Header().Set("Content-Type", "application/vnd.x.restic.rest.v2")
+			_ = json.NewEncoder(w).Encode(out)
+		} else {
+			out := make([]string, 0, len(entries))
+			for _, e := range entries {
+				if !e.IsDir() && !strings.Contains(e.Name(), ".rtmp.") {
+					out = append(out, e.Name())
+				}
+			}
+			w.Header().Set("Content-Type", "application/vnd.x.restic.rest.v1")
+			_ = json.NewEncoder(w).Encode(out)
+		}
+		return
+	}
+
+	if strings.Contains(name, "/") || strings.Contains(name, "..") {
+		http.Error(w, "bad name", 400)
+		return
+	}
+	rs.handleBlob(w, r, filepath.Join(dir, name))
+}
+
+func (rs *resticServer) handleBlob(w http.ResponseWriter, r *http.Request, abs string) {
+	switch r.Method {
+	case http.MethodGet, http.MethodHead:
+		f, err := os.Open(abs)
+		if err != nil {
+			http.Error(w, "not found", 404)
+			return
+		}
+		defer f.Close()
+		fi, err := f.Stat()
+		if err != nil || fi.IsDir() {
+			http.Error(w, "not found", 404)
+			return
+		}
+		http.ServeContent(w, r, fi.Name(), fi.ModTime(), f)
+	case http.MethodPost:
+		tmp := abs + ".rtmp." + randID()
+		f, err := os.Create(tmp)
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		_, cerr := io.Copy(f, r.Body)
+		_ = f.Close()
+		if cerr != nil {
+			_ = os.Remove(tmp)
+			http.Error(w, cerr.Error(), 500)
+			return
+		}
+		if err := os.Rename(tmp, abs); err != nil {
+			_ = os.Remove(tmp)
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.WriteHeader(200)
+	case http.MethodDelete:
+		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		w.WriteHeader(200)
+	default:
+		http.Error(w, "method not allowed", 405)
+	}
+}
+
 func main() {
 	addr := flag.String("addr", "127.0.0.1:18765", "listen address")
 	root := flag.String("root", "", "storage root directory")
@@ -651,12 +1188,18 @@ func main() {
 	}
 	driveDir := filepath.Join(*root, "drive")
 	davDir := filepath.Join(*root, "webdav")
+	s3Dir := filepath.Join(*root, "s3")
+	resticDir := filepath.Join(*root, "restic")
 	_ = os.MkdirAll(driveDir, 0o700)
 	_ = os.MkdirAll(davDir, 0o700)
+	_ = os.MkdirAll(s3Dir, 0o700)
+	_ = os.MkdirAll(resticDir, 0o700)
 
 	sh := newShaper(*rtt, *rps, *bwMbps)
 	ds := newDriveServer(driveDir)
 	dav := &davServer{rootDir: davDir}
+	s3 := newS3Server(s3Dir)
+	rs := newResticServer(resticDir)
 
 	mux := http.NewServeMux()
 	mux.HandleFunc("/_stats", func(w http.ResponseWriter, r *http.Request) {
@@ -672,6 +1215,9 @@ func main() {
 	mux.HandleFunc("/drive/v3/files/", ds.handleFiles)
 	mux.Handle("/webdav", dav)
 	mux.Handle("/webdav/", dav)
+	mux.Handle("/restic", rs)
+	mux.Handle("/restic/", rs)
+	mux.Handle("/", s3)
 
 	log.Printf("harshcloud listening on http://%s (rtt=%s rps=%.0f bw=%.0fMbps root=%s)", *addr, *rtt, *rps, *bwMbps, *root)
 	srv := &http.Server{Addr: *addr, Handler: sh.wrap(mux)}
