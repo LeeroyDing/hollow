@@ -13,17 +13,19 @@ All devices share **one encrypted vault** with global BLAKE3 deduplication acros
 - **Serverless CRDT sync**: Per-device encrypted journals with cycle-free moves, conflict copies, and multi-device safe GC.
 - **Cloud-tuned cache & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache with `--min-free-mb` safety floors, zero-bandwidth dead-pack GC, and zero-decrypt compaction.
 
-## Build
+## Install & Build
 
-Requires Go 1.24+.
+Download prebuilt binaries (`darwin`, `linux`, `windows` for `amd64`/`arm64`) from [GitHub Releases](https://github.com/wspl/hollow/releases), or build from source (Go 1.27+):
 
 ```bash
 go build -o bin/hollow-darwin ./cmd/hollow                                              # macOS (zero-dep NFSv3 + sync + backup)
 go build -tags cgofuse -o bin/hollow-darwin-fuse ./cmd/hollow                           # macOS (macFUSE 5.5+ FSKit / FUSE-T)
 GOOS=linux GOARCH=amd64 CGO_ENABLED=0 go build -o bin/hollow-linux-amd64 ./cmd/hollow   # Linux (pure Go FUSE3)
 GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags cgofuse -o bin/hollow-windows-amd64.exe ./cmd/hollow  # Windows (WinFsp)
-make build-all                                                                          # all targets
+make build-all                                                                          # all targets with version ldflags
 ```
+
+Releases follow SemVer (`vMAJOR.MINOR.PATCH`); pushing a `v*.*.*` tag triggers GitHub Actions to build all platform archives and `checksums.txt`. Run `hollow version` to inspect build metadata.
 
 ## Quick Start
 

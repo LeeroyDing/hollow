@@ -1,0 +1,226 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*.*.*"
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: "Existing SemVer tag to build & publish (e.g. v0.1.0)"
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  validate:
+    name: Validate Tag & Tests
+    runs-on: ubuntu-latest
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      commit: ${{ steps.meta.outputs.commit }}
+      build_date: ${{ steps.meta.outputs.build_date }}
+      prerelease: ${{ steps.meta.outputs.prerelease }}
+    steps:
+      - name: Resolve tag
+        id: resolve
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            TAG="${{ github.event.inputs.tag }}"
+          else
+            TAG="${GITHUB_REF_NAME}"
+          fi
+          if ! echo "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+(-[0-9A-Za-z.-]+)?$'; then
+            echo "::error::Tag '$TAG' does not follow SemVer (vMAJOR.MINOR.PATCH[-prerelease])"
+            exit 1
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ steps.resolve.outputs.tag }}
+
+      - name: Capture build metadata
+        id: meta
+        run: |
+          TAG="${{ steps.resolve.outputs.tag }}"
+          COMMIT="$(git rev-parse --short HEAD)"
+          DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+          PRE="false"
+          if echo "$TAG" | grep -q '-'; then
+            PRE="true"
+          fi
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "commit=$COMMIT" >> "$GITHUB_OUTPUT"
+          echo "build_date=$DATE" >> "$GITHUB_OUTPUT"
+          echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet & Test
+        run: |
+          go vet ./...
+          go test -short -race -count=1 -timeout 180s ./...
+
+  build-pure-go:
+    name: Build (${{ matrix.goos }}/${{ matrix.goarch }})
+    needs: validate
+    runs-on: ubuntu-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - goos: linux
+            goarch: amd64
+            ext: ""
+            archive: tar.gz
+            tags: ""
+          - goos: linux
+            goarch: arm64
+            ext: ""
+            archive: tar.gz
+            tags: ""
+          - goos: windows
+            goarch: amd64
+            ext: ".exe"
+            archive: zip
+            tags: "-tags cgofuse"
+          - goos: windows
+            goarch: arm64
+            ext: ".exe"
+            archive: zip
+            tags: "-tags cgofuse"
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build & Package
+        env:
+          GOOS: ${{ matrix.goos }}
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "0"
+        run: |
+          TAG="${{ needs.validate.outputs.tag }}"
+          COMMIT="${{ needs.validate.outputs.commit }}"
+          DATE="${{ needs.validate.outputs.build_date }}"
+          LDFLAGS="-s -w -X github.com/wspl/hollow/internal/version.Version=${TAG} -X github.com/wspl/hollow/internal/version.Commit=${COMMIT} -X github.com/wspl/hollow/internal/version.Date=${DATE}"
+          STAGE="${RUNNER_TEMP}/dist/hollow_${TAG}_${GOOS}_${GOARCH}"
+          mkdir -p "$STAGE" "${RUNNER_TEMP}/out"
+          go build -trimpath ${{ matrix.tags }} -ldflags "$LDFLAGS" -o "${STAGE}/hollow${{ matrix.ext }}" ./cmd/hollow
+          cp README.md LICENSE "$STAGE/"
+          if [ "${{ matrix.goos }}" = "linux" ] && [ "${{ matrix.goarch }}" = "amd64" ]; then
+            "${STAGE}/hollow" version
+          fi
+          if [ "${{ matrix.archive }}" = "tar.gz" ]; then
+            tar -C "${RUNNER_TEMP}/dist" -czf "${RUNNER_TEMP}/out/hollow_${TAG}_${GOOS}_${GOARCH}.tar.gz" "hollow_${TAG}_${GOOS}_${GOARCH}"
+          else
+            (cd "${RUNNER_TEMP}/dist" && zip -qr "${RUNNER_TEMP}/out/hollow_${TAG}_${GOOS}_${GOARCH}.zip" "hollow_${TAG}_${GOOS}_${GOARCH}")
+          fi
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
+          path: ${{ runner.temp }}/out/*
+
+  build-darwin:
+    name: Build (darwin/${{ matrix.goarch }})
+    needs: validate
+    runs-on: macos-latest
+    strategy:
+      fail-fast: false
+      matrix:
+        goarch: [arm64, amd64]
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Install macFUSE headers for cgofuse
+        run: |
+          brew install --cask macfuse
+          ls -la /usr/local/include/fuse/fuse.h
+
+      - name: Build & Package (cgofuse dlopen, zero external dylibs)
+        env:
+          GOOS: darwin
+          GOARCH: ${{ matrix.goarch }}
+          CGO_ENABLED: "1"
+        run: |
+          TAG="${{ needs.validate.outputs.tag }}"
+          COMMIT="${{ needs.validate.outputs.commit }}"
+          DATE="${{ needs.validate.outputs.build_date }}"
+          LDFLAGS="-s -w -X github.com/wspl/hollow/internal/version.Version=${TAG} -X github.com/wspl/hollow/internal/version.Commit=${COMMIT} -X github.com/wspl/hollow/internal/version.Date=${DATE}"
+          STAGE="${RUNNER_TEMP}/dist/hollow_${TAG}_darwin_${GOARCH}"
+          mkdir -p "$STAGE" "${RUNNER_TEMP}/out"
+          go build -trimpath -tags cgofuse -ldflags "$LDFLAGS" -o "${STAGE}/hollow" ./cmd/hollow
+          otool -L "${STAGE}/hollow"
+          if otool -L "${STAGE}/hollow" | grep -qi libfuse; then
+            echo "::error::Unexpected direct link to libfuse dylib"
+            exit 1
+          fi
+          if [ "${GOARCH}" = "arm64" ]; then
+            "${STAGE}/hollow" version
+          fi
+          cp README.md LICENSE "$STAGE/"
+          tar -C "${RUNNER_TEMP}/dist" -czf "${RUNNER_TEMP}/out/hollow_${TAG}_darwin_${GOARCH}.tar.gz" "hollow_${TAG}_darwin_${GOARCH}"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: dist-darwin-${{ matrix.goarch }}
+          path: ${{ runner.temp }}/out/*
+
+  release:
+    name: Publish GitHub Release
+    needs: [validate, build-pure-go, build-darwin]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          ref: ${{ needs.validate.outputs.tag }}
+
+      - uses: actions/download-artifact@v4
+        with:
+          path: artifacts
+          merge-multiple: true
+
+      - name: Generate SHA-256 checksums
+        run: |
+          cd artifacts
+          sha256sum hollow_* > checksums.txt
+          cat checksums.txt
+
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+          TAG: ${{ needs.validate.outputs.tag }}
+          PRERELEASE: ${{ needs.validate.outputs.prerelease }}
+        run: |
+          EXTRA_FLAGS=()
+          if [ "$PRERELEASE" = "true" ]; then
+            EXTRA_FLAGS+=(--prerelease)
+          fi
+          if gh release view "$TAG" >/dev/null 2>&1; then
+            gh release upload "$TAG" artifacts/* --clobber
+          else
+            gh release create "$TAG" artifacts/* \
+              --title "Hollow $TAG" \
+              --generate-notes \
+              --verify-tag \
+              "${EXTRA_FLAGS[@]}"
+          fi

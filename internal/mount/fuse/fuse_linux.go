@@ -350,6 +350,8 @@ func (fh *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32
 	return uint32(n), 0
 }
 
+func DriverName() string { return "fuse3" }
+
 func (fh *fileHandle) Flush(ctx context.Context) syscall.Errno {
 	if fh.wh != nil {
 		return toErrno(fh.wh.Flush())

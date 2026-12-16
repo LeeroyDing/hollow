@@ -1,0 +1,78 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  test-linux:
+    name: Test (Linux)
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Vet
+        run: go vet ./...
+
+      - name: Test (-short -race)
+        run: go test -short -race -count=1 -timeout 180s ./...
+
+      - name: Cross-compile matrix
+        run: |
+          GOOS=linux   GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/hollow
+          GOOS=linux   GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/hollow
+          GOOS=windows GOARCH=amd64 CGO_ENABLED=0 go build -tags cgofuse ./cmd/hollow
+          GOOS=windows GOARCH=arm64 CGO_ENABLED=0 go build -tags cgofuse ./cmd/hollow
+          GOOS=darwin  GOARCH=amd64 CGO_ENABLED=0 go build ./cmd/hollow
+          GOOS=darwin  GOARCH=arm64 CGO_ENABLED=0 go build ./cmd/hollow
+          go build ./scripts/harshcloud
+          rm -f hollow hollow.exe harshcloud
+
+  test-macos:
+    name: Test (macOS)
+    runs-on: macos-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Test (-short -race)
+        run: go test -short -race -count=1 -timeout 180s ./...
+
+  test-windows:
+    name: Test (Windows)
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - uses: actions/setup-go@v5
+        with:
+          go-version-file: go.mod
+          cache: true
+
+      - name: Build Windows binary (pure Go WinFsp)
+        env:
+          CGO_ENABLED: "0"
+        run: go build -tags cgofuse -o hollow.exe ./cmd/hollow
+
+      - name: Test (-short)
+        env:
+          CGO_ENABLED: "0"
+        run: go test -short -count=1 -timeout 180s ./cmd/hollow ./internal/cache ./internal/control ./internal/crypto ./internal/dirsync ./internal/ignore ./internal/meta ./internal/store ./internal/sync ./internal/version ./internal/vfs

@@ -25,6 +25,7 @@ import (
 	nfsmount "github.com/wspl/hollow/internal/mount/nfs"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
+	"github.com/wspl/hollow/internal/version"
 	"github.com/wspl/hollow/internal/vfs"
 )
 
@@ -120,6 +121,8 @@ func main() {
 		err = runGC(args)
 	case "service":
 		err = runService(args)
+	case "version", "--version", "-v":
+		err = runVersion(args)
 	case "-h", "--help", "help":
 		usage()
 	default:
@@ -143,7 +146,20 @@ Commands:
   backup   Backup mode one-way snapshots (add | list | remove | run | snapshots | restore | delete)
   status   Show vault, cache, sync, and registered folder status
   gc       Reclaim dead & sparse packs (multi-device & backup-snapshot safe)
-  service  Manage background system service (install | uninstall | status)`)
+  service  Manage background system service (install | uninstall | status)
+  version  Show version and build metadata (--json)`)
+}
+
+func runVersion(args []string) error {
+	fs := flag.NewFlagSet("version", flag.ExitOnError)
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+	info := version.Current(fusemount.DriverName())
+	if *asJSON {
+		return printJSON(info)
+	}
+	fmt.Println(info.String())
+	return nil
 }
 
 func cloudUsage() {

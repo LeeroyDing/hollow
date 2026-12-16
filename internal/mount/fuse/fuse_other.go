@@ -10,7 +10,8 @@ import (
 
 type Server struct{}
 
-func Available() bool { return false }
+func Available() bool    { return false }
+func DriverName() string { return "nfs-only" }
 
 func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 	return nil, errors.New("macOS FUSE support requires building with '-tags cgofuse' after installing macFUSE 5.5+ (FSKit) or FUSE-T; or use '--mode nfs' for zero-dependency loopback NFSv3")

@@ -1,22 +1,31 @@
 .PHONY: build build-all test-fast test-gate test-coverage test-live-fskit test-live-gdrive test-live-winfsp clean-bin
 
-GO        ?= go
-BIN_DIR   ?= bin
-COVER_OUT ?= /tmp/hollow-coverage.out
-FUSE_TAGS ?= -tags cgofuse
+GO         ?= go
+BIN_DIR    ?= bin
+COVER_OUT  ?= /tmp/hollow-coverage.out
+FUSE_TAGS  ?= -tags cgofuse
+VERSION    ?= $(shell git describe --tags --always --dirty 2>/dev/null || echo dev)
+COMMIT     ?= $(shell git rev-parse --short HEAD 2>/dev/null || echo unknown)
+BUILD_DATE ?= $(shell date -u +%Y-%m-%dT%H:%M:%SZ)
+LDFLAGS    := -s -w \
+	-X github.com/wspl/hollow/internal/version.Version=$(VERSION) \
+	-X github.com/wspl/hollow/internal/version.Commit=$(COMMIT) \
+	-X github.com/wspl/hollow/internal/version.Date=$(BUILD_DATE)
 
 # Native build (macOS FUSE/FSKit if on darwin, else standard)
 build:
 	@mkdir -p $(BIN_DIR)
-	$(GO) build -tags cgofuse -o $(BIN_DIR)/hollow-darwin-fuse ./cmd/hollow
+	$(GO) build -trimpath -tags cgofuse -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-darwin-fuse ./cmd/hollow
 
-# Cross-compile all 4 release binaries into bin/ (gitignored)
+# Cross-compile release binaries into bin/ (gitignored)
 build-all:
 	@mkdir -p $(BIN_DIR)
-	$(GO) build -o $(BIN_DIR)/hollow-darwin ./cmd/hollow
-	$(GO) build -tags cgofuse -o $(BIN_DIR)/hollow-darwin-fuse ./cmd/hollow
-	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) build -o $(BIN_DIR)/hollow-linux-arm64 ./cmd/hollow
-	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -o $(BIN_DIR)/hollow-windows-amd64.exe ./cmd/hollow
+	$(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-darwin ./cmd/hollow
+	$(GO) build -trimpath -tags cgofuse -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-darwin-fuse ./cmd/hollow
+	GOOS=linux GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-linux-amd64 ./cmd/hollow
+	GOOS=linux GOARCH=arm64 CGO_ENABLED=0 $(GO) build -trimpath -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-linux-arm64 ./cmd/hollow
+	GOOS=windows GOARCH=amd64 CGO_ENABLED=0 $(GO) build -trimpath -tags cgofuse -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-windows-amd64.exe ./cmd/hollow
+	GOOS=windows GOARCH=arm64 CGO_ENABLED=0 $(GO) build -trimpath -tags cgofuse -ldflags "$(LDFLAGS)" -o $(BIN_DIR)/hollow-windows-arm64.exe ./cmd/hollow
 	@ls -lh $(BIN_DIR)/hollow-*
 
 # Tier-0: Daily fast feedback gate (~15s with -race)

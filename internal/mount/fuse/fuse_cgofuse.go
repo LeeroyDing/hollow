@@ -612,6 +612,13 @@ func (f *cgoFS) Chmod(p string, mode uint32) int {
 	return cgoErr(f.hfs.SetAttr(n.Ino, &m, nil))
 }
 
+func DriverName() string {
+	if runtime.GOOS == "windows" {
+		return "winfsp"
+	}
+	return "cgofuse"
+}
+
 func (f *cgoFS) Chown(p string, uid, gid uint32) int { return 0 }
 
 func (f *cgoFS) Utimens(p string, tmsp []fuse.Timespec) int {
