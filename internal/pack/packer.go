@@ -137,6 +137,23 @@ func (p *Packer) pinBlob(hash string) {
 	p.blobMu.Unlock()
 }
 
+// PinBlobs pins blob hashes in memory so live GC cannot delete them while an open ReadHandle references them.
+func (p *Packer) PinBlobs(hashes []string) {
+	if len(hashes) == 0 {
+		return
+	}
+	p.blobMu.Lock()
+	for _, h := range hashes {
+		p.pinnedBlobs[h]++
+	}
+	p.blobMu.Unlock()
+}
+
+// UnpinBlobs releases blob pins previously acquired with PinBlobs.
+func (p *Packer) UnpinBlobs(hashes []string) {
+	p.unpinBlobs(hashes)
+}
+
 func (p *Packer) unpinBlobs(hashes []string) {
 	if len(hashes) == 0 {
 		return

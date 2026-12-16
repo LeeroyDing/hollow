@@ -3,6 +3,7 @@ package vfs
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"errors"
 	"fmt"
 	"io"
@@ -329,6 +330,28 @@ func (f *FS) RecoverOnStartup() {
 			log.Printf("recovery: checked %d dirty inodes (reconciled=%d, rolled_back_to_cloud=%d)", len(dirty), reconciled, rolledBack)
 		}
 	}
+	// Sweep orphaned default staging files (staging/ino_<N>) left behind by a crash between
+	// CommitPack and RemoveStagingFile, between CoW rename and MarkDirty, or during concurrent Unlink.
+	if entries, rerr := os.ReadDir(f.cache.StagingDir()); rerr == nil {
+		orphanRemoved := 0
+		for _, ent := range entries {
+			if ent.IsDir() || !strings.HasPrefix(ent.Name(), "ino_") {
+				continue
+			}
+			var ino int64
+			if _, serr := fmt.Sscanf(ent.Name(), "ino_%d", &ino); serr != nil || fmt.Sprintf("ino_%d", ino) != ent.Name() {
+				continue
+			}
+			node, gerr := f.meta.GetInode(ino)
+			if errors.Is(gerr, meta.ErrNotFound) || (gerr == nil && node.State != meta.StateLocalDirty && node.State != meta.StateLocalOnly) {
+				f.cache.RemoveStagingFile(ino, "")
+				orphanRemoved++
+			}
+		}
+		if orphanRemoved > 0 {
+			log.Printf("recovery: removed %d orphaned staging files", orphanRemoved)
+		}
+	}
 	f.refreshPinnedBlobs()
 }
 
@@ -518,12 +541,16 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 	if err != nil {
 		return nil, err
 	}
-	// Create empty staging file immediately so subsequent opens/writes find it.
-	stg := f.cache.StagingFilePath(n.Ino, "")
-	sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
-	if err == nil {
-		_ = sf.Close()
+	// Create empty staging file under inoLock only if not already concurrently unlinked.
+	mu := f.inoLock(n.Ino)
+	mu.Lock()
+	if _, gerr := f.meta.GetInode(n.Ino); gerr == nil {
+		stg := f.cache.StagingFilePath(n.Ino, "")
+		if sf, serr := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600); serr == nil {
+			_ = sf.Close()
+		}
 	}
+	mu.Unlock()
 	return n, nil
 }
 
@@ -543,6 +570,10 @@ func (f *FS) Unlink(parent int64, name string) error {
 	f.invalidateExtents([]int64{removed.Ino})
 	if removed.State == meta.StateLocalDirty || removed.State == meta.StateLocalOnly {
 		f.cache.RemoveStagingFile(removed.Ino, removed.LocalPath)
+	} else {
+		// Also clean any default staging/<ino> file materialized by a concurrent OpenWrite/WriteAt CoW
+		// before SQLite state transitioned from CloudOnly/CachedClean to LocalDirty!
+		f.cache.RemoveStagingFile(removed.Ino, "")
 	}
 	return nil
 }
@@ -689,6 +720,10 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 		return 0, io.EOF
 	}
 
+	return f.readExtents(ctx, ino, snapView, exts, dest, off)
+}
+
+func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
 	// Track sequential access on multi-extent (large) files.
 	isSequential := false
 	if len(exts) > 1 {
@@ -731,13 +766,12 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 
 		n, err := f.readFromBlob(ctx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
-			// Live GC might have repacked & removed ex.Blob's old pack while this read was in flight.
-			// Re-check fresh extents from SQLite; if PackID/RemoteID changed, retry once transparently!
+			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
+			f.invalidateExtents([]int64{ino})
+			f.packInfoMu.Lock()
+			delete(f.packBlobs, ex.Blob.PackID)
+			f.packInfoMu.Unlock()
 			if freshExts, gerr := f.meta.GetExtents(ino); gerr == nil && len(freshExts) > 0 {
-				f.invalidateExtents([]int64{ino})
-				f.packInfoMu.Lock()
-				delete(f.packBlobs, ex.Blob.PackID)
-				f.packInfoMu.Unlock()
 				fIdx := sort.Search(len(freshExts), func(i int) bool {
 					return freshExts[i].FileOffset+freshExts[i].Length > curFileOff
 				})
@@ -749,6 +783,9 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
 					n, err = f.readFromBlob(ctx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 				}
+			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
+				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
+				n, err = f.readFromBlob(ctx, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 			}
 		}
 		if err != nil {
@@ -1560,6 +1597,9 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	}
 	f.cache.AddStagingBytes(node.Size)
 	if _, err := f.meta.MarkDirty(node.Ino, node.Size, 0, ""); err != nil {
+		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			f.cache.RemoveStagingFile(node.Ino, "")
+		}
 		return "", err
 	}
 	f.invalidateExtents([]int64{node.Ino})
@@ -1697,6 +1737,9 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 		return n, cerr
 	}
 	if _, err := f.meta.MarkDirty(ino, newSize, 0, ""); err != nil {
+		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			f.cache.RemoveStagingFile(ino, "")
+		}
 		return n, err
 	}
 	f.invalidateExtents([]int64{ino})
@@ -1782,6 +1825,9 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 		}
 	}
 	if _, err := f.meta.MarkDirty(ino, size, 0, ""); err != nil {
+		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
+			f.cache.RemoveStagingFile(ino, "")
+		}
 		return err
 	}
 	f.invalidateExtents([]int64{ino})

@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"io"
 	"os"
 	"sync"
 	"time"
@@ -291,8 +292,17 @@ func (wh *WriteHandle) Close() error {
 		}
 		wh.fs.writersMu.Unlock()
 		if !shouldNotify {
-			if n, err := wh.fs.meta.GetInode(wh.ino); err == nil && n.State == meta.StateLocalDirty {
-				notifyCheck = true
+			if n, err := wh.fs.meta.GetInode(wh.ino); err == nil {
+				if n.State == meta.StateLocalDirty {
+					notifyCheck = true
+				} else if n.State != meta.StateLocalOnly {
+					// OpenWrite CoW-materialized staging/<ino> on a clean/cloud inode but caller never dirtied it:
+					// remove the unused staging copy so it cannot leak disk space!
+					wh.fs.cache.RemoveStagingFile(wh.ino, "")
+				}
+			} else {
+				// Inode was unlinked while handle was open: ensure no orphan staging file remains.
+				wh.fs.cache.RemoveStagingFile(wh.ino, "")
 			}
 		}
 	}
@@ -302,4 +312,176 @@ func (wh *WriteHandle) Close() error {
 		wh.fs.packer.Notify()
 	}
 	return finalErr
+}
+
+// Stat returns live inode attributes for an open WriteHandle (even if the path was unlinked while open).
+func (wh *WriteHandle) Stat() *meta.Inode {
+	wh.mu.Lock()
+	ow := wh.w
+	wh.mu.Unlock()
+	if ow == nil {
+		return nil
+	}
+	ow.mu.Lock()
+	sz := ow.size
+	mt := ow.mtimeNS
+	ow.mu.Unlock()
+	return &meta.Inode{
+		Ino:     wh.ino,
+		Kind:    meta.KindFile,
+		Mode:    0o644,
+		Size:    sz,
+		MtimeNS: mt,
+		CtimeNS: mt,
+		State:   meta.StateLocalDirty,
+	}
+}
+
+// ReadHandle preserves full POSIX unlink-while-open and rename-over-open semantics for
+// read-only file descriptors — even for cold cloud files with zero kernel cache and live GC running!
+type ReadHandle struct {
+	fs           *FS
+	ino          int64
+	mode         uint32
+	mtimeNS      int64
+	size         int64
+	exts         []meta.ExtentWithBlob
+	pinnedHashes []string
+	stgFile      *os.File
+	mu           sync.Mutex
+	closed       bool
+}
+
+// OpenRead opens a POSIX-compliant read handle on ino, pinning its cloud blobs (or staging fd)
+// so Unlink/Rename + live GC cannot break in-flight reads on the open descriptor.
+func (f *FS) OpenRead(ino int64) (*ReadHandle, error) {
+	node, err := f.GetAttr(ino)
+	if err != nil {
+		return nil, err
+	}
+	if node.Kind == meta.KindDir {
+		return nil, meta.ErrIsDir
+	}
+	rh := &ReadHandle{
+		fs:      f,
+		ino:     ino,
+		mode:    node.Mode,
+		mtimeNS: node.MtimeNS,
+		size:    node.Size,
+	}
+	if isSnapIno(ino) {
+		sid, origIno := decodeSnapIno(ino)
+		if exts, eerr := f.meta.SnapGetExtents(sid, origIno); eerr == nil {
+			rh.exts = exts
+		}
+		return rh, nil
+	}
+	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
+		stg := f.cache.StagingFilePath(node.Ino, node.LocalPath)
+		if sf, serr := os.Open(stg); serr == nil {
+			rh.stgFile = sf
+			return rh, nil
+		}
+		// Race: packer may have just committed it; re-read fresh clean state.
+		if fresh, ferr := f.GetAttr(ino); ferr == nil {
+			node = fresh
+			rh.size = fresh.Size
+		}
+	}
+	if exts, eerr := f.getCleanExtents(ino, node.Size); eerr == nil && len(exts) > 0 {
+		rh.exts = exts
+		seen := make(map[string]struct{}, len(exts))
+		for _, ex := range exts {
+			if _, dup := seen[ex.Blob.Hash]; !dup {
+				seen[ex.Blob.Hash] = struct{}{}
+				rh.pinnedHashes = append(rh.pinnedHashes, ex.Blob.Hash)
+			}
+		}
+		f.packer.PinBlobs(rh.pinnedHashes)
+	}
+	return rh, nil
+}
+
+func (rh *ReadHandle) ReadAt(ctx context.Context, dest []byte, off int64) (int, error) {
+	rh.mu.Lock()
+	if rh.closed {
+		rh.mu.Unlock()
+		return 0, os.ErrClosed
+	}
+	stg := rh.stgFile
+	sz := rh.size
+	exts := rh.exts
+	rh.mu.Unlock()
+
+	// Normal fast path: read live inode so non-unlinked updates stay immediately visible.
+	n, err := rh.fs.ReadAt(ctx, rh.ino, dest, off)
+	if !errors.Is(err, meta.ErrNotFound) {
+		return n, err
+	}
+	// POSIX unlink-while-open / rename-over-open fallback!
+	if stg != nil {
+		if off >= sz {
+			if fi, serr := stg.Stat(); serr == nil {
+				sz = fi.Size()
+			}
+		}
+		if off >= sz {
+			return 0, io.EOF
+		}
+		if off+int64(len(dest)) > sz {
+			dest = dest[:sz-off]
+		}
+		return stg.ReadAt(dest, off)
+	}
+	if len(exts) == 0 {
+		return 0, io.EOF
+	}
+	if off >= sz {
+		return 0, io.EOF
+	}
+	if off+int64(len(dest)) > sz {
+		dest = dest[:sz-off]
+	}
+	return rh.fs.readExtents(ctx, rh.ino, isSnapIno(rh.ino), exts, dest, off)
+}
+
+func (rh *ReadHandle) Stat() *meta.Inode {
+	rh.mu.Lock()
+	defer rh.mu.Unlock()
+	sz := rh.size
+	if rh.stgFile != nil {
+		if fi, err := rh.stgFile.Stat(); err == nil {
+			sz = fi.Size()
+		}
+	}
+	return &meta.Inode{
+		Ino:     rh.ino,
+		Kind:    meta.KindFile,
+		Mode:    rh.mode,
+		Size:    sz,
+		MtimeNS: rh.mtimeNS,
+		CtimeNS: rh.mtimeNS,
+		State:   meta.StateCloudOnly,
+	}
+}
+
+func (rh *ReadHandle) Close() error {
+	rh.mu.Lock()
+	if rh.closed {
+		rh.mu.Unlock()
+		return nil
+	}
+	rh.closed = true
+	stg := rh.stgFile
+	rh.stgFile = nil
+	pinned := rh.pinnedHashes
+	rh.pinnedHashes = nil
+	rh.mu.Unlock()
+
+	var cerr error
+	if stg != nil {
+		cerr = stg.Close()
+	}
+	rh.fs.packer.UnpinBlobs(pinned)
+	return cerr
 }

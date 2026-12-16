@@ -175,6 +175,7 @@ type openHandle struct {
 	ino      int64
 	writable bool
 	wh       *vfs.WriteHandle
+	rh       *vfs.ReadHandle
 }
 
 type cgoFS struct {
@@ -325,8 +326,22 @@ func (f *cgoFS) Access(p string, mask uint32) int {
 func (f *cgoFS) Getattr(p string, st *fuse.Stat_t, fh uint64) int {
 	var n *meta.Inode
 	var err error
+	unlinkedOpen := false
 	if h := f.getHandle(fh); h != nil {
 		n, err = f.hfs.GetAttr(h.ino)
+		if errors.Is(err, meta.ErrNotFound) {
+			if h.wh != nil {
+				if sn := h.wh.Stat(); sn != nil {
+					n, err = sn, nil
+					unlinkedOpen = true
+				}
+			} else if h.rh != nil {
+				if sn := h.rh.Stat(); sn != nil {
+					n, err = sn, nil
+					unlinkedOpen = true
+				}
+			}
+		}
 	} else {
 		n, err = f.hfs.LookupPath(p)
 		if err == nil {
@@ -339,6 +354,9 @@ func (f *cgoFS) Getattr(p string, st *fuse.Stat_t, fh uint64) int {
 		return cgoErr(err)
 	}
 	f.fillStat(n, st)
+	if unlinkedOpen {
+		st.Nlink = 0
+	}
 	return 0
 }
 
@@ -420,6 +438,12 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 			return cgoErr(err), ^uint64(0)
 		}
 		oh.wh = wh
+	} else {
+		rh, err := f.hfs.OpenRead(n.Ino)
+		if err != nil {
+			return cgoErr(err), ^uint64(0)
+		}
+		oh.rh = rh
 	}
 	return 0, f.allocHandle(oh)
 }
@@ -450,6 +474,13 @@ func (f *cgoFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	if h := f.getHandle(fh); h != nil {
 		if h.wh != nil {
 			n, err := h.wh.ReadAt(buff, ofst)
+			if err != nil && !errors.Is(err, io.EOF) {
+				return cgoErr(err)
+			}
+			return n
+		}
+		if h.rh != nil {
+			n, err := h.rh.ReadAt(context.Background(), buff, ofst)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return cgoErr(err)
 			}
@@ -514,8 +545,13 @@ func (f *cgoFS) Fsync(p string, datasync bool, fh uint64) int {
 }
 
 func (f *cgoFS) Release(p string, fh uint64) int {
-	if h := f.delHandle(fh); h != nil && h.wh != nil {
-		return cgoErr(h.wh.Close())
+	if h := f.delHandle(fh); h != nil {
+		if h.wh != nil {
+			return cgoErr(h.wh.Close())
+		}
+		if h.rh != nil {
+			return cgoErr(h.rh.Close())
+		}
 	}
 	return 0
 }
