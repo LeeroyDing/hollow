@@ -5,17 +5,43 @@ Hollow is a local-first, client-side encrypted virtual filesystem written in Go,
 It lets you transparently offload cold project directories and media archives to cloud storage—freeing local SSD space immediately while keeping files accessible at their original paths with local-disk metadata speed.
 
 ```text
-  Apps / Finder / Explorer / CLI
-        │
-        ▼  (FSKit / FUSE3 / WinFsp / NFSv3)
-  ┌────────────────────────────────────────────────────────┐
-  │                       Hollow VFS                       │
-  │  SQLite WAL Metadata · Staging · S3-GDSF+DRAM Cache    │
-  └──────────────────────────┬─────────────────────────────┘
-                             │  Packer (16–64 MiB .hpk packs)
-                             │  BLAKE3 dedup · Zstd · XChaCha20-Poly1305
-                             ▼
-                  Cloud Object Store (Google Drive / localdir)
+     ┌───────────────────────────────┐     ┌───────────────────────────────┐
+     │         Virtual Drive         │     │    Local Folders (no FUSE)    │
+     │  FSKit / FUSE3 / WinFsp / NFS │     │       sync-dir / backup       │
+     └───────────────┬───────────────┘     └───────────────┬───────────────┘
+                     └──────────────────┬──────────────────┘
+                                        ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │                              Hollow (Local)                               │
+  │                                                                           │
+  │  ┌───────────────────────────────┐     ┌───────────────────────────────┐  │
+  │  │     Local Cache & Staging     │     │       SQLite WAL Index        │  │
+  │  │    RAM + SSD, local writes    │◄───►│   file tree, sync baseline    │  │
+  │  └───────────────┬───────────────┘     └───────────────┬───────────────┘  │
+  │                  │ chunk, BLAKE3 dedup                 │ CRDT ops         │
+  │                  ▼ Zstd + XChaCha20                    ▼ (no server)      │
+  │  ┌───────────────────────────────┐     ┌───────────────────────────────┐  │
+  │  │      Packer & Decryptor       │     │       CRDT Sync Engine        │  │
+  │  │  16-64 MiB immutable packs    │◄───►│    journals, conflicts, GC    │  │
+  │  └───────────────┬───────────────┘     └───────────────┬───────────────┘  │
+  └──────────────────┼─────────────────────────────────────┼──────────────────┘
+                     │ PUT packs / Range GET               │ PUT / poll logs
+                     ▼                                     ▼
+  ┌───────────────────────────────────────────────────────────────────────────┐
+  │              Cloud Object Storage (Google Drive / localdir)               │
+  │                                                                           │
+  │  ┌───────────────────────────────┐     ┌───────────────────────────────┐  │
+  │  │  Encrypted Data Packs (.hpk)  │     │  Encrypted Journals & Snaps   │  │
+  │  │       content-addressed       │     │     per-device, lock-free     │  │
+  │  └───────────────▲───────────────┘     └───────────────▲───────────────┘  │
+  └──────────────────┼─────────────────────────────────────┼──────────────────┘
+                     │                                     │
+                     └──────────────────┬──────────────────┘
+                                        │  same vault + master key
+                               ┌────────┴────────┐
+                               │  Other Devices  │
+                               │  Mac/Win/Linux  │
+                               └─────────────────┘
 ```
 
 ## Key Features
@@ -149,9 +175,8 @@ hollow recover --data-dir ~/.hollow --master-key <64-hex-key> --backend gdrive -
 | **macOS (Zero-dep)** | Loopback NFSv3 (`--mode nfs`) | None | Symlink |
 | **Windows** | Pure Go `cgofuse` → WinFsp | `winget install WinFsp.WinFsp` | NTFS Junction (`mklink /J`, no admin needed) |
 
-## Documentation & Testing
+## Testing
 
-- [Architecture Overview](docs/architecture.md) — storage model, encryption framing, lifecycle, and cross-platform layout.
 - [Testing Architecture](docs/testing.md) — 3-tier execution gate (`make test-fast`, `make test-gate`, `make test-coverage`, plus live Tier-2 suites for macOS FSKit, Windows WinFsp, and Google Drive).
 
 ## License
