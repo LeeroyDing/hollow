@@ -15,25 +15,17 @@ All devices share **one encrypted vault** with global BLAKE3 deduplication acros
 
 ## Install
 
-Download prebuilt binaries (`darwin`, `linux`, `windows` for `amd64`/`arm64`) from [GitHub Releases](https://github.com/wspl/hollow/releases/latest):
-
 ```bash
 # macOS / Linux
-VER=$(curl -fsSL https://api.github.com/repos/wspl/hollow/releases/latest | sed -n 's/.*"tag_name": "\([^"]*\)".*/\1/p')
-ARCH=$(uname -m | sed 's/x86_64/amd64/;s/aarch64/arm64/')
-OS=$(uname -s | tr '[:upper:]' '[:lower:]')
-curl -fsSL "https://github.com/wspl/hollow/releases/download/${VER}/hollow_${VER}_${OS}_${ARCH}.tar.gz" | tar -xz
-sudo mv "hollow_${VER}_${OS}_${ARCH}/hollow" /usr/local/bin/
+curl -fsSL https://raw.githubusercontent.com/wspl/hollow/main/scripts/install.sh | sh
 ```
 
 ```powershell
-# Windows (PowerShell, amd64)
-$ver = (Invoke-RestMethod https://api.github.com/repos/wspl/hollow/releases/latest).tag_name
-Invoke-WebRequest "https://github.com/wspl/hollow/releases/download/$ver/hollow_${ver}_windows_amd64.zip" -OutFile hollow.zip
-Expand-Archive hollow.zip -DestinationPath .
+# Windows (PowerShell)
+irm https://raw.githubusercontent.com/wspl/hollow/main/scripts/install.ps1 | iex
 ```
 
-Verify with `hollow version`. To build from source (Go 1.27+), run `make build-all`.
+Prebuilt binaries and SHA-256 checksums are available on [GitHub Releases](https://github.com/wspl/hollow/releases/latest). To build from source (Go 1.27+), run `make build-all`.
 
 ## Quick Start
 
