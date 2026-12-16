@@ -2,20 +2,7 @@
 
 Hollow is a local-first, end-to-end encrypted cloud storage engine written in Go, built for high-latency, high-concurrency cloud storage (such as Google Drive) with **zero backend server**.
 
-All of your machines share **one encrypted cloud vault** with global deduplication. On each device, you choose how any vault path lives locally using one of three folder modes: **Cloud** (on-demand, saves SSD space), **Sync** (full native local folder), or **Backup** (one-way read-only snapshots).
-
-## Three Folder Modes
-
-| Mode | Local Storage | Needs FUSE / WinFsp? | Direction | Best For |
-|---|---|---|---|---|
-| **Cloud** (`mount` + `cloud`) | **0 B at rest** (on-demand streaming with bounded SSD cache, `pin`/`evict`) | Yes | Bidirectional (with `--sync`) | Cold projects, media archives, freeing SSD space |
-| **Sync** (`sync`) | **Full native folder** (real APFS / NTFS / ext4 files; works offline at full disk speed) | **No** | **Bidirectional** (CRDT + conflict copies) | Notes, active workspaces, cross-device daily files |
-| **Backup** (`backup`) | **Native folder, strictly read-only** (Hollow never modifies or deletes source files) | **No** | **One-way** (local -> cloud + snapshots) | Photo libraries, archival protection (`mirror` or `append-only`) |
-
-Because all three modes share the same encrypted vault:
-- The **same** vault path can be a full local **Sync** folder on a desktop with a 2 TB SSD and an on-demand **Cloud** folder on a 256 GB laptop.
-- Files backed up via **Backup** are immediately browsable on demand inside any mounted **Cloud** drive, or restorable standalone to a blank machine.
-- Identical chunks across Cloud, Sync, and Backup folders are deduplicated globally before upload.
+All of your machines share **one encrypted cloud vault** with global deduplication, supporting on-demand virtual cloud drives, native bidirectional sync folders, and one-way encrypted backup snapshots.
 
 ## Key Features
 
@@ -49,7 +36,18 @@ make build-all
 
 ## Quick Start
 
-Hollow exposes 8 top-level commands organized around the three folder modes: `init`, `mount`, `cloud`, `sync`, `backup`, `status`, `gc`, and `service`.
+Hollow exposes 8 top-level commands (`init`, `mount`, `cloud`, `sync`, `backup`, `status`, `gc`, `service`) organized around three folder modes over one shared vault:
+
+| Mode | Local Storage | Needs FUSE / WinFsp? | Direction | Best For |
+|---|---|---|---|---|
+| **Cloud** (`mount` + `cloud`) | **0 B at rest** (on-demand streaming with bounded SSD cache, `pin`/`evict`) | Yes | Bidirectional (with `--sync`) | Cold projects, media archives, freeing SSD space |
+| **Sync** (`sync`) | **Full native folder** (real APFS / NTFS / ext4 files; works offline at full disk speed) | **No** | **Bidirectional** (CRDT + conflict copies) | Notes, active workspaces, cross-device daily files |
+| **Backup** (`backup`) | **Native folder, strictly read-only** (Hollow never modifies or deletes source files) | **No** | **One-way** (local -> cloud + snapshots) | Photo libraries, archival protection (`mirror` or `append-only`) |
+
+Because all three modes share the same encrypted vault:
+- The **same** vault path can be a full local **Sync** folder on a desktop with a 2 TB SSD and an on-demand **Cloud** folder on a 256 GB laptop.
+- Files backed up via **Backup** are immediately browsable on demand inside any mounted **Cloud** drive, or restorable standalone to a blank machine.
+- Identical chunks across Cloud, Sync, and Backup folders are deduplicated globally before upload.
 
 ### 0. Initialize (or Join) a Vault
 
