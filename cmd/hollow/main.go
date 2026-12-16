@@ -25,6 +25,7 @@ import (
 	nfsmount "github.com/wspl/hollow/internal/mount/nfs"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
+	"github.com/wspl/hollow/internal/update"
 	"github.com/wspl/hollow/internal/version"
 	"github.com/wspl/hollow/internal/vfs"
 )
@@ -97,6 +98,7 @@ func loadConfig(dataDir string) (*VaultConfig, [32]byte, error) {
 
 func main() {
 	log.SetFlags(log.Ltime | log.Lmicroseconds)
+	update.CleanupStaleBinary()
 	if len(os.Args) < 2 {
 		usage()
 		os.Exit(1)
@@ -121,6 +123,8 @@ func main() {
 		err = runGC(args)
 	case "service":
 		err = runService(args)
+	case "update":
+		err = runUpdate(args)
 	case "version", "--version", "-v":
 		err = runVersion(args)
 	case "-h", "--help", "help":
@@ -147,6 +151,7 @@ Commands:
   status   Show vault, cache, sync, and registered folder status
   gc       Reclaim dead & sparse packs (multi-device & backup-snapshot safe)
   service  Manage background system service (install | uninstall | status)
+  update   Check for and install the latest release (--check, --version, --prerelease)
   version  Show version and build metadata (--json)`)
 }
 
@@ -159,6 +164,70 @@ func runVersion(args []string) error {
 		return printJSON(info)
 	}
 	fmt.Println(info.String())
+	printUpdateHint(defaultDataDir())
+	return nil
+}
+
+func printUpdateHint(dataDir string) {
+	info := version.Current(fusemount.DriverName())
+	if res := update.NewUpdater().CheckCached(context.Background(), dataDir, info.Version, update.DefaultCheckTTL); res != nil && res.UpdateAvailable {
+		fmt.Printf("Update available: %s -> %s (run 'hollow update' to upgrade)\n", res.CurrentVersion, res.LatestVersion)
+	}
+}
+
+func runUpdate(args []string) error {
+	fs := flag.NewFlagSet("update", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	checkOnly := fs.Bool("check", false, "check for updates without downloading or installing")
+	targetVer := fs.String("version", "", "install a specific SemVer release tag (e.g. v0.1.0)")
+	prerelease := fs.Bool("prerelease", false, "include pre-releases (e.g. -rc.1)")
+	force := fs.Bool("force", false, "reinstall even if already on the latest version")
+	asJSON := fs.Bool("json", false, "output structured JSON")
+	_ = fs.Parse(args)
+
+	cur := version.Current(fusemount.DriverName()).Version
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+
+	u := update.NewUpdater()
+	opts := update.Options{
+		CurrentVersion: cur,
+		TargetVersion:  *targetVer,
+		Prerelease:     *prerelease,
+		Force:          *force,
+	}
+
+	var (
+		res *update.Result
+		err error
+	)
+	if *checkOnly {
+		res, err = u.Check(ctx, opts)
+	} else {
+		res, err = u.Apply(ctx, opts)
+	}
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	if *checkOnly {
+		if res.UpdateAvailable {
+			fmt.Printf("Update available: %s -> %s (%s)\nRun 'hollow update' to install.\n", res.CurrentVersion, res.LatestVersion, res.ReleaseURL)
+		} else {
+			fmt.Printf("Hollow is up to date (%s).\n", res.CurrentVersion)
+		}
+		return nil
+	}
+	if !res.Updated {
+		fmt.Printf("Hollow is already up to date (%s).\n", res.CurrentVersion)
+		return nil
+	}
+	fmt.Printf("Updated Hollow: %s -> %s (%s)\n", res.CurrentVersion, res.LatestVersion, res.BinaryPath)
+	if vfsSockAlive(*dataDir) {
+		fmt.Printf("Note: restart the running mount/service to activate %s.\n", res.LatestVersion)
+	}
 	return nil
 }
 
@@ -340,6 +409,8 @@ func runMount(args []string) error {
 	syncEnabled := fs.Bool("sync", false, "enable serverless multi-device CRDT sync (encrypted per-device journals)")
 	deviceID := fs.String("device-id", "", "optional explicit device ID for multi-device sync (auto-generated & persisted if empty)")
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "background sync pull/push interval when --sync is enabled (0 disables background loop)")
+	autoUpdate := fs.Bool("auto-update", false, "periodically check and stage newer releases in the background (takes effect on next restart)")
+	autoUpdateInterval := fs.Duration("auto-update-interval", 24*time.Hour, "background auto-update check interval when --auto-update is enabled")
 	_ = fs.Parse(args)
 
 	if fs.NArg() < 1 {
@@ -423,6 +494,10 @@ func runMount(args []string) error {
 	hfs := vfs.New(vcfg, pcfg, masterKey, m, c, backend)
 	hfs.Start(ctx)
 	defer hfs.Stop()
+
+	if *autoUpdate {
+		update.NewUpdater().StartAutoUpdateLoop(ctx, version.Current(fusemount.DriverName()).Version, *autoUpdateInterval, false, log.Printf)
+	}
 
 	chosen := *mode
 	if chosen == "auto" {
@@ -534,6 +609,7 @@ func runStatus(args []string) error {
 			if reg, _ := dirsync.LoadFolderRegistry(*dataDir); len(reg) > 0 {
 				fmt.Printf("Folders:    %d registered (run 'hollow sync list --all' for details)\n", len(reg))
 			}
+			printUpdateHint(*dataDir)
 			return nil
 		}
 		if *vfsOnly {
@@ -562,6 +638,7 @@ func runStatus(args []string) error {
 	if reg, _ := dirsync.LoadFolderRegistry(*dataDir); len(reg) > 0 {
 		fmt.Printf("Folders:       %d registered\n", len(reg))
 	}
+	printUpdateHint(*dataDir)
 	return nil
 }
 

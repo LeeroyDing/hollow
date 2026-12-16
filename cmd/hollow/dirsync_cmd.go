@@ -5,6 +5,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"log"
 	"os"
 	"os/signal"
 	"path/filepath"
@@ -15,6 +16,9 @@ import (
 	"github.com/wspl/hollow/internal/control"
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/dirsync"
+	fusemount "github.com/wspl/hollow/internal/mount/fuse"
+	"github.com/wspl/hollow/internal/update"
+	"github.com/wspl/hollow/internal/version"
 )
 
 func vfsSockAlive(dataDir string) bool {
@@ -298,6 +302,8 @@ Subcommands:
 		quiescence := fs.Duration("quiescence", 500*time.Millisecond, "file write settle delay before uploading")
 		compression := fs.String("compression", "fast", "compression mode: off | fast | best")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "exclude build artifacts (ad-hoc mode)")
+		autoUpdate := fs.Bool("auto-update", false, "periodically check and stage newer releases in the background (takes effect on next restart)")
+		autoUpdateInterval := fs.Duration("auto-update-interval", 24*time.Hour, "background auto-update check interval when --auto-update is enabled")
 		_ = fs.Parse(subArgs)
 
 		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
@@ -350,6 +356,9 @@ Subcommands:
 		}
 		defer mgr.Close()
 
+		if *autoUpdate {
+			update.NewUpdater().StartAutoUpdateLoop(ctx, version.Current(fusemount.DriverName()).Version, *autoUpdateInterval, false, log.Printf)
+		}
 		fmt.Printf("hollow sync running (device=%s, folders=%d, scan=%s, sync=%s) — Ctrl-C to stop\n",
 			mgr.DeviceID(), len(mgr.Folders()), dcfg.ScanInterval, dcfg.SyncInterval)
 		err = mgr.Run(ctx, opts, func(rep *dirsync.SyncReport) {

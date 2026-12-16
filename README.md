@@ -25,7 +25,7 @@ curl -fsSL https://raw.githubusercontent.com/wspl/hollow/main/scripts/install.sh
 irm https://raw.githubusercontent.com/wspl/hollow/main/scripts/install.ps1 | iex
 ```
 
-Prebuilt binaries and SHA-256 checksums are available on [GitHub Releases](https://github.com/wspl/hollow/releases/latest). To build from source (Go 1.27+), run `make build-all`.
+Run `hollow update` to self-update (`--check` / `--auto-update` on `mount` and `sync run`). Prebuilt binaries and checksums are on [GitHub Releases](https://github.com/wspl/hollow/releases/latest); to build from source (Go 1.27+), run `make build-all`.
 
 ## Quick Start
 
