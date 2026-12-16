@@ -38,7 +38,7 @@ jobs:
           fi
           echo "tag=$TAG" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ steps.resolve.outputs.tag }}
 
@@ -57,7 +57,7 @@ jobs:
           echo "build_date=$DATE" >> "$GITHUB_OUTPUT"
           echo "prerelease=$PRE" >> "$GITHUB_OUTPUT"
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -96,11 +96,11 @@ jobs:
             archive: zip
             tags: "-tags cgofuse"
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -128,7 +128,7 @@ jobs:
             (cd "${RUNNER_TEMP}/dist" && zip -qr "${RUNNER_TEMP}/out/hollow_${TAG}_${GOOS}_${GOARCH}.zip" "hollow_${TAG}_${GOOS}_${GOARCH}")
           fi
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-${{ matrix.goos }}-${{ matrix.goarch }}
           path: ${{ runner.temp }}/out/*
@@ -142,11 +142,11 @@ jobs:
       matrix:
         goarch: [arm64, amd64]
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - uses: actions/setup-go@v5
+      - uses: actions/setup-go@v7
         with:
           go-version-file: go.mod
           cache: true
@@ -180,7 +180,7 @@ jobs:
           cp README.md LICENSE "$STAGE/"
           tar -C "${RUNNER_TEMP}/dist" -czf "${RUNNER_TEMP}/out/hollow_${TAG}_darwin_${GOARCH}.tar.gz" "hollow_${TAG}_darwin_${GOARCH}"
 
-      - uses: actions/upload-artifact@v4
+      - uses: actions/upload-artifact@v7
         with:
           name: dist-darwin-${{ matrix.goarch }}
           path: ${{ runner.temp }}/out/*
@@ -190,11 +190,11 @@ jobs:
     needs: [validate, build-pure-go, build-darwin]
     runs-on: ubuntu-latest
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@v7
         with:
           ref: ${{ needs.validate.outputs.tag }}
 
-      - uses: actions/download-artifact@v4
+      - uses: actions/download-artifact@v8
         with:
           path: artifacts
           merge-multiple: true

@@ -159,7 +159,9 @@ func TestConcur01_SingleflightCancelPoisoning(t *testing.T) {
 // C2: 64 Concurrent Cold Readers Hitting 64 Distinct Files Inside ONE Oversized Pack (12 MiB > 4 MiB RAM)!
 func TestConcur02_64WayOversizedPackWindowThunderingHerd(t *testing.T) {
 	ctx := context.Background()
-	env := newDevilEnv(t, 8<<20, 4<<20, 16<<20, 4<<20, 40*time.Millisecond, 0, 0)
+	// Use 150ms simulated cloud latency so all 64 goroutines genuinely overlap in flight
+	// even on low-core CI runners under -race (where 64 SQLite lookups can take ~50ms).
+	env := newDevilEnv(t, 8<<20, 4<<20, 16<<20, 4<<20, 150*time.Millisecond, 0, 0)
 
 	dir, _ := env.fs.MkdirAll("herd64", 0o755)
 	const total = 100
