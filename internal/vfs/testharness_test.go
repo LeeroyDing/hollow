@@ -7,9 +7,9 @@ import (
 	"path/filepath"
 	"testing"
 
-	"github.com/zan/hollow/internal/cache"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/store"
+	"github.com/wspl/hollow/internal/cache"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/store"
 )
 
 // =============================================================================

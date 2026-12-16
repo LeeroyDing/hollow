@@ -12,9 +12,9 @@ import (
 	"path/filepath"
 	"time"
 
-	"github.com/zan/hollow/internal/cache"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/vfs"
+	"github.com/wspl/hollow/internal/cache"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/vfs"
 )
 
 type StatusResponse struct {

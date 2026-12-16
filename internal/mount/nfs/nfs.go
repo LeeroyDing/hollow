@@ -17,8 +17,8 @@ import (
 	billy "github.com/go-git/go-billy/v5"
 	nfs "github.com/willscott/go-nfs"
 	nfshelper "github.com/willscott/go-nfs/helpers"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/vfs"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/vfs"
 )
 
 type Server struct {

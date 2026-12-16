@@ -5,7 +5,7 @@ package fusemount
 import (
 	"errors"
 
-	"github.com/zan/hollow/internal/vfs"
+	"github.com/wspl/hollow/internal/vfs"
 )
 
 type Server struct{}

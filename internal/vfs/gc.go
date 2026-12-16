@@ -18,7 +18,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zan/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/meta"
 )
 
 const (

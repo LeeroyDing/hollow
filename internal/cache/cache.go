@@ -16,7 +16,7 @@ import (
 	"sync/atomic"
 	"time"
 
-	"github.com/zan/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/crypto"
 )
 
 // PutKind classifies an incoming clean cache object so the admission filter and

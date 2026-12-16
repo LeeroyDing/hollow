@@ -1,8 +1,11 @@
 /bin/
 /hollow
+/hollow.exe
 /hollowd
 *.db
 *.db-wal
 *.db-shm
 *.hpk
+*.test
+*.out
 .DS_Store

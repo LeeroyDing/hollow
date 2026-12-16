@@ -14,11 +14,11 @@ import (
 	"testing"
 	"time"
 
-	"github.com/zan/hollow/internal/cache"
-	"github.com/zan/hollow/internal/crypto"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/pack"
-	"github.com/zan/hollow/internal/store"
+	"github.com/wspl/hollow/internal/cache"
+	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/pack"
+	"github.com/wspl/hollow/internal/store"
 )
 
 // throttledStore wraps store.Backend with configurable RTT latency and upload/download bandwidth limits

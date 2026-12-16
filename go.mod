@@ -1,4 +1,4 @@
-module github.com/zan/hollow
+module github.com/wspl/hollow
 
 go 1.27.4
 

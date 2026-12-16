@@ -31,7 +31,7 @@ Inode (file)
 ## File Lifecycle
 
 1. `LOCAL_DIRTY`: Created/modified inside mount or taken over via `hollow offload` (same-volume atomic `rename`, 0 extra space). Never evicted.
-2. `CACHED_CLEAN`: Packed, encrypted, uploaded to cloud, and verified. Still cached locally for instant reads; eligible for LRU eviction (unless `pinned`).
+2. `CACHED_CLEAN`: Packed, encrypted, uploaded to cloud, and verified. Still cached locally for instant reads; eligible for S3-GDSF eviction (unless `pinned`).
 3. `CLOUD_ONLY`: Local cache evicted (`0 B` on local disk). Metadata stays in SQLite; reads transparently hydrate blobs/frames back into `CACHED_CLEAN`.
 
 ## Cross-Platform Strategy

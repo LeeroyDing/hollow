@@ -12,9 +12,9 @@ import (
 	"strings"
 	"time"
 
-	"github.com/zan/hollow/internal/ignore"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/pack"
+	"github.com/wspl/hollow/internal/ignore"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/pack"
 )
 
 const (

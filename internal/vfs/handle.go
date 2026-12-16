@@ -9,7 +9,7 @@ import (
 	"sync"
 	"time"
 
-	"github.com/zan/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/meta"
 )
 
 const writeSyncBatchBytes = 16 * 1024 * 1024 // update SQLite size every 16 MiB during continuous writes

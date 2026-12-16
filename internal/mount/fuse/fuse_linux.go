@@ -12,8 +12,8 @@ import (
 
 	"github.com/hanwen/go-fuse/v2/fs"
 	"github.com/hanwen/go-fuse/v2/fuse"
-	"github.com/zan/hollow/internal/meta"
-	"github.com/zan/hollow/internal/vfs"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/vfs"
 )
 
 type Server struct {
