@@ -40,7 +40,23 @@ type GDriveConfig struct {
 }
 
 // LoadRcloneGDriveConfig parses client_id, client_secret, and token from an rclone.conf section.
+// If HOLLOW_GDRIVE_ENDPOINT is set (e.g., for local harsh-cloud benchmarking), a synthetic
+// static token is returned without requiring an rclone.conf file.
 func LoadRcloneGDriveConfig(confPath, section, vaultFolder string) (*GDriveConfig, error) {
+	if strings.TrimSpace(os.Getenv("HOLLOW_GDRIVE_ENDPOINT")) != "" {
+		if vaultFolder == "" {
+			vaultFolder = "hollow-vault"
+		}
+		return &GDriveConfig{
+			VaultFolder: vaultFolder,
+			RPSLimit:    24,
+			Token: oauth2.Token{
+				AccessToken: "local-bench-token",
+				TokenType:   "Bearer",
+				Expiry:      time.Now().Add(24 * time.Hour),
+			},
+		}, nil
+	}
 	f, err := os.Open(confPath)
 	if err != nil {
 		return nil, err
@@ -130,6 +146,10 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 	// Use HTTP/1.1 keep-alive connection pool rather than HTTP/2 multiplexing:
 	// over high-RTT (~220ms) proxies, Go's single-connection HTTP/2 flow-control window
 	// severely throttles concurrent uploads/downloads compared to per-stream TCP windows.
+	customEP := strings.TrimRight(strings.TrimSpace(os.Getenv("HOLLOW_GDRIVE_ENDPOINT")), "/")
+	if customEP != "" {
+		proxyFn = nil
+	}
 	tr := &http.Transport{
 		Proxy:                 proxyFn,
 		ForceAttemptHTTP2:     false,
@@ -153,13 +173,19 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 	tsCtx := context.WithValue(context.Background(), oauth2.HTTPClient, baseCli)
 	ts := oauthCfg.TokenSource(tsCtx, &cfg.Token)
 
+	fAPI, uAPI := driveFilesAPI, driveUploadAPI
+	if customEP != "" {
+		fAPI = customEP + "/drive/v3/files"
+		uAPI = customEP + "/upload/drive/v3/files"
+		ts = oauth2.StaticTokenSource(&oauth2.Token{AccessToken: "local-bench-token", TokenType: "Bearer"})
+	}
 	g := &GDrive{
 		cfg:            cfg,
 		httpCli:        baseCli,
 		ts:             ts,
 		limiter:        rate.NewLimiter(rate.Limit(cfg.RPSLimit), 32),
-		filesAPI:       driveFilesAPI,
-		uploadAPI:      driveUploadAPI,
+		filesAPI:       fAPI,
+		uploadAPI:      uAPI,
 		multipartLimit: 5 * 1024 * 1024,
 		resumableChunk: resumableChunkBytes,
 		backoffBase:    300 * time.Millisecond,
