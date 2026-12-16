@@ -12,6 +12,7 @@ import (
 	"os/signal"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 	"time"
 
@@ -274,12 +275,19 @@ func runMount(args []string) error {
 	if fs.NArg() < 1 {
 		return errors.New("usage: hollow mount [flags] <mountpoint>")
 	}
-	mountPoint, err := filepath.Abs(fs.Arg(0))
-	if err != nil {
-		return err
-	}
-	if realParent, err := filepath.EvalSymlinks(filepath.Dir(mountPoint)); err == nil {
-		mountPoint = filepath.Join(realParent, filepath.Base(mountPoint))
+	rawMount := strings.TrimSpace(fs.Arg(0))
+	var mountPoint string
+	if runtime.GOOS == "windows" && ((len(rawMount) == 2 && rawMount[1] == ':') || (len(rawMount) == 3 && rawMount[1] == ':' && (rawMount[2] == '\\' || rawMount[2] == '/'))) {
+		mountPoint = strings.ToUpper(rawMount[:2])
+	} else {
+		var err error
+		mountPoint, err = filepath.Abs(rawMount)
+		if err != nil {
+			return err
+		}
+		if realParent, err := filepath.EvalSymlinks(filepath.Dir(mountPoint)); err == nil {
+			mountPoint = filepath.Join(realParent, filepath.Base(mountPoint))
+		}
 	}
 
 	cfg, masterKey, err := loadConfig(*dataDir)

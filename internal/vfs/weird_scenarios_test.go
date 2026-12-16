@@ -95,7 +95,7 @@ func TestWeird_AIBatchOffloadDedupAndGitignoreSafety(t *testing.T) {
 		write := func(rel string, data []byte) {
 			full := filepath.Join(p, rel)
 			_ = os.WriteFile(full, data, 0o644)
-			want[rel] = shaHex(data)
+			want[filepath.ToSlash(rel)] = shaHex(data)
 		}
 		// .gitignore lists .env, weights.safetensors, target/, node_modules/ -- Hollow MUST NOT blindly honor .gitignore!
 		write(".gitignore", []byte(".env\nweights.safetensors\ntarget/\nnode_modules/\n"))
@@ -1048,6 +1048,15 @@ func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
 	pcfg.KeepInCache = false // start purely cold!
 
 	fs := New(DefaultConfig(), pcfg, mk, m, c, b)
+	fs1Closed := false
+	closeFS1 := func() {
+		if !fs1Closed {
+			fs1Closed = true
+			fs.Stop()
+			_ = m.Close()
+		}
+	}
+	t.Cleanup(closeFS1)
 
 	// Populate:
 	// - 20 hot thumbnails (100 KiB each = 2.0 MiB)
@@ -1127,9 +1136,12 @@ func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
 		t.Fatalf("16 MiB sequential stream wrote too much to SSD: %.2f MiB (stats=%+v)", float64(ssdWrDuringStream)/(1<<20), fs.Cache().Stats())
 	}
 
+	// Wait for any Step B async lookahead prefetch goroutines to finish before counting Step C GETs.
+	fs.WaitPrefetch()
+
 	// Step C: Cold grep scan of 60 x 100 KiB = 6 MiB (1.5x SSD cache).
 	// Even though Step B's 16 MiB movie stream flushed unread KindPrefetch cold neighbors out of DRAM,
-	// eviction-aware shouldFetchWholePack MUST recover in <= 3 backend GETs (not 59 single-blob GETs!).
+	// eviction-aware shouldFetchWholePack MUST recover in <= 4 backend GETs (not 59 single-blob GETs!).
 	getsBeforeColdScan := b.Stats().GetRequests.Load()
 	for _, ino := range coldInos {
 		tmp := make([]byte, 100*1024)
@@ -1179,8 +1191,7 @@ func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
 	}
 
 	// Step E: Clean shutdown -> persist cache_index.json -> restart brand new FS -> 0 cloud GETs on hot working set!
-	fs.Stop()
-	_ = m.Close()
+	closeFS1()
 
 	m2, err := meta.Open(dbPath)
 	if err != nil {

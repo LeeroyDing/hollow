@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"os"
 	"path/filepath"
+	"runtime"
 	"testing"
 	"time"
 
@@ -41,7 +42,11 @@ func TestControlServerAndClientAllEndpoints(t *testing.T) {
 	hfs.Start(ctx)
 	defer hfs.Stop()
 
-	sockDir, err := os.MkdirTemp("/tmp", "hctrl-*")
+	sockBase := ""
+	if runtime.GOOS == "darwin" {
+		sockBase = "/tmp" // keep UDS path under macOS 104-byte sun_path limit
+	}
+	sockDir, err := os.MkdirTemp(sockBase, "hctrl-*")
 	if err != nil {
 		t.Fatal(err)
 	}

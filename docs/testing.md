@@ -11,8 +11,11 @@ Hollow uses a **3-Tier Execution Gate** backed by a **4-Layer Completeness Stand
 | **Coverage** | `make test-coverage` | ~50s | atomic | Periodic / PR audit | Deduplicated cross-package statement coverage across `./internal/...` (with `-tags cgofuse`). |
 | **Tier 2 (Live)** | `make test-live-fskit` | ~5s | — | FUSE / VFS / kernel changes | Real macOS FSKit kernel mount (`scripts/test_fskit_fsx.sh`): POSIX ops, `mmap(MAP_SHARED)`, dirty & cold-cloud unlink-while-open, 8-thread parallel `fsx` Oracle (`FSX_OPS=4000`, set `FSX_OPS=10000` for full run), `flush` + `evict`, cold remount SHA-256 verify. |
 | **Tier 2 (Cloud)** | `make test-live-gdrive` | ~30–60s | — | Store / Packer / GC / release | Real Google Drive + macOS FSKit (`scripts/test_gdrive_live.sh`): 8-way concurrent multi-chunk writes, 16-way cold thundering herd, churn + live Drive GC repack, cold remount SHA-256 verify, guaranteed unmount & Drive cleanup. |
+| **Tier 2 (Windows)** | `scripts/test_winfsp_live.ps1` | ~15s | — | Windows / WinFsp / VFS changes | Real Windows 11 + WinFsp (`make test-live-winfsp`): W1–W7 covering `H:` drive mount, atomic overwrite-rename, 6-way parallel R/W, zero-copy `hollow offload` with spaces + read-only `.git/objects` + NTFS Junction (`mklink /J`) + CoW edit, `hollow restore`, `hollow rm -r` + GC, cold remount SHA-256 verify, and directory mountpoint (`C:\...\HollowDirMount`). |
 
-> Cross-platform note: On Linux hosts without `libfuse` C headers, pass `FUSE_TAGS=""` (e.g., `make test-fast FUSE_TAGS=""`).
+> Cross-platform notes:
+> - On Linux hosts without `libfuse` C headers, pass `FUSE_TAGS=""` (e.g., `make test-fast FUSE_TAGS=""`).
+> - On Windows 11 with WinFsp + MinGW/w64devkit GCC, production binaries build pure Go (`CGO_ENABLED=0`), while `go test -race` (`CGO_ENABLED=1`) links WinFsp headers/libs via `C_INCLUDE_PATH="C:\Program Files (x86)\WinFsp\inc\fuse"` and `LIBRARY_PATH="C:\Program Files (x86)\WinFsp\lib"`.
 
 ---
 
@@ -39,8 +42,8 @@ Instead of chasing arbitrary test counts, every core behavior must close a speci
    - **D1–D13**: Oversized packs > RAM/SSD cap, write storms under slow cloud, giant CoW files, pinned > cache cap, phase-shift aging, low-disk floor trim, 10k-file directories, sparse holes.
    - **C1–C10**: Singleflight cancel poisoning, 64-way oversized-pack window thundering herd, 128-way cache contention, 64-writer staging backpressure, same-inode handle/truncate/close races, simultaneous control-plane storms, parallel offload + cancel.
    - **Weird 1–13**: Two-tier quiescence, tiny-pack GC compaction, double-offload basename collision, cancel-without-restore, offload rename-out + restore (`canceledInos` safety), Evict/Pin atomic `CompareAndSetState` vs concurrent writes.
-4. **Layer 4 — Real Kernel & Live Cloud (`scripts/test_fskit_fsx.sh`, `scripts/test_gdrive_live.sh`)**
-   - Exercises real macOS kernel VFS page cache, `mmap(MAP_SHARED)`, FSKit upcalls, and live Google Drive OAuth/HTTP/Range-GET/GC.
+4. **Layer 4 — Real Kernel & Live Cloud (`scripts/test_fskit_fsx.sh`, `scripts/test_winfsp_live.ps1`, `scripts/test_gdrive_live.sh`)**
+   - Exercises real macOS kernel VFS page cache (`mmap(MAP_SHARED)`, FSKit upcalls), real Windows 11 + WinFsp kernel mounts (drive letters, directory mounts, NTFS Directory Junctions, read-only `.git/objects`), and live Google Drive OAuth/HTTP/Range-GET/GC.
 
 ---
 

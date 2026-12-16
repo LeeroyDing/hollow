@@ -1,0 +1,328 @@
+# Tier-2 Live Windows 11 + WinFsp Real-Kernel Verification Suite
+# Exercises Hollow end-to-end through a real WinFsp drive letter (default H:) on Windows:
+#   W1: Real WinFsp mount + POSIX/NTFS file ops (small, multi-chunk >1 MiB, nested dirs, rename, truncate, delete)
+#   W2: Multi-threaded concurrent file read/write stress directly on H:\
+#   W3: Real Windows zero-copy 'hollow offload' (NTFS Junction mklink /J -> H:\offloads\...) + flush + evict + cloud read through Junction
+#   W4: Real Windows 'hollow restore' (Junction -> real local NTFS directory, SHA-256 bit-exact)
+#   W5: Fast atomic 'hollow rm -r' + 'hollow gc --dead-only --permanent' + 0 staging leak check
+#   W6: Unmount + Cold Remount H:\ with empty cache dir -> 100% SHA-256 bit-exact cloud verification
+#   W7: Real WinFsp directory mountpoint (C:\...\HollowMnt instead of drive letter) + cloud readback
+param(
+    [string]$Drive = "H:",
+    [string]$HollowBin = ""
+)
+
+$ErrorActionPreference = "Stop"
+
+$RootDir = Split-Path -Parent $PSScriptRoot
+if ([string]::IsNullOrEmpty($HollowBin)) {
+    $HollowBin = Join-Path $RootDir "bin\hollow.exe"
+}
+
+$Work = Join-Path $env:TEMP "hwinfsp-$PID"
+$DataDir = Join-Path $Work "data"
+$CloudDir = Join-Path $Work "cloud"
+$CacheHot = Join-Path $Work "cache_hot"
+$CacheCold = Join-Path $Work "cache_cold"
+$LogFile = Join-Path $Work "daemon.log"
+$ErrLogFile = Join-Path $Work "daemon.err.log"
+$script:DaemonProc = $null
+
+function Get-BytesSha256([byte[]]$Bytes) {
+    $sha = [System.Security.Cryptography.SHA256]::Create()
+    try {
+        $hash = $sha.ComputeHash($Bytes)
+        return ([BitConverter]::ToString($hash) -replace '-', '').ToLowerInvariant()
+    } finally {
+        $sha.Dispose()
+    }
+}
+
+function Get-FileSha256([string]$Path) {
+    return (Get-FileHash -Algorithm SHA256 -Path $Path).Hash.ToLowerInvariant()
+}
+
+$script:CurrentMount = ""
+
+function Get-MountProbe([string]$Target) {
+    if ($Target -match '^[A-Za-z]:$') { return "$Target\" }
+    return $Target
+}
+
+function Stop-HollowMount {
+    if ($null -ne $script:DaemonProc) {
+        if (-not $script:DaemonProc.HasExited) {
+            try {
+                Stop-Process -Id $script:DaemonProc.Id -Force -ErrorAction SilentlyContinue
+                $script:DaemonProc.WaitForExit(5000) | Out-Null
+            } catch {}
+        }
+        $script:DaemonProc = $null
+    }
+    if (-not [string]::IsNullOrEmpty($script:CurrentMount)) {
+        $probe = Get-MountProbe $script:CurrentMount
+        for ($i = 0; $i -lt 40; $i++) {
+            if (-not (Test-Path $probe)) { break }
+            Start-Sleep -Milliseconds 150
+        }
+        $script:CurrentMount = ""
+    }
+}
+
+function Start-HollowMount([string]$CacheDir, [string]$Label, [string]$MountTarget = $Drive) {
+    New-Item -ItemType Directory -Force -Path $CacheDir | Out-Null
+    $script:CurrentMount = $MountTarget
+    $probe = Get-MountProbe $MountTarget
+    $args = @(
+        "mount",
+        "--data-dir", $DataDir,
+        "--cache-dir", $CacheDir,
+        "--mode", "fuse",
+        "--volname", "HollowWinTest",
+        "--cache-max-mb", "4",
+        "--ram-cache-mb", "2",
+        "--staging-max-mb", "8",
+        "--min-free-mb", "0",
+        "--pack-size-mb", "1",
+        "--chunk-size-mb", "1",
+        "--quiescence", "1s",
+        "--tiny-quiescence", "1s",
+        "--auto-gc", "0s",
+        "--auto-snapshot=false",
+        $MountTarget
+    )
+    $script:DaemonProc = Start-Process -FilePath $HollowBin -ArgumentList $args -RedirectStandardOutput $LogFile -RedirectStandardError $ErrLogFile -PassThru -WindowStyle Hidden
+
+    $sockPath = Join-Path $DataDir "hollow.sock"
+    $ready = $false
+    for ($i = 0; $i -lt 100; $i++) {
+        if ($script:DaemonProc.HasExited) {
+            Write-Error "hollow.exe exited early during $Label mount ($MountTarget):`n$(Get-Content $LogFile -Raw -ErrorAction SilentlyContinue)`n$(Get-Content $ErrLogFile -Raw -ErrorAction SilentlyContinue)"
+        }
+        if ((Test-Path $sockPath) -and (Test-Path $probe)) {
+            $ready = $true
+            break
+        }
+        Start-Sleep -Milliseconds 150
+    }
+    if (-not $ready) {
+        Write-Error "Timed out waiting for WinFsp mount $MountTarget ($Label):`n$(Get-Content $LogFile -Raw -ErrorAction SilentlyContinue)`n$(Get-Content $ErrLogFile -Raw -ErrorAction SilentlyContinue)"
+    }
+    Write-Host "[OK] WinFsp mounted ($Label) at $MountTarget (pid=$($script:DaemonProc.Id))"
+}
+
+function Invoke-HollowCli([string[]]$CliArgs) {
+    $out = & $HollowBin @CliArgs 2>&1
+    if ($LASTEXITCODE -ne 0) {
+        throw "hollow $($CliArgs -join ' ') failed (exit $LASTEXITCODE): $out"
+    }
+    return ($out -join "`n")
+}
+
+try {
+    if (Test-Path "$Drive\") {
+        throw "Drive $Drive is already in use; pass -Drive X: with an unused letter"
+    }
+    if (-not (Test-Path $HollowBin)) {
+        Write-Host "[BUILD] Building $HollowBin (CGO_ENABLED=0)..."
+        Push-Location $RootDir
+        try {
+            $env:CGO_ENABLED = "0"
+            go build -o $HollowBin .\cmd\hollow
+            if ($LASTEXITCODE -ne 0) { throw "go build failed" }
+        } finally { Pop-Location }
+    }
+
+    New-Item -ItemType Directory -Force -Path $DataDir, $CloudDir | Out-Null
+    Invoke-HollowCli @("init", "--data-dir", $DataDir, "--backend", "localdir", "--local-dir", $CloudDir) | Out-Null
+
+    Start-HollowMount $CacheHot "warm"
+
+    $manifest = @{}
+    $rng = [System.Random]::new(20261216)
+
+    # --- W1: Real WinFsp NTFS/POSIX ops ---
+    New-Item -ItemType Directory -Force -Path "$Drive\w1\sub" | Out-Null
+    $smallBytes = [System.Text.Encoding]::UTF8.GetBytes(("hollow-winfsp-hello-" * 300))
+    $largeBytes = New-Object byte[] (1500 * 1024 + 137) # >1 MiB multi-chunk
+    $rng.NextBytes($largeBytes)
+
+    [System.IO.File]::WriteAllBytes("$Drive\w1\small.bin", $smallBytes)
+    [System.IO.File]::WriteAllBytes("$Drive\w1\sub\large.bin", $largeBytes)
+    Rename-Item -Path "$Drive\w1\small.bin" -NewName "small_renamed.bin"
+    if (Test-Path "$Drive\w1\small.bin") { throw "W1 old path still exists after rename!" }
+    if ((Get-FileSha256 "$Drive\w1\small_renamed.bin") -ne (Get-BytesSha256 $smallBytes)) { throw "W1 small readback mismatch!" }
+    if ((Get-FileSha256 "$Drive\w1\sub\large.bin") -ne (Get-BytesSha256 $largeBytes)) { throw "W1 large readback mismatch!" }
+
+    # Truncate shrink check
+    $truncPath = "$Drive\w1\trunc.bin"
+    $tBytes = New-Object byte[] 65536
+    $rng.NextBytes($tBytes)
+    [System.IO.File]::WriteAllBytes($truncPath, $tBytes)
+    $fs = [System.IO.File]::Open($truncPath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::ReadWrite)
+    $fs.SetLength(12345)
+    $fs.Close()
+    if ((Get-Item $truncPath).Length -ne 12345) { throw "W1 truncate shrink length mismatch!" }
+    # Overwrite-rename (atomic temp -> existing target swap used by VS Code / Git / SQLite)
+    $owOrig = [System.Text.Encoding]::UTF8.GetBytes("v1-original-content")
+    $owNew  = [System.Text.Encoding]::UTF8.GetBytes("v2-atomic-overwritten-payload-123456")
+    [System.IO.File]::WriteAllBytes("$Drive\w1\atomic.txt", $owOrig)
+    [System.IO.File]::WriteAllBytes("$Drive\w1\atomic.txt.tmp", $owNew)
+    Move-Item -Force -Path "$Drive\w1\atomic.txt.tmp" -Destination "$Drive\w1\atomic.txt"
+    if (Test-Path "$Drive\w1\atomic.txt.tmp") { throw "W1 overwrite-rename left temp file behind!" }
+    if ((Get-FileSha256 "$Drive\w1\atomic.txt") -ne (Get-BytesSha256 $owNew)) { throw "W1 overwrite-rename content mismatch!" }
+
+    $manifest["w1\small_renamed.bin"] = Get-BytesSha256 $smallBytes
+    $manifest["w1\sub\large.bin"] = Get-BytesSha256 $largeBytes
+    $manifest["w1\trunc.bin"] = Get-BytesSha256 $tBytes[0..12344]
+    $manifest["w1\atomic.txt"] = Get-BytesSha256 $owNew
+    Write-Host "[W1 PASS] Real WinFsp create, multi-chunk (>1 MiB), rename, overwrite-rename, truncate verified"
+
+    # --- W2: Multi-threaded concurrent file read/write stress directly on H:\ ---
+    New-Item -ItemType Directory -Force -Path "$Drive\w2_parallel" | Out-Null
+    $jobs = @()
+    for ($t = 0; $t -lt 6; $t++) {
+        $jobs += Start-Job -ScriptBlock {
+            param($drv, $tid)
+            $r = [System.Random]::new(5000 + $tid)
+            $out = @{}
+            for ($k = 0; $k -lt 12; $k++) {
+                $rel = "w2_parallel\t${tid}_f${k}.bin"
+                $p = "$drv\$rel"
+                $len = $r.Next(4096, 49152)
+                $buf = New-Object byte[] $len
+                $r.NextBytes($buf)
+                [System.IO.File]::WriteAllBytes($p, $buf)
+                $got = [System.IO.File]::ReadAllBytes($p)
+                if ($got.Length -ne $buf.Length) { throw "len mismatch on $rel" }
+                $sha = [System.Security.Cryptography.SHA256]::Create()
+                $h1 = ([BitConverter]::ToString($sha.ComputeHash($buf)) -replace '-', '').ToLowerInvariant()
+                $h2 = ([BitConverter]::ToString($sha.ComputeHash($got)) -replace '-', '').ToLowerInvariant()
+                $sha.Dispose()
+                if ($h1 -ne $h2) { throw "hash mismatch on $rel" }
+                $out[$rel] = $h1
+            }
+            return $out
+        } -ArgumentList $Drive, $t
+    }
+    $results = $jobs | Wait-Job | Receive-Job
+    $jobs | Remove-Job
+    foreach ($res in $results) {
+        foreach ($k in $res.Keys) { $manifest[$k] = $res[$k] }
+    }
+    Write-Host "[W2 PASS] 6-way parallel WinFsp read/write stress (72 files) 100% bit-exact"
+
+    # --- W3: Real Windows zero-copy 'hollow offload' with spaces, read-only .git/objects, and dropped build cache ---
+    $offSrc = Join-Path $Work "My Win Project (2026)"
+    New-Item -ItemType Directory -Force -Path (Join-Path $offSrc "assets") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $offSrc ".git\objects\aa") | Out-Null
+    New-Item -ItemType Directory -Force -Path (Join-Path $offSrc "target\debug") | Out-Null
+    $offA = New-Object byte[] (32 * 1024)
+    $offB = New-Object byte[] (1200 * 1024)
+    $gitObj = New-Object byte[] (8 * 1024)
+    $rng.NextBytes($offA)
+    $rng.NextBytes($offB)
+    $rng.NextBytes($gitObj)
+    [System.IO.File]::WriteAllBytes((Join-Path $offSrc "readme.bin"), $offA)
+    [System.IO.File]::WriteAllBytes((Join-Path $offSrc "assets\big.bin"), $offB)
+    $gitObjPath = Join-Path $offSrc ".git\objects\aa\deadbeef"
+    [System.IO.File]::WriteAllBytes($gitObjPath, $gitObj)
+    (Get-Item $gitObjPath).IsReadOnly = $true
+    # Also place a read-only artifact under a .hollowignore-dropped directory
+    [System.IO.File]::WriteAllText((Join-Path $offSrc ".hollowignore"), "target/`n")
+    $dropArt = Join-Path $offSrc "target\debug\readonly_build.o"
+    [System.IO.File]::WriteAllBytes($dropArt, $offA)
+    (Get-Item $dropArt).IsReadOnly = $true
+
+    $shaA = Get-BytesSha256 $offA
+    $shaB = Get-BytesSha256 $offB
+    $shaGit = Get-BytesSha256 $gitObj
+
+    Invoke-HollowCli @("offload", "--data-dir", $DataDir, "--policy", "drop-caches", "--json", $offSrc) | Out-Null
+    $offItem = Get-Item $offSrc -Force
+    if (-not ($offItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint)) {
+        throw "W3 expected $offSrc to become an NTFS Junction ReparsePoint, got $($offItem.Attributes)"
+    }
+    if (Test-Path (Join-Path $offSrc "target")) {
+        throw "W3 expected .hollowignore target/ to be dropped!"
+    }
+    # Flush + Evict("/") so reads through the NTFS Junction MUST come from cloud packs,
+    # AND verify read-only .git/objects staging file was cleanly removed (0 staging leaks)!
+    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+    $w3Leaks = Get-ChildItem -Path (Join-Path $DataDir "staging") -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
+    if ($w3Leaks) { throw "W3 read-only .git/objects or drop-caches leaked staging files: $($w3Leaks.FullName -join ', ')" }
+
+    if ((Get-FileSha256 (Join-Path $offSrc "readme.bin")) -ne $shaA) { throw "W3 cloud read through NTFS Junction (readme.bin) mismatch!" }
+    if ((Get-FileSha256 (Join-Path $offSrc "assets\big.bin")) -ne $shaB) { throw "W3 cloud read through NTFS Junction (big.bin) mismatch!" }
+    if ((Get-FileSha256 (Join-Path $offSrc ".git\objects\aa\deadbeef")) -ne $shaGit) { throw "W3 cloud read through NTFS Junction (.git/objects) mismatch!" }
+
+    # CoW write THROUGH the NTFS Junction on an evicted cloud file -> flush -> evict -> verify cloud persistence!
+    $offAEdited = New-Object byte[] (40 * 1024)
+    $rng.NextBytes($offAEdited)
+    [System.IO.File]::WriteAllBytes((Join-Path $offSrc "readme.bin"), $offAEdited)
+    $shaA = Get-BytesSha256 $offAEdited
+    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+    if ((Get-FileSha256 (Join-Path $offSrc "readme.bin")) -ne $shaA) { throw "W3 CoW edit through NTFS Junction mismatch after evict!" }
+    Write-Host "[W3 PASS] Windows zero-copy offload (spaces + read-only .git/objects + drop-caches + NTFS Junction CoW edit) verified with 0 staging leaks"
+
+    # --- W4: Real Windows 'hollow restore' (Junction -> real local NTFS directory) ---
+    Invoke-HollowCli @("restore", "--data-dir", $DataDir, $offSrc) | Out-Null
+    $restItem = Get-Item $offSrc -Force
+    if ($restItem.Attributes -band [System.IO.FileAttributes]::ReparsePoint) {
+        throw "W4 expected $offSrc to be restored as a real NTFS directory, still ReparsePoint!"
+    }
+    if ((Get-FileSha256 (Join-Path $offSrc "readme.bin")) -ne $shaA) { throw "W4 restored readme.bin mismatch!" }
+    if ((Get-FileSha256 (Join-Path $offSrc "assets\big.bin")) -ne $shaB) { throw "W4 restored big.bin mismatch!" }
+    if ((Get-FileSha256 (Join-Path $offSrc ".git\objects\aa\deadbeef")) -ne $shaGit) { throw "W4 restored .git/objects mismatch!" }
+    Write-Host "[W4 PASS] Windows hollow restore (Junction -> real NTFS dir) 100% SHA-256 bit-exact"
+
+    # --- W5: Fast atomic 'hollow rm -r' + 'hollow gc --dead-only --permanent' + 0 staging leaks ---
+    New-Item -ItemType Directory -Force -Path "$Drive\w5_rm\sub" | Out-Null
+    for ($i = 0; $i -lt 20; $i++) {
+        [System.IO.File]::WriteAllBytes("$Drive\w5_rm\sub\del_$i.bin", $smallBytes)
+    }
+    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("rm", "--data-dir", $DataDir, "-r", "/w5_rm") | Out-Null
+    if (Test-Path "$Drive\w5_rm") { throw "W5 /w5_rm still visible after hollow rm -r!" }
+    Invoke-HollowCli @("gc", "--data-dir", $DataDir, "--dead-only", "--permanent") | Out-Null
+    Invoke-HollowCli @("flush", "--data-dir", $DataDir) | Out-Null
+    Invoke-HollowCli @("evict", "--data-dir", $DataDir, "/") | Out-Null
+
+    $stJson = Invoke-HollowCli @("status", "--data-dir", $DataDir, "--json") | ConvertFrom-Json
+    if ($stJson.vault.DirtyFiles -ne 0) { throw "W5 expected 0 DirtyFiles, got $($stJson.vault.DirtyFiles)" }
+    $stgLeaks = Get-ChildItem -Path (Join-Path $DataDir "staging") -Recurse -File -ErrorAction SilentlyContinue | Where-Object { $_.Length -gt 0 }
+    if ($stgLeaks) { throw "W5 staging leaked files: $($stgLeaks.FullName -join ', ')" }
+    Write-Host "[W5 PASS] hollow rm -r + GC + flush + evict: DirtyFiles=0, staging_leaked=0B"
+
+    # --- W6: Unmount + Cold Remount H:\ with empty cache dir -> full SHA-256 verify ---
+    Stop-HollowMount
+    Start-HollowMount $CacheCold "cold"
+
+    foreach ($rel in ($manifest.Keys | Sort-Object)) {
+        $p = "$Drive\$rel"
+        $gotSha = Get-FileSha256 $p
+        if ($gotSha -ne $manifest[$rel]) {
+            throw "W6 COLD REMOUNT CORRUPTION on ${rel}: got=$gotSha want=$($manifest[$rel])"
+        }
+    }
+    Write-Host "[W6 PASS] Cold remount verified $($manifest.Count)/$($manifest.Count) files 100% SHA-256 bit-exact!"
+
+    # --- W7: Real WinFsp directory mountpoint (e.g. C:\...\HollowMnt) ---
+    Stop-HollowMount
+    $dirMount = Join-Path $Work "HollowDirMount"
+    $cacheDirMnt = Join-Path $Work "cache_dirmnt"
+    Start-HollowMount $cacheDirMnt "dir-mount" $dirMount
+    if ((Get-FileSha256 (Join-Path $dirMount "w1\sub\large.bin")) -ne $manifest["w1\sub\large.bin"]) {
+        throw "W7 WinFsp directory mount readback mismatch!"
+    }
+    if ((Get-FileSha256 (Join-Path $dirMount "w1\atomic.txt")) -ne $manifest["w1\atomic.txt"]) {
+        throw "W7 WinFsp directory mount atomic.txt mismatch!"
+    }
+    Write-Host "[W7 PASS] WinFsp directory mountpoint ($dirMount) cold cloud readback verified!"
+    Write-Host "=== [PASS] Tier-2 Live Windows 11 + WinFsp Suite COMPLETE (W1-W7) ==="
+} finally {
+    Stop-HollowMount
+    Remove-Item -Recurse -Force $Work -ErrorAction SilentlyContinue
+}

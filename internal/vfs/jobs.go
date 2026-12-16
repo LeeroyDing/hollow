@@ -8,6 +8,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -631,7 +632,13 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		return nil, fmt.Errorf("index offloaded dir: %w", err)
 	}
 
-	targetInMount := filepath.Join(opt.MountPoint, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/")))
+	mpBase := opt.MountPoint
+	if len(mpBase) == 2 && mpBase[1] == ':' {
+		// On Windows, filepath.Join("H:", "offloads") returns drive-relative "H:offloads";
+		// append separator so it resolves to absolute "H:\offloads".
+		mpBase += string(os.PathSeparator)
+	}
+	targetInMount := filepath.Join(mpBase, filepath.FromSlash(strings.TrimPrefix(vaultRelPath, "/")))
 	if err := createDirLink(absSrc, targetInMount); err != nil {
 		rollback()
 		return nil, fmt.Errorf("create link %s -> %s: %w", absSrc, targetInMount, err)
@@ -639,18 +646,41 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 
 	// Safe to delete dropped build caches and staged symlinks now that the link swap succeeded.
 	for _, p := range postDropPaths {
-		_ = os.RemoveAll(p)
+		removeAllForce(p)
 	}
 	for _, p := range postCleanSymlinks {
-		_ = os.Remove(p)
+		if err := os.Remove(p); err != nil && runtime.GOOS == "windows" {
+			_ = os.Chmod(p, 0o600)
+			_ = os.Remove(p)
+		}
 		f.cache.PruneStagingParents(filepath.Dir(p))
 	}
 	if len(trackedInos) == 0 && res.LocalOnlyFiles == 0 {
-		_ = os.RemoveAll(stagedRoot)
+		removeAllForce(stagedRoot)
 	}
 
 	_ = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
 	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos)
 	f.packer.Notify()
 	return res, nil
+}
+
+// removeAllForce removes a path or subtree even when Windows FILE_ATTRIBUTE_READONLY bits are set
+// (e.g., .git/objects or read-only build artifacts under dropped directories).
+func removeAllForce(root string) {
+	if err := os.RemoveAll(root); err == nil || runtime.GOOS != "windows" {
+		return
+	}
+	_ = filepath.WalkDir(root, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return nil
+		}
+		if d.IsDir() {
+			_ = os.Chmod(p, 0o700)
+		} else {
+			_ = os.Chmod(p, 0o600)
+		}
+		return nil
+	})
+	_ = os.RemoveAll(root)
 }

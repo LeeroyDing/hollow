@@ -671,12 +671,19 @@ func TestCrash02_MidOperationPowerLossBoundaries(t *testing.T) {
 		}
 		_, _, _ = fs.Evict("/")
 
-		// Lock staging dir read-only (0500) to simulate local disk failure / ENOSPC during CoW & new writes!
+		// Simulate uncreatable local staging path cross-platform (works on macOS, Linux root, AND Windows NTFS!):
+		// replace empty stagingDir with a regular file so MkdirAll/OpenFile fails deterministically.
 		stgDir := c.StagingDir()
-		if err := os.Chmod(stgDir, 0o500); err != nil {
+		if err := os.RemoveAll(stgDir); err != nil {
 			t.Fatal(err)
 		}
-		defer os.Chmod(stgDir, 0o700)
+		if err := os.WriteFile(stgDir, []byte("simulated-disk-full-blocker"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		defer func() {
+			_ = os.Remove(stgDir)
+			_ = os.MkdirAll(stgDir, 0o700)
+		}()
 
 		// CoW overwrite MUST fail cleanly (no panic, no state corruption) and preserve intact original cloud file!
 		if _, err := fs.WriteAt(ctx, fn.Ino, bytes.Repeat([]byte("X"), 32*1024), 0); err == nil {
@@ -693,7 +700,10 @@ func TestCrash02_MidOperationPowerLossBoundaries(t *testing.T) {
 		}
 
 		// Restore local disk writability -> subsequent write + FlushAll + global invariants MUST succeed!
-		if err := os.Chmod(stgDir, 0o700); err != nil {
+		if err := os.Remove(stgDir); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(stgDir, 0o700); err != nil {
 			t.Fatal(err)
 		}
 		updated, _ := crypto.RandomBytes(80 * 1024)

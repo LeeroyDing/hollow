@@ -591,7 +591,7 @@ func (f *FS) PurgePath(ctx context.Context, relPath string, permanent bool) (rem
 		if r.State == meta.StateLocalDirty || r.State == meta.StateLocalOnly || f.isOpenForWrite(r.Ino) {
 			mu := f.inoLock(r.Ino)
 			mu.Lock()
-			f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
+			f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
 			mu.Unlock()
 		}
 	}
@@ -742,7 +742,7 @@ func (f *FS) RestoreLocalDir(ctx context.Context, origPath string) (fileCount in
 	_ = f.meta.RemoveOffload(absOrig)
 	if refs, derr := f.meta.DeleteSubtreeWithRefs(rec.RootIno); derr == nil {
 		for _, r := range refs {
-			f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
+			f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
 		}
 		f.clearCanceledInos(refs, canceledInos...)
 	} else {

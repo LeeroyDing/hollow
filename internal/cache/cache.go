@@ -9,6 +9,7 @@ import (
 	"math"
 	"os"
 	"path/filepath"
+	"runtime"
 	"sort"
 	"strings"
 	"sync"
@@ -356,6 +357,14 @@ func (s *Store) StagingFilePath(ino int64, customLocalPath string) string {
 }
 
 func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) int64 {
+	freed, _ := s.RemoveStagingFileStatus(ino, customLocalPath)
+	return freed
+}
+
+// RemoveStagingFileStatus removes a staging file and returns (freedBytes, removedOrAbsent).
+// On Windows, transient sharing violations (concurrent reader/packer handle) are retried briefly;
+// if still locked, removedOrAbsent is false so the caller can defer safe re-check cleanup.
+func (s *Store) RemoveStagingFileStatus(ino int64, customLocalPath string) (freed int64, done bool) {
 	p := s.StagingFilePath(ino, customLocalPath)
 	fi, err := os.Stat(p)
 	if err != nil {
@@ -363,15 +372,33 @@ func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) int64 {
 			if customLocalPath != "" {
 				s.PruneStagingParents(filepath.Dir(p))
 			}
-			return 0
+			return 0, true
 		}
 	}
 	var sz int64
 	if fi != nil {
 		sz = fi.Size()
 	}
-	var freed int64
-	if os.Remove(p) == nil && sz > 0 {
+	rerr := os.Remove(p)
+	if rerr != nil && !os.IsNotExist(rerr) && runtime.GOOS == "windows" {
+		// On Windows, read-only files (such as .git/objects/*) fail os.Remove with ERROR_ACCESS_DENIED;
+		// clear FILE_ATTRIBUTE_READONLY first, then retry transient sharing violations.
+		_ = os.Chmod(p, 0o600)
+		rerr = os.Remove(p)
+		if rerr != nil && !os.IsNotExist(rerr) {
+			for _, delay := range []time.Duration{2 * time.Millisecond, 5 * time.Millisecond, 10 * time.Millisecond, 20 * time.Millisecond} {
+				time.Sleep(delay)
+				rerr = os.Remove(p)
+				if rerr == nil || os.IsNotExist(rerr) {
+					break
+				}
+			}
+		}
+	}
+	if rerr != nil && !os.IsNotExist(rerr) {
+		return 0, false
+	}
+	if rerr == nil && sz > 0 {
 		s.AddStagingBytes(-sz)
 		freed = sz
 	}
@@ -379,7 +406,7 @@ func (s *Store) RemoveStagingFile(ino int64, customLocalPath string) int64 {
 	if customLocalPath != "" {
 		s.PruneStagingParents(filepath.Dir(p))
 	}
-	return freed
+	return freed, true
 }
 
 // PruneStagingParents removes empty subdirectories walking upward until reaching stagingDir.
@@ -387,7 +414,12 @@ func (s *Store) PruneStagingParents(dir string) {
 	root := filepath.Clean(s.stagingDir)
 	cur := filepath.Clean(dir)
 	for cur != root && strings.HasPrefix(cur, root+string(filepath.Separator)) {
-		if err := os.Remove(cur); err != nil {
+		err := os.Remove(cur)
+		if err != nil && runtime.GOOS == "windows" {
+			_ = os.Chmod(cur, 0o700)
+			err = os.Remove(cur)
+		}
+		if err != nil {
 			break // non-empty or already removed
 		}
 		cur = filepath.Dir(cur)

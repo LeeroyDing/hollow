@@ -19,6 +19,7 @@ const writeSyncBatchBytes = 16 * 1024 * 1024 // update SQLite size every 16 MiB 
 type openWriter struct {
 	mu           sync.Mutex
 	ino          int64
+	localPath    string // exact staging path opened (supports both staging/ino_<N> and staging/import_.../...)
 	file         *os.File
 	refs         int
 	size         int64
@@ -85,11 +86,12 @@ func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
 		sz = fi.Size()
 	}
 	ow := &openWriter{
-		ino:     ino,
-		file:    sf,
-		refs:    1,
-		size:    sz,
-		mtimeNS: node.MtimeNS,
+		ino:       ino,
+		localPath: stg,
+		file:      sf,
+		refs:      1,
+		size:      sz,
+		mtimeNS:   node.MtimeNS,
 	}
 	f.writersMu.Lock()
 	f.writers[ino] = ow
@@ -311,18 +313,21 @@ func (wh *WriteHandle) Close() error {
 				} else if n.State != meta.StateLocalOnly {
 					// OpenWrite CoW-materialized staging/<ino> on a clean/cloud inode but caller never dirtied it:
 					// remove the unused staging copy so it cannot leak disk space!
-					wh.fs.cache.RemoveStagingFile(wh.ino, "")
+					wh.fs.removeOrDeferStaging(wh.ino, n.DirtyGen, ow.localPath)
 				}
 			} else {
-				// Inode was unlinked while handle was open: ensure no orphan staging file remains.
-				wh.fs.cache.RemoveStagingFile(wh.ino, "")
+				// Inode was unlinked/restored/purged while handle was open: ensure no orphan staging file remains.
+				wh.fs.removeOrDeferStaging(wh.ino, -1, ow.localPath)
 			}
 		}
 	}
 	inoMu.Unlock()
 
-	if last && (shouldNotify || notifyCheck) {
-		wh.fs.packer.Notify()
+	if last {
+		wh.fs.sweepDeferredStaging()
+		if shouldNotify || notifyCheck {
+			wh.fs.packer.Notify()
+		}
 	}
 	return finalErr
 }

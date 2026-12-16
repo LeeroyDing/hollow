@@ -72,12 +72,10 @@ func Mount(mountPoint string, hfs *vfs.FS, opt Options) (*Server, error) {
 		return nil, errors.New("neither macFUSE nor FUSE-T found; install 'brew install --cask macfuse' (FSKit) or 'brew install --cask fuse-t', or use '--mode nfs'")
 	}
 
-	if runtime.GOOS != "windows" {
-		var perr error
-		mountPoint, perr = prepareMountPoint(mountPoint)
-		if perr != nil {
-			return nil, perr
-		}
+	var perr error
+	mountPoint, perr = prepareMountPoint(mountPoint)
+	if perr != nil {
+		return nil, perr
 	}
 
 	fsImpl := newCgoFS(hfs)

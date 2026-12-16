@@ -194,10 +194,15 @@ type FS struct {
 	seqMu        sync.Mutex
 	seqTrack     map[int64]*seqState
 
-	sf           sfGroup
-	prefetchSem  chan struct{}
-	packFetchSem chan struct{}
-	gcMu         sync.Mutex
+	sf              sfGroup
+	stopCtx         context.Context
+	stopCancel      context.CancelFunc
+	prefetchMu      sync.Mutex
+	prefetchStopped bool
+	prefetchWG      sync.WaitGroup
+	prefetchSem     chan struct{}
+	packFetchSem    chan struct{}
+	gcMu            sync.Mutex
 
 	started      atomic.Bool
 	stagingMu    sync.Mutex
@@ -208,6 +213,11 @@ type FS struct {
 	jobOrder     []string
 	inoToJob     map[int64]string
 	canceledInos map[int64]bool
+
+	// Deferred staging removals for Windows sharing-violation retries (empty on Unix).
+	// Re-verified under inoLock + DirtyGen/ErrNotFound before deleting, so live edits can never be harmed.
+	deferDelMu sync.Mutex
+	deferDel   map[deferredStagingKey]deferredStagingDel
 
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
@@ -228,8 +238,11 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	if cfg.PackHitWindow <= 0 {
 		cfg.PackHitWindow = 30 * time.Second
 	}
+	stopCtx, stopCancel := context.WithCancel(context.Background())
 	f := &FS{
 		cfg:         cfg,
+		stopCtx:     stopCtx,
+		stopCancel:  stopCancel,
 		masterKey:   masterKey,
 		meta:        m,
 		cache:       c,
@@ -249,6 +262,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		jobs:         make(map[string]*uploadJob),
 		inoToJob:     make(map[int64]string),
 		canceledInos: make(map[int64]bool),
+		deferDel:     make(map[deferredStagingKey]deferredStagingDel),
 	}
 	c.SetPinChecker(f.isBlobPinned)
 	f.packer = pack.NewPacker(packCfg, masterKey, m, c, b, func(inos []int64) {
@@ -267,6 +281,53 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	return f
 }
 
+type deferredStagingKey struct {
+	ino       int64
+	localPath string
+}
+
+type deferredStagingDel struct {
+	ino         int64
+	expectedGen int64 // -1 means inode was unlinked/replaced (only remove if GetInode returns ErrNotFound)
+	localPath   string
+}
+
+func (f *FS) enqueueDeferredStagingDel(ino, expectedGen int64, localPath string) {
+	f.deferDelMu.Lock()
+	f.deferDel[deferredStagingKey{ino: ino, localPath: localPath}] = deferredStagingDel{
+		ino:         ino,
+		expectedGen: expectedGen,
+		localPath:   localPath,
+	}
+	f.deferDelMu.Unlock()
+}
+
+func (f *FS) removeOrDeferStaging(ino, expectedGen int64, localPath string) int64 {
+	freed, ok := f.cache.RemoveStagingFileStatus(ino, localPath)
+	if !ok {
+		f.enqueueDeferredStagingDel(ino, expectedGen, localPath)
+	}
+	return freed
+}
+
+func (f *FS) sweepDeferredStaging() {
+	f.deferDelMu.Lock()
+	if len(f.deferDel) == 0 {
+		f.deferDelMu.Unlock()
+		return
+	}
+	items := make([]deferredStagingDel, 0, len(f.deferDel))
+	for _, it := range f.deferDel {
+		items = append(items, it)
+	}
+	clear(f.deferDel)
+	f.deferDelMu.Unlock()
+
+	for _, it := range items {
+		f.safeRemoveStaged(it.ino, it.expectedGen, it.localPath)
+	}
+}
+
 // safeRemoveStaged deletes an uploaded inode's staging file ONLY while holding its inoLock and
 // after verifying no concurrent OpenWrite/WriteAt/Truncate reopened or dirtied it since CommitPack.
 func (f *FS) safeRemoveStaged(ino int64, expectedGen int64, localPath string) {
@@ -274,14 +335,18 @@ func (f *FS) safeRemoveStaged(ino int64, expectedGen int64, localPath string) {
 	mu.Lock()
 	defer mu.Unlock()
 	if f.isOpenForWrite(ino) {
+		if expectedGen < 0 {
+			// Inode was unlinked/restored while still open; keep deferred until WriteHandle.Close releases it.
+			f.enqueueDeferredStagingDel(ino, expectedGen, localPath)
+		}
 		return
 	}
 	if node, err := f.meta.GetInode(ino); err == nil {
-		if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly || node.DirtyGen != expectedGen {
+		if expectedGen < 0 || node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly || node.DirtyGen != expectedGen {
 			return
 		}
 	}
-	f.cache.RemoveStagingFile(ino, localPath)
+	f.removeOrDeferStaging(ino, expectedGen, localPath)
 }
 
 func (f *FS) isBlobPinned(hash string) bool {
@@ -370,8 +435,40 @@ func (f *FS) Start(ctx context.Context) {
 	f.startMaintenance(ctx)
 }
 
+func (f *FS) launchPrefetch(fn func(ctx context.Context)) bool {
+	f.prefetchMu.Lock()
+	if f.prefetchStopped {
+		f.prefetchMu.Unlock()
+		return false
+	}
+	select {
+	case f.prefetchSem <- struct{}{}:
+		f.prefetchWG.Add(1)
+		f.prefetchMu.Unlock()
+	default:
+		f.prefetchMu.Unlock()
+		return false
+	}
+	go func() {
+		defer f.prefetchWG.Done()
+		defer func() { <-f.prefetchSem }()
+		fn(f.stopCtx)
+	}()
+	return true
+}
+
+// WaitPrefetch waits for all currently running async lookahead prefetch goroutines to finish.
+func (f *FS) WaitPrefetch() {
+	f.prefetchWG.Wait()
+}
+
 func (f *FS) Stop() {
 	f.started.Store(false)
+	f.stopCancel()
+	f.prefetchMu.Lock()
+	f.prefetchStopped = true
+	f.prefetchMu.Unlock()
+	f.prefetchWG.Wait()
 	f.signalStagingFreed()
 	if f.maintStop != nil {
 		select {
@@ -385,7 +482,9 @@ func (f *FS) Stop() {
 	_ = f.cache.SaveIndex()
 }
 func (f *FS) FlushAll(ctx context.Context) error {
-	return f.packer.FlushAll(ctx)
+	err := f.packer.FlushAll(ctx)
+	f.sweepDeferredStaging()
+	return err
 }
 func (f *FS) Meta() *meta.Store      { return f.meta }
 func (f *FS) Cache() *cache.Store    { return f.cache }
@@ -667,12 +766,12 @@ func (f *FS) Unlink(parent int64, name string) error {
 	defer mu.Unlock()
 	f.invalidateExtents([]int64{removed.Ino})
 	f.clearCanceledIno(removed.Ino)
+	lp := ""
 	if removed.State == meta.StateLocalDirty || removed.State == meta.StateLocalOnly {
-		f.cache.RemoveStagingFile(removed.Ino, removed.LocalPath)
-	} else {
-		// Also clean any default staging/<ino> file materialized by a concurrent OpenWrite/WriteAt CoW
-		// before SQLite state transitioned from CloudOnly/CachedClean to LocalDirty!
-		f.cache.RemoveStagingFile(removed.Ino, "")
+		lp = removed.LocalPath
+	}
+	if _, ok := f.cache.RemoveStagingFileStatus(removed.Ino, lp); !ok {
+		f.enqueueDeferredStagingDel(removed.Ino, -1, lp)
 	}
 	return nil
 }
@@ -703,10 +802,12 @@ func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName st
 		defer mu.Unlock()
 		f.invalidateExtents([]int64{replaced.Ino})
 		f.clearCanceledIno(replaced.Ino)
+		lp := ""
 		if replaced.State == meta.StateLocalDirty || replaced.State == meta.StateLocalOnly {
-			f.cache.RemoveStagingFile(replaced.Ino, replaced.LocalPath)
-		} else {
-			f.cache.RemoveStagingFile(replaced.Ino, "")
+			lp = replaced.LocalPath
+		}
+		if _, ok := f.cache.RemoveStagingFileStatus(replaced.Ino, lp); !ok {
+			f.enqueueDeferredStagingDel(replaced.Ino, -1, lp)
 		}
 	}
 	return nil
@@ -784,7 +885,7 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 		if r.State == meta.StateLocalDirty || r.State == meta.StateLocalOnly || f.isOpenForWrite(r.Ino) {
 			mu := f.inoLock(r.Ino)
 			mu.Lock()
-			freed += f.cache.RemoveStagingFile(r.Ino, r.LocalPath)
+			freed += f.removeOrDeferStaging(r.Ino, -1, r.LocalPath)
 			mu.Unlock()
 		}
 	}
@@ -1111,17 +1212,14 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			}
 			plannedBytes += pRaw
 			launched++
-			select {
-			case f.prefetchSem <- struct{}{}:
-				go func(packID, remoteID string, blobs []meta.Blob) {
-					defer f.releasePackInFlight(packID)
-					defer func() { <-f.prefetchSem }()
-					ctx, cancel := context.WithTimeout(context.Background(), 3*time.Minute)
-					defer cancel()
-					_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream)
-				}(b.PackID, b.RemoteID, pBlobs)
-			default:
-				f.releasePackInFlight(b.PackID)
+			packID, remoteID, blobs := b.PackID, b.RemoteID, pBlobs
+			if !f.launchPrefetch(func(baseCtx context.Context) {
+				defer f.releasePackInFlight(packID)
+				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
+				defer cancel()
+				_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream)
+			}) {
+				f.releasePackInFlight(packID)
 				return
 			}
 			continue
@@ -1141,17 +1239,14 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			}
 			plannedBytes += b.RawLen
 			launched++
-			select {
-			case f.prefetchSem <- struct{}{}:
-				go func(blob meta.Blob, k string) {
-					defer f.releasePackInFlight(k)
-					defer func() { <-f.prefetchSem }()
-					ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
-					defer cancel()
-					_, _ = f.fetchFullBlob(ctx, blob, cache.KindSeqStream)
-				}(b, key)
-			default:
-				f.releasePackInFlight(key)
+			blob, k := b, key
+			if !f.launchPrefetch(func(baseCtx context.Context) {
+				defer f.releasePackInFlight(k)
+				ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+				defer cancel()
+				_, _ = f.fetchFullBlob(ctx, blob, cache.KindSeqStream)
+			}) {
+				f.releasePackInFlight(k)
 				return
 			}
 		} else {
@@ -1736,13 +1831,15 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 		return "", err
 	}
 	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
-		// Ensure file exists on disk.
-		if _, err := os.Stat(stg); err != nil {
+		// Ensure file exists on disk (and clear Windows FILE_ATTRIBUTE_READONLY on offloaded files like .git/objects).
+		if st, err := os.Stat(stg); err != nil {
 			sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR, 0o600)
 			if err != nil {
 				return "", err
 			}
 			_ = sf.Close()
+		} else if runtime.GOOS == "windows" && st.Mode()&0o200 == 0 {
+			_ = os.Chmod(stg, 0o600)
 		}
 		return stg, nil
 	}
@@ -1790,7 +1887,7 @@ func (f *FS) materializeLocked(ctx context.Context, node *meta.Inode) (string, e
 	f.cache.AddStagingBytes(node.Size)
 	if _, err := f.meta.MarkDirty(node.Ino, node.Size, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.cache.RemoveStagingFile(node.Ino, "")
+			f.removeOrDeferStaging(node.Ino, -1, stg)
 		}
 		return "", err
 	}
@@ -1930,7 +2027,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 	}
 	if _, err := f.meta.MarkDirty(ino, newSize, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.cache.RemoveStagingFile(ino, "")
+			f.removeOrDeferStaging(ino, -1, stg)
 		}
 		return n, err
 	}
@@ -2001,6 +2098,9 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 		if err := os.MkdirAll(filepath.Dir(stg), 0o700); err != nil {
 			return err
 		}
+		if runtime.GOOS == "windows" {
+			_ = os.Chmod(stg, 0o600)
+		}
 		sf, err := os.OpenFile(stg, os.O_CREATE|os.O_RDWR|os.O_TRUNC, 0o600)
 		if err != nil {
 			return err
@@ -2018,7 +2118,7 @@ func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
 	}
 	if _, err := f.meta.MarkDirty(ino, size, 0, ""); err != nil {
 		if errors.Is(err, meta.ErrNotFound) || errors.Is(err, sql.ErrNoRows) {
-			f.cache.RemoveStagingFile(ino, "")
+			f.removeOrDeferStaging(ino, -1, stg)
 		}
 		return err
 	}

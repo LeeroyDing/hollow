@@ -1,4 +1,4 @@
-.PHONY: build build-all test-fast test-gate test-coverage test-live-fskit test-live-gdrive clean-bin
+.PHONY: build build-all test-fast test-gate test-coverage test-live-fskit test-live-gdrive test-live-winfsp clean-bin
 
 GO        ?= go
 BIN_DIR   ?= bin
@@ -44,6 +44,10 @@ test-live-fskit: build
 # Tier-2: Live Google Drive + macOS FSKit torture (real OAuth/Range-GET/cold herd/GC/cold remount)
 test-live-gdrive: build
 	bash scripts/test_gdrive_live.sh
+
+# Tier-2: Live Windows 11 + WinFsp real-kernel verification (W1-W7: H: + dir mount + NTFS Junction offload/restore)
+test-live-winfsp:
+	powershell.exe -NoProfile -ExecutionPolicy Bypass -File scripts/test_winfsp_live.ps1
 
 clean-bin:
 	rm -rf $(BIN_DIR)
