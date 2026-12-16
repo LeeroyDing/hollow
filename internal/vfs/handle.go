@@ -132,11 +132,20 @@ func (wh *WriteHandle) WriteAt(data []byte, off int64) (int, error) {
 		ow.dirty = true
 		ow.unsyncedByte += int64(n)
 		if ow.unsyncedByte >= writeSyncBatchBytes {
-			sz := ow.size
-			mt := ow.mtimeNS
 			ow.unsyncedByte = 0
 			ow.mu.Unlock()
-			_, _ = wh.fs.meta.MarkDirty(wh.ino, sz, mt, "")
+			// Serialize metadata checkpoint under inoLock so it cannot race with Truncate/Close.
+			inoMu := wh.fs.inoLock(wh.ino)
+			inoMu.Lock()
+			ow.mu.Lock()
+			stillOpen := ow.refs > 0
+			sz := ow.size
+			mt := ow.mtimeNS
+			ow.mu.Unlock()
+			if stillOpen {
+				_, _ = wh.fs.meta.MarkDirty(wh.ino, sz, mt, "")
+			}
+			inoMu.Unlock()
 			return n, err
 		}
 	}
@@ -171,16 +180,29 @@ func (wh *WriteHandle) Truncate(size int64) error {
 	ow := wh.w
 	wh.mu.Unlock()
 
+	inoMu := wh.fs.inoLock(wh.ino)
+	inoMu.Lock()
+	defer inoMu.Unlock()
+
 	ow.mu.Lock()
+	if ow.refs <= 0 {
+		ow.mu.Unlock()
+		return os.ErrClosed
+	}
 	err := ow.file.Truncate(size)
+	mt := time.Now().UnixNano()
 	if err == nil {
+		if size > ow.size {
+			wh.fs.cache.AddStagingBytes(size - ow.size)
+		}
 		ow.size = size
-		ow.mtimeNS = time.Now().UnixNano()
+		ow.mtimeNS = mt
 		ow.dirty = true
+		ow.unsyncedByte = 0
 	}
 	ow.mu.Unlock()
 	if err == nil {
-		_, _ = wh.fs.meta.MarkDirty(wh.ino, size, 0, "")
+		_, _ = wh.fs.meta.MarkDirty(wh.ino, size, mt, "")
 		wh.fs.invalidateExtents([]int64{wh.ino})
 	}
 	return err
@@ -195,7 +217,15 @@ func (wh *WriteHandle) Flush() error {
 	ow := wh.w
 	wh.mu.Unlock()
 
+	inoMu := wh.fs.inoLock(wh.ino)
+	inoMu.Lock()
+	defer inoMu.Unlock()
+
 	ow.mu.Lock()
+	if ow.refs <= 0 {
+		ow.mu.Unlock()
+		return nil
+	}
 	dirty := ow.dirty
 	sz := ow.size
 	mt := ow.mtimeNS
@@ -223,6 +253,12 @@ func (wh *WriteHandle) Close() error {
 
 	var finalErr error
 	var shouldNotify bool
+	var notifyCheck bool
+
+	// Hold inoLock across MarkDirty + file.Close + MarkClosed + writers deletion so neither
+	// Packer, OpenWrite, nor Truncate can race in the window between writers deletion and metadata commit!
+	inoMu := wh.fs.inoLock(wh.ino)
+	inoMu.Lock()
 
 	wh.fs.writersMu.Lock()
 	ow.mu.Lock()
@@ -231,9 +267,6 @@ func (wh *WriteHandle) Close() error {
 	dirty := ow.dirty
 	sz := ow.size
 	mt := ow.mtimeNS
-	if last {
-		delete(wh.fs.writers, wh.ino)
-	}
 	ow.mu.Unlock()
 	wh.fs.writersMu.Unlock()
 
@@ -252,11 +285,21 @@ func (wh *WriteHandle) Close() error {
 			finalErr = cerr
 		}
 		_ = wh.fs.meta.MarkClosed(wh.ino)
-		if shouldNotify {
-			wh.fs.packer.Notify()
-		} else if n, err := wh.fs.meta.GetInode(wh.ino); err == nil && n.State == meta.StateLocalDirty {
-			wh.fs.packer.Notify()
+		wh.fs.writersMu.Lock()
+		if wh.fs.writers[wh.ino] == ow {
+			delete(wh.fs.writers, wh.ino)
 		}
+		wh.fs.writersMu.Unlock()
+		if !shouldNotify {
+			if n, err := wh.fs.meta.GetInode(wh.ino); err == nil && n.State == meta.StateLocalDirty {
+				notifyCheck = true
+			}
+		}
+	}
+	inoMu.Unlock()
+
+	if last && (shouldNotify || notifyCheck) {
+		wh.fs.packer.Notify()
 	}
 	return finalErr
 }

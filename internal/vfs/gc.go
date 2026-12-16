@@ -379,8 +379,15 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 	}
 
-	// Stage 3a: Atomic SQLite switch (foreign keys guarantee zero live blobs can be deleted).
-	removedPackIDs, err := f.meta.CommitGC(newPacks, moves, deadBlobHashes, oldPackIDs)
+	// Stage 3a: Atomic SQLite switch linearized against Packer's dedup/large-file blob pins
+	// so live GC can NEVER delete a blob an in-flight upload is referencing!
+	var removedPackIDs []string
+	var deletedBlobs []string
+	err = f.packer.WithGCCommitLock(func(isPinned func(string) bool) error {
+		var cerr error
+		removedPackIDs, deletedBlobs, cerr = f.meta.CommitGCProtected(newPacks, moves, deadBlobHashes, oldPackIDs, isPinned)
+		return cerr
+	})
 	if err != nil {
 		return nil, fmt.Errorf("commit gc: %w", err)
 	}
@@ -427,7 +434,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		reclaimed += co.size
 	}
-	for _, h := range deadBlobHashes {
+	for _, h := range deletedBlobs {
 		f.cache.EvictBlob(h)
 	}
 

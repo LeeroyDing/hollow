@@ -99,6 +99,12 @@ type StagedRef struct {
 	LocalPath string
 }
 
+type RemovedInode struct {
+	Ino       int64
+	State     InodeState
+	LocalPath string
+}
+
 type DirEntry struct {
 	Name  string
 	Inode Inode
@@ -652,33 +658,38 @@ func (s *Store) SetPinned(ino int64, pinned bool) error {
 }
 
 func (s *Store) Unlink(parentIno int64, name string) (int64, error) {
+	info, err := s.UnlinkWithInfo(parentIno, name)
+	return info.Ino, err
+}
+
+func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
 	defer tx.Rollback()
-	var child int64
+	var rem RemovedInode
 	var kind InodeKind
-	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
-		parentIno, name).Scan(&child, &kind)
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		parentIno, name).Scan(&rem.Ino, &kind, &rem.State, &rem.LocalPath)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
+		return RemovedInode{}, ErrNotFound
 	}
 	if err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
 	if kind == KindDir {
-		return 0, ErrIsDir
+		return RemovedInode{}, ErrIsDir
 	}
 	if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name); err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
-	if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, child); err != nil {
-		return 0, err
+	if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, rem.Ino); err != nil {
+		return RemovedInode{}, err
 	}
 	now := time.Now().UnixNano()
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
-	return child, tx.Commit()
+	return rem, tx.Commit()
 }
 
 func (s *Store) Rmdir(parentIno int64, name string) error {
@@ -719,9 +730,14 @@ func (s *Store) Rmdir(parentIno int64, name string) error {
 }
 
 func (s *Store) Rename(oldParent int64, oldName string, newParent int64, newName string) (replacedIno int64, err error) {
+	rem, err := s.RenameWithInfo(oldParent, oldName, newParent, newName)
+	return rem.Ino, err
+}
+
+func (s *Store) RenameWithInfo(oldParent int64, oldName string, newParent int64, newName string) (replaced RemovedInode, err error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
 	defer tx.Rollback()
 	var child int64
@@ -729,45 +745,45 @@ func (s *Store) Rename(oldParent int64, oldName string, newParent int64, newName
 	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
 		oldParent, oldName).Scan(&child, &kind)
 	if errors.Is(err, sql.ErrNoRows) {
-		return 0, ErrNotFound
+		return RemovedInode{}, ErrNotFound
 	}
 	if err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
 	// Check destination
-	var dstIno int64
+	var dst RemovedInode
 	var dstKind InodeKind
-	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
-		newParent, newName).Scan(&dstIno, &dstKind)
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		newParent, newName).Scan(&dst.Ino, &dstKind, &dst.State, &dst.LocalPath)
 	if err == nil {
-		if dstIno == child {
-			return 0, nil
+		if dst.Ino == child {
+			return RemovedInode{}, nil
 		}
 		if dstKind == KindDir {
 			var cnt int
-			_ = tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE parent_ino = ?`, dstIno).Scan(&cnt)
+			_ = tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE parent_ino = ?`, dst.Ino).Scan(&cnt)
 			if cnt > 0 {
-				return 0, ErrNotEmpty
+				return RemovedInode{}, ErrNotEmpty
 			}
 		}
 		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, newParent, newName); err != nil {
-			return 0, err
+			return RemovedInode{}, err
 		}
-		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dstIno); err != nil {
-			return 0, err
+		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dst.Ino); err != nil {
+			return RemovedInode{}, err
 		}
-		replacedIno = dstIno
+		replaced = dst
 	} else if !errors.Is(err, sql.ErrNoRows) {
-		return 0, err
+		return RemovedInode{}, err
 	}
 
 	if _, err := tx.Exec(`UPDATE dents SET parent_ino = ?, name = ? WHERE parent_ino = ? AND name = ?`,
 		newParent, newName, oldParent, oldName); err != nil {
-		return 0, err
+		return RemovedInode{}, err
 	}
 	now := time.Now().UnixNano()
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino IN (?, ?)`, now, now, oldParent, newParent)
-	return replacedIno, tx.Commit()
+	return replaced, tx.Commit()
 }
 
 func (s *Store) GetBlob(hash string) (*Blob, error) {
@@ -1631,33 +1647,42 @@ func (s *Store) BlobLocalityKeys(hashes []string) (map[string]string, error) {
 // and deletes obsolete pack records. Foreign keys enforce that no referenced blob/pack can be removed.
 // Returns the subset of oldPackIDs actually removed from DB (skips any pack re-referenced concurrently).
 func (s *Store) CommitGC(newPacks []Pack, moves []BlobMove, deadBlobHashes []string, oldPackIDs []string) (removedPackIDs []string, err error) {
+	removedPackIDs, _, err = s.CommitGCProtected(newPacks, moves, deadBlobHashes, oldPackIDs, nil)
+	return removedPackIDs, err
+}
+
+func (s *Store) CommitGCProtected(newPacks []Pack, moves []BlobMove, deadBlobHashes []string, oldPackIDs []string, isPinned func(hash string) bool) (removedPackIDs []string, deletedBlobs []string, err error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
-		return nil, err
+		return nil, nil, err
 	}
 	defer tx.Rollback()
 
 	for _, p := range newPacks {
 		if _, err := tx.Exec(`INSERT INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`,
 			p.PackID, p.RemoteID, p.Size, p.BlobCount, p.CreatedNS); err != nil {
-			return nil, fmt.Errorf("insert new pack %s: %w", p.PackID, err)
+			return nil, nil, fmt.Errorf("insert new pack %s: %w", p.PackID, err)
 		}
 	}
 	for _, m := range moves {
 		if _, err := tx.Exec(`UPDATE blobs SET pack_id = ?, pack_offset = ? WHERE hash = ?`,
 			m.NewPackID, m.NewOffset, m.Hash); err != nil {
-			return nil, fmt.Errorf("move blob %s: %w", m.Hash, err)
+			return nil, nil, fmt.Errorf("move blob %s: %w", m.Hash, err)
 		}
 	}
 	for _, h := range deadBlobHashes {
+		if isPinned != nil && isPinned(h) {
+			continue
+		}
 		var refCnt int
 		_ = tx.QueryRow(`SELECT (SELECT COUNT(*) FROM extents WHERE blob_hash=?) + (SELECT COUNT(*) FROM snap_extents WHERE blob_hash=?)`, h, h).Scan(&refCnt)
 		if refCnt > 0 {
 			continue
 		}
 		if _, err := tx.Exec(`DELETE FROM blobs WHERE hash = ?`, h); err != nil {
-			return nil, fmt.Errorf("delete dead blob %s: %w", h, err)
+			return nil, nil, fmt.Errorf("delete dead blob %s: %w", h, err)
 		}
+		deletedBlobs = append(deletedBlobs, h)
 	}
 	for _, pid := range oldPackIDs {
 		var rem int
@@ -1666,11 +1691,11 @@ func (s *Store) CommitGC(newPacks []Pack, moves []BlobMove, deadBlobHashes []str
 			continue
 		}
 		if _, err := tx.Exec(`DELETE FROM packs WHERE pack_id = ?`, pid); err != nil {
-			return nil, fmt.Errorf("delete old pack %s: %w", pid, err)
+			return nil, nil, fmt.Errorf("delete old pack %s: %w", pid, err)
 		}
 		removedPackIDs = append(removedPackIDs, pid)
 	}
-	return removedPackIDs, tx.Commit()
+	return removedPackIDs, deletedBlobs, tx.Commit()
 }
 
 func (s *Store) GetOffload(origPath string) (*OffloadRecord, error) {
