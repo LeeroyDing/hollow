@@ -40,6 +40,9 @@ const (
 	kvLastScanPfx     = "last_scan_ns:"
 	kvLastTreePfx     = "last_backup_tree:"
 	kvSQLiteStampsPfx = "sqlite_stamps:"
+	kvSnapGenPfx        = "snap_only_gen:"
+	kvSnapFanoutPfx     = "snap_only_fanout:"
+	kvSnapInProgressPfx = "snap_only_inprog:"
 )
 
 type stateDB struct {
@@ -92,6 +95,55 @@ CREATE TABLE IF NOT EXISTS baseline (
 	PRIMARY KEY (folder_id, rel_path)
 );
 CREATE INDEX IF NOT EXISTS idx_baseline_folder ON baseline(folder_id);
+
+CREATE TABLE IF NOT EXISTS snapshot_entries (
+	folder_id    TEXT    NOT NULL,
+	rel_path     TEXT    NOT NULL,
+	bucket512    INTEGER NOT NULL,
+	gen          INTEGER NOT NULL DEFAULT 0,
+	kind         INTEGER NOT NULL,
+	mode         INTEGER NOT NULL DEFAULT 0,
+	size         INTEGER NOT NULL DEFAULT 0,
+	mtime_ns     INTEGER NOT NULL DEFAULT 0,
+	dev_id       INTEGER NOT NULL DEFAULT 0,
+	ino_id       INTEGER NOT NULL DEFAULT 0,
+	content_hash TEXT    NOT NULL DEFAULT '',
+	target       TEXT    NOT NULL DEFAULT '',
+	extents_json TEXT    NOT NULL DEFAULT '',
+	sqlite_stamp TEXT    NOT NULL DEFAULT '',
+	PRIMARY KEY (folder_id, rel_path)
+);
+CREATE INDEX IF NOT EXISTS idx_snap_ent_b512 ON snapshot_entries(folder_id, bucket512);
+CREATE INDEX IF NOT EXISTS idx_snap_ent_gen  ON snapshot_entries(folder_id, gen);
+
+CREATE TABLE IF NOT EXISTS snapshot_blobs (
+	hash        TEXT    PRIMARY KEY,
+	pack_id     TEXT    NOT NULL,
+	remote_id   TEXT    NOT NULL,
+	pack_offset INTEGER NOT NULL,
+	enc_len     INTEGER NOT NULL,
+	raw_len     INTEGER NOT NULL,
+	flags       INTEGER NOT NULL DEFAULT 0
+);
+CREATE INDEX IF NOT EXISTS idx_snap_blobs_pack ON snapshot_blobs(pack_id);
+
+CREATE TABLE IF NOT EXISTS snapshot_packs (
+	pack_id    TEXT    PRIMARY KEY,
+	remote_id  TEXT    NOT NULL,
+	size       INTEGER NOT NULL,
+	created_ns INTEGER NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS snapshot_shards (
+	folder_id   TEXT    NOT NULL,
+	fanout      INTEGER NOT NULL,
+	shard_idx   INTEGER NOT NULL,
+	shard_hash  TEXT    NOT NULL DEFAULT '',
+	file_count  INTEGER NOT NULL DEFAULT 0,
+	dir_count   INTEGER NOT NULL DEFAULT 0,
+	total_bytes INTEGER NOT NULL DEFAULT 0,
+	PRIMARY KEY (folder_id, fanout, shard_idx)
+);
 `
 	if _, err := db.Exec(schema); err != nil {
 		_ = db.Close()
@@ -268,10 +320,79 @@ func (s *stateDB) CommitState(
 	return tx.Commit()
 }
 
-// DeleteFolderBaseline clears all baseline rows for an unregistered folder.
+// DeleteFolderBaseline clears all baseline & snapshot-only rows for an unregistered folder.
 func (s *stateDB) DeleteFolderBaseline(folderID string) error {
-	_, err := s.db.Exec(`DELETE FROM baseline WHERE folder_id = ?`, folderID)
-	return err
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	for _, q := range []string{
+		`DELETE FROM baseline WHERE folder_id = ?`,
+		`DELETE FROM snapshot_entries WHERE folder_id = ?`,
+		`DELETE FROM snapshot_shards WHERE folder_id = ?`,
+	} {
+		if _, err := tx.Exec(q, folderID); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
+}
+
+type snapshotPackRow struct {
+	PackID    string
+	RemoteID  string
+	Size      int64
+	CreatedNS int64
+}
+
+func (s *stateDB) ListSnapshotPacks() ([]snapshotPackRow, error) {
+	rows, err := s.db.Query(`SELECT pack_id, remote_id, size, created_ns FROM snapshot_packs`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []snapshotPackRow
+	for rows.Next() {
+		var r snapshotPackRow
+		if err := rows.Scan(&r.PackID, &r.RemoteID, &r.Size, &r.CreatedNS); err != nil {
+			return nil, err
+		}
+		out = append(out, r)
+	}
+	return out, rows.Err()
+}
+
+func (s *stateDB) SnapshotPackBlobHashes(packID string) ([]string, error) {
+	rows, err := s.db.Query(`SELECT hash FROM snapshot_blobs WHERE pack_id = ?`, packID)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []string
+	for rows.Next() {
+		var h string
+		if err := rows.Scan(&h); err != nil {
+			return nil, err
+		}
+		out = append(out, h)
+	}
+	return out, rows.Err()
+}
+
+func (s *stateDB) DeleteSnapshotPack(packID string) error {
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	if _, err := tx.Exec(`DELETE FROM snapshot_blobs WHERE pack_id = ?`, packID); err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, packID); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // FindLocalBlobSource searches all persisted baselines for any local file containing blobHash,

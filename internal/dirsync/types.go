@@ -43,6 +43,7 @@ type FolderConfig struct {
 	Mode             Mode         `json:"mode"`
 	BackupPolicy     BackupPolicy `json:"backup_policy,omitempty"`
 	AutoSnapshot     bool         `json:"auto_snapshot,omitempty"`
+	SnapshotOnly     bool         `json:"snapshot_only,omitempty"`     // bypass CRDT; stream directly to SQLite + V2 Merkle snapshots (<100 MiB RAM at 1M files)
 	SQLiteConsistent *bool        `json:"sqlite_consistent,omitempty"` // default true for ModeBackup
 	PreHook          string       `json:"pre_hook,omitempty"`
 	PostHook         string       `json:"post_hook,omitempty"`
@@ -81,12 +82,18 @@ func (fc *FolderConfig) Normalize() error {
 	switch fc.Mode {
 	case "", ModeBidirectional:
 		fc.Mode = ModeBidirectional
+		if fc.SnapshotOnly {
+			return errors.New("snapshot_only is only valid for backup folders")
+		}
 	case ModeBackup:
 		if fc.BackupPolicy == "" {
 			fc.BackupPolicy = PolicyMirror
 		}
 		if fc.BackupPolicy != PolicyMirror && fc.BackupPolicy != PolicyAppendOnly {
 			return fmt.Errorf("invalid backup_policy %q (expected mirror or append-only)", fc.BackupPolicy)
+		}
+		if fc.SnapshotOnly {
+			fc.AutoSnapshot = true
 		}
 	default:
 		return fmt.Errorf("invalid mode %q (expected bidirectional or backup)", fc.Mode)

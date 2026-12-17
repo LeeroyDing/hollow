@@ -7,6 +7,7 @@ import (
 	"context"
 	"path/filepath"
 	"testing"
+	"time"
 
 	"github.com/winfsp/cgofuse/fuse"
 	"github.com/wspl/hollow/internal/cache"
@@ -14,6 +15,7 @@ import (
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
+	hsync "github.com/wspl/hollow/internal/sync"
 	"github.com/wspl/hollow/internal/vfs"
 )
 
@@ -221,4 +223,104 @@ func TestCgoFS_LazyCOW_OpenRDWRZeroDownloadOnReadAndMaterializeOnWrite(t *testin
 	if n, err := hfs.ReadAt(context.Background(), node.Ino, check, 0); err != nil || n != len(want) || !bytes.Equal(check, want) {
 		t.Fatalf("post-lazy-COW readback mismatch: n=%d err=%v", n, err)
 	}
+}
+
+func TestCgoFSBackupTimeTravelOpenRDWRReturnsEROFS(t *testing.T) {
+	tmp := t.TempDir()
+	key := [32]byte{0x31, 0x32, 0x33, 0x34}
+	mb, err := store.NewLocalDir(filepath.Join(tmp, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Upload a 4 MiB encrypted blob directly into a pack + backup snapshot (simulating remote server).
+	raw := make([]byte, 4*1024*1024)
+	for i := range raw {
+		raw[i] = byte((i*37 + 11) & 0xff)
+	}
+	h := crypto.HashBytes(raw)
+	hexH := crypto.HashHex(h)
+	enc, flags, err := crypto.EncryptBlob(key, h, raw, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rid, err := mb.PutPack(context.Background(), "pack-hist-db", enc)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, err := hsync.NewBackendObjectStore(mb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snap := &hsync.BackupSnapshot{
+		Version:   hsync.WireFormatVersion,
+		ID:        "db-20261218-020000-112233",
+		FolderID:  "db",
+		DeviceID:  "prod-db",
+		CreatedNS: time.Now().UnixNano(),
+		FileCount: 1,
+		Entries: []hsync.BackupEntry{{
+			RelPath:     "app.sqlite",
+			Kind:        meta.KindFile,
+			Mode:        0o644,
+			Size:        int64(len(raw)),
+			ContentHash: hexH,
+			Extents:     []hsync.ExtentRef{{FileOffset: 0, Length: int64(len(raw)), BlobHash: hexH}},
+		}},
+		Blobs: map[string]hsync.BlobRecord{
+			hexH: {
+				Hash:       hexH,
+				PackID:     "pack-hist-db",
+				RemoteID:   rid,
+				PackOffset: 0,
+				EncLen:     int64(len(enc)),
+				RawLen:     int64(len(raw)),
+				Flags:      flags,
+			},
+		},
+	}
+	if _, err := hsync.PutBackupSnapshot(context.Background(), st, key, snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// Blank client FUSE mount (SyncEnabled: false).
+	m, err := meta.Open(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(tmp, "staging"), filepath.Join(tmp, "cache"), 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hfs := vfs.New(vfs.Config{SyncEnabled: false}, pack.DefaultConfig(), key, m, c, mb)
+	hfs.Start(context.Background())
+	defer hfs.Stop()
+
+	cfs := newCgoFS(hfs)
+	p := "/.backups/" + snap.ID + "/app.sqlite"
+
+	// 1. Open O_RDWR (as sqlite3 does by default!) MUST return -fuse.EROFS immediately so sqlite3 falls back to O_RDONLY.
+	if rc, _ := cfs.Open(p, fuse.O_RDWR); rc != -fuse.EROFS {
+		t.Fatalf("Open(O_RDWR) on /.backups file returned %d, want -fuse.EROFS (%d)", rc, -fuse.EROFS)
+	}
+	if rc, _ := cfs.Open(p, fuse.O_WRONLY); rc != -fuse.EROFS {
+		t.Fatalf("Open(O_WRONLY) on /.backups file returned %d, want -fuse.EROFS (%d)", rc, -fuse.EROFS)
+	}
+
+	// 2. Open O_RDONLY succeeds and fetches ONLY the requested framed 64 KiB slice (< 128 KiB), NOT all 4 MiB!
+	bytes0 := mb.Stats().GetBytes.Load()
+	rc, fh := cfs.Open(p, fuse.O_RDONLY)
+	if rc != 0 {
+		t.Fatalf("Open(O_RDONLY) failed: %d", rc)
+	}
+	const off = 2*1024*1024 + 4096
+	buf := make([]byte, 4096)
+	if n := cfs.Read(p, buf, off, fh); n != len(buf) || !bytes.Equal(buf, raw[off:off+4096]) {
+		t.Fatalf("Read from /.backups file mismatch: n=%d", n)
+	}
+	if got := mb.Stats().GetBytes.Load() - bytes0; got > 128*1024 {
+		t.Fatalf("4 KiB random slice in /.backups downloaded %d bytes (expected <= 128 KiB framed read)", got)
+	}
+	cfs.Release(p, fh)
 }

@@ -366,9 +366,41 @@ func mergeSyncReports(a, b *SyncReport) *SyncReport {
 }
 
 func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncReport, bool, error) {
-	selected, err := m.selectFoldersLocked(opts)
+	allSelected, err := m.selectFoldersLocked(opts)
 	if err != nil {
 		return nil, false, err
+	}
+
+	// Partition snapshot-only folders (low-RAM SQLite + V2 Merkle path) from CRDT folders.
+	var selected []FolderConfig
+	var snapOnly []FolderConfig
+	for _, fc := range allSelected {
+		if fc.Mode == ModeBackup && fc.SnapshotOnly {
+			snapOnly = append(snapOnly, fc)
+		} else {
+			selected = append(selected, fc)
+		}
+	}
+
+	snapReports := make(map[string]FolderReport, len(snapOnly))
+	for _, fc := range snapOnly {
+		srep, serr := m.syncSnapshotOnlyFolder(ctx, fc, opts)
+		if serr != nil {
+			return nil, false, serr
+		}
+		snapReports[fc.ID] = srep
+	}
+
+	// Fast path: when all selected folders are snapshot-only, skip CRDT Pull/Push/Project/Marshal entirely!
+	if len(selected) == 0 {
+		outFolders := make([]FolderReport, 0, len(allSelected))
+		for _, fc := range allSelected {
+			outFolders = append(outFolders, snapReports[fc.ID])
+		}
+		return &SyncReport{
+			DeviceID: m.eng.DeviceID(),
+			Folders:  outFolders,
+		}, false, nil
 	}
 
 	prevBaselines := make(map[string]map[string]*BaselineEntry, len(selected))
@@ -573,6 +605,22 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 		return nil, false, fmt.Errorf("commit dirsync state: %w", err)
 	}
 
+	finalReports := folderReports
+	if len(snapReports) > 0 {
+		byCRDT := make(map[string]FolderReport, len(folderReports))
+		for _, r := range folderReports {
+			byCRDT[r.FolderID] = r
+		}
+		finalReports = make([]FolderReport, 0, len(allSelected))
+		for _, fc := range allSelected {
+			if sr, ok := snapReports[fc.ID]; ok {
+				finalReports = append(finalReports, sr)
+			} else {
+				finalReports = append(finalReports, byCRDT[fc.ID])
+			}
+		}
+	}
+
 	st := m.eng.Stats()
 	return &SyncReport{
 		DeviceID:   st.DeviceID,
@@ -580,7 +628,7 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 		PushedOps:  pushed,
 		Conflicts:  st.Conflicts,
 		ActiveDevs: len(st.ActiveDevices),
-		Folders:    folderReports,
+		Folders:    finalReports,
 	}, anyNeedRescan, nil
 }
 
@@ -807,6 +855,51 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 			continue
 		}
 		rep.SkippedUnsafe++
+	}
+
+	// Also evaluate packs uploaded by --snapshot-only folders against all live backup snapshots & CRDT state.
+	if snapPacks, serr := m.state.ListSnapshotPacks(); serr == nil && len(snapPacks) > 0 {
+		knownCRDT := make(map[string]bool, len(packs))
+		for _, pk := range packs {
+			knownCRDT[pk.PackID] = true
+		}
+		crdtLive := m.eng.Project().LiveBlobs
+		nowNS := m.cfg.NowFn().UnixNano()
+		grace := m.cfg.PackGrace
+		if grace < 0 {
+			grace = 0
+		}
+		for _, sp := range snapPacks {
+			if knownCRDT[sp.PackID] {
+				continue
+			}
+			hashes, herr := m.state.SnapshotPackBlobHashes(sp.PackID)
+			if herr != nil {
+				rep.SkippedUnsafe++
+				continue
+			}
+			pinned := false
+			for _, h := range hashes {
+				if backupPinned[h] || crdtLive[h] {
+					pinned = true
+					break
+				}
+			}
+			if pinned || (grace > 0 && nowNS-sp.CreatedNS < grace.Nanoseconds()) {
+				rep.SkippedUnsafe++
+				continue
+			}
+			rep.HardDeleted++
+			rep.ReclaimedBytes += sp.Size
+			if !dryRun {
+				if err := m.backend.Delete(ctx, sp.RemoteID); err != nil && !os.IsNotExist(err) {
+					return rep, fmt.Errorf("gc delete snapshot pack %s: %w", sp.PackID, err)
+				}
+				if err := m.state.DeleteSnapshotPack(sp.PackID); err != nil {
+					return rep, fmt.Errorf("gc clean snapshot pack %s: %w", sp.PackID, err)
+				}
+			}
+		}
 	}
 
 	if !dryRun {

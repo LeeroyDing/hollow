@@ -421,6 +421,9 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 	isWriteOnly := (flags & fuse.O_WRONLY) != 0
 	isReadWrite := (flags & (fuse.O_RDWR | fuse.O_APPEND)) != 0
 	writable := isTrunc || isWriteOnly || isReadWrite
+	if writable && f.hfs.IsReadOnlyIno(n.Ino) {
+		return -fuse.EROFS, ^uint64(0)
+	}
 	if isTrunc {
 		if err := f.hfs.Truncate(context.Background(), n.Ino, 0); err != nil {
 			return cgoErr(err), ^uint64(0)

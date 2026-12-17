@@ -40,7 +40,7 @@ type WriteHandle struct {
 
 // OpenWrite acquires a reusable write handle backed directly by the local staging file.
 func (f *FS) OpenWrite(ctx context.Context, ino int64) (*WriteHandle, error) {
-	if isSnapIno(ino) {
+	if isSnapIno(ino) || isBackupIno(ino) {
 		return nil, meta.ErrReadOnly
 	}
 	inoMu := f.inoLock(ino)
@@ -394,6 +394,12 @@ func (f *FS) OpenRead(ino int64) (*ReadHandle, error) {
 		}
 		return rh, nil
 	}
+	if isBackupIno(ino) {
+		if exts, _, _, eerr := f.backupGetExtents(ino); eerr == nil {
+			rh.exts = exts
+		}
+		return rh, nil
+	}
 	if node.State == meta.StateLocalDirty || node.State == meta.StateLocalOnly {
 		stg := f.cache.StagingFilePath(node.Ino, node.LocalPath)
 		if sf, serr := os.Open(stg); serr == nil {
@@ -464,7 +470,7 @@ func (rh *ReadHandle) ReadAt(ctx context.Context, dest []byte, off int64) (int, 
 		}
 		return 0, io.EOF
 	}
-	return rh.fs.readExtents(ctx, rh.ino, 0, isSnapIno(rh.ino), exts, dest, off)
+	return rh.fs.readExtents(ctx, rh.ino, 0, isSnapIno(rh.ino) || isBackupIno(rh.ino), exts, dest, off)
 }
 
 func (rh *ReadHandle) Stat() *meta.Inode {

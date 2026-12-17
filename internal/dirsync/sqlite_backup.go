@@ -266,10 +266,42 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 		cleanupSQLiteTemp(snapPath)
 		return "", rawErr
 	}
+	normalizeSQLiteSnapshotJournalMode(ctx, snapPath)
 	return snapPath, nil
 }
 
+// normalizeSQLiteSnapshotJournalMode switches a standalone WAL-mode backup copy (header bytes 18..19 == 2,2)
+// to rollback DELETE mode (1,1) via SQLite's own PRAGMA. Because sqlite3_backup already folded all WAL frames
+// into snapPath with no -wal file, normalizing to DELETE preserves every B-tree page offset (keeping FastCDC
+// dedup intact) while allowing plain `sqlite3` / apps to query historical backups directly on read-only mounts
+// (such as /.backups/<snap-id>/) without needing write permission for a -shm file or `immutable=1`.
+func normalizeSQLiteSnapshotJournalMode(ctx context.Context, snapPath string) {
+	f, err := os.Open(snapPath)
+	if err != nil {
+		return
+	}
+	var hdr [20]byte
+	_, rerr := io.ReadFull(f, hdr[:])
+	_ = f.Close()
+	if rerr != nil || string(hdr[:16]) != sqliteHeaderMagic || (hdr[18] != 2 && hdr[19] != 2) {
+		return
+	}
+	dstURI := sqliteFileURI(snapPath, "_pragma=synchronous(OFF)")
+	db, err := sql.Open("sqlite", dstURI)
+	if err != nil {
+		return
+	}
+	db.SetMaxOpenConns(1)
+	_, _ = db.ExecContext(ctx, `PRAGMA journal_mode=DELETE;`)
+	_ = db.Close()
+	_ = os.Remove(snapPath + "-wal")
+	_ = os.Remove(snapPath + "-shm")
+	_ = os.Remove(snapPath + "-journal")
+}
+
 // runFolderHook executes an optional shell command before or after scanning a folder.
+// For stage == "post", the hook runs under context.WithoutCancel(ctx) with a bounded timeout
+// so Ctrl+C / SIGTERM / scan errors still unmount or thaw LVM/ZFS/APFS snapshots reliably.
 func runFolderHook(ctx context.Context, fc FolderConfig, stage, hookCmd string, timeout time.Duration) error {
 	hookCmd = strings.TrimSpace(hookCmd)
 	if hookCmd == "" {
@@ -278,7 +310,14 @@ func runFolderHook(ctx context.Context, fc FolderConfig, stage, hookCmd string, 
 	if timeout <= 0 {
 		timeout = 5 * time.Minute
 	}
-	hctx, cancel := context.WithTimeout(ctx, timeout)
+	baseCtx := ctx
+	if stage == "post" {
+		baseCtx = context.WithoutCancel(ctx)
+		if ctx.Err() != nil && timeout > 60*time.Second {
+			timeout = 60 * time.Second
+		}
+	}
+	hctx, cancel := context.WithTimeout(baseCtx, timeout)
 	defer cancel()
 
 	cmd := shellCommandContext(hctx, hookCmd)

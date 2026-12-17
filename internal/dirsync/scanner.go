@@ -864,6 +864,9 @@ func scanBidirectional(
 	sort.Strings(matchedPaths)
 
 	for _, rel := range matchedPaths {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		de := matched[rel]
 		b := baseline[rel]
 		if b == nil || b.Kind == meta.KindDir {
@@ -1169,6 +1172,9 @@ func scanBackupOneWay(
 
 	// 2. Push all local files & symlinks.
 	for _, rel := range diskLeaves {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
 		de := disk[rel]
 		b := baseline[rel]
 		re := remoteByRel[rel]

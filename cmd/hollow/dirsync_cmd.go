@@ -576,6 +576,7 @@ Subcommands:
 		id := fs.String("id", "", "optional backup ID")
 		policy := fs.String("policy", string(dirsync.PolicyMirror), "deletion policy: mirror | append-only")
 		autoSnap := fs.Bool("snapshot", true, "automatically create a point-in-time encrypted snapshot on changes")
+		snapshotOnly := fs.Bool("snapshot-only", false, "low-memory direct backup mode bypassing CRDT (streams 1M+ files in <100 MiB RAM directly to /.backups/)")
 		sqliteConsistent := fs.Bool("sqlite-consistent", true, "use online sqlite3_backup for consistent live SQLite DB snapshots")
 		preHook := fs.String("pre-hook", "", "optional shell command to run before scanning this folder")
 		postHook := fs.String("post-hook", "", "optional shell command to run after scanning this folder")
@@ -602,7 +603,8 @@ Subcommands:
 			RemotePrefix:     remotePrefix,
 			Mode:             dirsync.ModeBackup,
 			BackupPolicy:     dirsync.BackupPolicy(*policy),
-			AutoSnapshot:     *autoSnap,
+			AutoSnapshot:     *autoSnap || *snapshotOnly,
+			SnapshotOnly:     *snapshotOnly,
 			SQLiteConsistent: &sc,
 			PreHook:          *preHook,
 			PostHook:         *postHook,
@@ -615,8 +617,8 @@ Subcommands:
 		if *asJSON {
 			return printJSON(fc)
 		}
-		fmt.Printf("registered one-way backup %q: %s -> %s (policy=%s, auto_snapshot=%v)\n",
-			fc.ID, fc.LocalDir, fc.RemotePrefix, fc.BackupPolicy, fc.AutoSnapshot)
+		fmt.Printf("registered one-way backup %q: %s -> %s (policy=%s, auto_snapshot=%v, snapshot_only=%v)\n",
+			fc.ID, fc.LocalDir, fc.RemotePrefix, fc.BackupPolicy, fc.AutoSnapshot, fc.SnapshotOnly)
 		return nil
 
 	case "list":
@@ -643,8 +645,12 @@ Subcommands:
 			return nil
 		}
 		for _, fc := range out {
-			fmt.Printf("%-16s  %s -> %s  policy=%-11s  auto_snapshot=%v\n",
-				fc.ID, fc.LocalDir, fc.RemotePrefix, fc.BackupPolicy, fc.AutoSnapshot)
+			extra := ""
+			if fc.SnapshotOnly {
+				extra = "  snapshot_only=true"
+			}
+			fmt.Printf("%-16s  %s -> %s  policy=%-11s  auto_snapshot=%v%s\n",
+				fc.ID, fc.LocalDir, fc.RemotePrefix, fc.BackupPolicy, fc.AutoSnapshot, extra)
 		}
 		return nil
 

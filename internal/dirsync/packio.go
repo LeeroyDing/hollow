@@ -184,13 +184,41 @@ func (c *localBlobCache) evictLocked() {
 	c.curBytes = total
 }
 
+// packSink abstracts deduplication lookup and pack registration so both CRDT sync
+// (hsync.Engine) and low-memory SQLite snapshot-only backups share the exact same
+// sparse FastCDC + SQLite-backup + encrypted pack batcher.
+type packSink interface {
+	CanDedupBlob(hashHex string) bool
+	RegisterPack(rec hsync.PackRecord) error
+	DeviceID() string
+}
+
+type enginePackSink struct {
+	eng *hsync.Engine
+}
+
+func (s enginePackSink) CanDedupBlob(hashHex string) bool {
+	_, ok := s.eng.CanDedupAgainstBlob(hashHex)
+	return ok
+}
+
+func (s enginePackSink) RegisterPack(rec hsync.PackRecord) error {
+	s.eng.RegisterLocalPack(rec)
+	return nil
+}
+
+func (s enginePackSink) DeviceID() string {
+	return s.eng.DeviceID()
+}
+
 // packBatcher streams local files into deduplicated, encrypted TargetPackSize packs
-// and registers every pack with hsync.Engine BEFORE any journal op references its blobs.
+// and registers every pack with its sink BEFORE any metadata references its blobs.
 type packBatcher struct {
 	cfg       Config
-	eng       *hsync.Engine
+	sink      packSink
 	backend   store.Backend
 	blobCache *localBlobCache
+	onFlushed func() error
 
 	curPackID string
 	curBuf    bytes.Buffer
@@ -203,9 +231,13 @@ type packBatcher struct {
 }
 
 func newPackBatcher(cfg Config, eng *hsync.Engine, backend store.Backend, cache *localBlobCache) *packBatcher {
+	return newPackBatcherWithSink(cfg, enginePackSink{eng: eng}, backend, cache)
+}
+
+func newPackBatcherWithSink(cfg Config, sink packSink, backend store.Backend, cache *localBlobCache) *packBatcher {
 	return &packBatcher{
 		cfg:       cfg,
-		eng:       eng,
+		sink:      sink,
 		backend:   backend,
 		blobCache: cache,
 		inCurPack: make(map[string]bool),
@@ -263,7 +295,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 
 		alreadyHave := b.inCurPack[hHex]
 		if !alreadyHave {
-			if _, ok := b.eng.CanDedupAgainstBlob(hHex); ok {
+			if b.sink.CanDedupBlob(hHex) {
 				alreadyHave = true
 			}
 		}
@@ -341,7 +373,8 @@ func (b *packBatcher) appendEncryptedChunk(ctx context.Context, hashHex string, 
 	b.inCurPack[hashHex] = true
 	b.blobCache.Put(hashHex, raw)
 
-	if int64(b.curBuf.Len()) >= b.cfg.TargetPackSize {
+	const maxBlobsPerPack = 16384
+	if int64(b.curBuf.Len()) >= b.cfg.TargetPackSize || len(b.curBlobs) >= maxBlobsPerPack {
 		return b.Flush(ctx)
 	}
 	return nil
@@ -363,21 +396,28 @@ func (b *packBatcher) Flush(ctx context.Context) error {
 		br.RemoteID = rid
 		blobs[i] = br
 	}
-	b.eng.RegisterLocalPack(hsync.PackRecord{
+	if err := b.sink.RegisterPack(hsync.PackRecord{
 		PackID:       packID,
 		RemoteID:     rid,
 		Size:         int64(len(payload)),
 		BlobCount:    len(blobs),
 		CreatedNS:    b.cfg.NowFn().UnixNano(),
-		OriginDevice: b.eng.DeviceID(),
+		OriginDevice: b.sink.DeviceID(),
 		Blobs:        blobs,
-	})
+	}); err != nil {
+		return fmt.Errorf("register pack %s: %w", packID, err)
+	}
 	b.uploadedPacks++
 	b.uploadedBytes += int64(len(payload))
 	b.curPackID = ""
 	b.curBuf.Reset()
 	b.curBlobs = nil
 	b.inCurPack = make(map[string]bool)
+	if b.onFlushed != nil {
+		if err := b.onFlushed(); err != nil {
+			return err
+		}
+	}
 	return nil
 }
 

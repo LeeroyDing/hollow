@@ -181,6 +181,9 @@ func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, s
 	isWriteOnly := (flags & syscall.O_WRONLY) != 0
 	isReadWrite := (flags & (syscall.O_RDWR | syscall.O_APPEND)) != 0
 	writable := isTrunc || isWriteOnly || isReadWrite
+	if writable && n.hfs.IsReadOnlyIno(n.ino) {
+		return nil, 0, syscall.EROFS
+	}
 	if isTrunc {
 		if err := n.hfs.Truncate(ctx, n.ino, 0); err != nil {
 			return nil, 0, toErrno(err)

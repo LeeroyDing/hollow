@@ -267,8 +267,9 @@ type FS struct {
 	deferDelMu sync.Mutex
 	deferDel   map[deferredStagingKey]deferredStagingDel
 
-	syncMu  sync.Mutex
-	syncEng *hsync.Engine
+	syncMu     sync.Mutex
+	syncEng    *hsync.Engine
+	backupView *backupViewState
 
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
@@ -316,6 +317,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		inoToJob:     make(map[int64]string),
 		canceledInos: make(map[int64]bool),
 		deferDel:     make(map[deferredStagingKey]deferredStagingDel),
+		backupView:   newBackupViewState(),
 	}
 	c.SetPinChecker(f.isBlobPinned)
 	f.packer = pack.NewPacker(packCfg, masterKey, m, c, b, func(inos []int64) {
@@ -600,19 +602,28 @@ func (f *FS) getPackBlobs(packID string) ([]meta.Blob, error) {
 		return blobs, nil
 	}
 	blobs, _, err := f.meta.GetPackBlobs(packID)
+	if bBlobs, ok := f.backupPackBlobs(packID); ok && (err != nil || len(bBlobs) > len(blobs)) {
+		blobs = bBlobs
+		err = nil
+	}
 	if err != nil {
 		return nil, err
 	}
-	f.packInfoMu.Lock()
-	f.packBlobs[packID] = blobs
-	f.packInfoMu.Unlock()
+	if len(blobs) > 0 {
+		f.packInfoMu.Lock()
+		f.packBlobs[packID] = blobs
+		f.packInfoMu.Unlock()
+	}
 	return blobs, nil
 }
 
-// Metadata operations (all <0.1ms local SQLite), including virtual read-only /.snapshots/.
+// Metadata operations (all <0.1ms local SQLite), including virtual read-only /.snapshots/ and /.backups/.
 func (f *FS) GetAttr(ino int64) (*meta.Inode, error) {
 	if isSnapIno(ino) {
 		return f.snapGetAttr(ino)
+	}
+	if isBackupIno(ino) {
+		return f.backupGetAttr(ino)
 	}
 	n, err := f.meta.GetInode(ino)
 	if err != nil {
@@ -645,8 +656,14 @@ func (f *FS) Lookup(parent int64, name string) (*meta.Inode, error) {
 	if parent == 1 && name == ".snapshots" {
 		return f.snapGetAttr(snapRootIno)
 	}
+	if parent == 1 && name == ".backups" {
+		return f.backupGetAttr(backupRootIno)
+	}
 	if isSnapIno(parent) {
 		return f.snapLookup(parent, name)
+	}
+	if isBackupIno(parent) {
+		return f.backupLookup(parent, name)
 	}
 	return f.meta.Lookup(parent, name)
 }
@@ -662,7 +679,7 @@ func (f *FS) invalidateDirCache() {
 }
 
 func (f *FS) cacheDirIno(cleanPath string, ino int64) {
-	if cleanPath == "/" || isSnapIno(ino) {
+	if cleanPath == "/" || isSnapIno(ino) || isBackupIno(ino) {
 		return
 	}
 	f.dirCacheMu.Lock()
@@ -682,6 +699,16 @@ func (f *FS) LookupDirIno(relPath string) (int64, error) {
 	}
 	if clean == "/.snapshots" || strings.HasPrefix(clean, "/.snapshots/") {
 		n, err := f.snapLookupPath(clean)
+		if err != nil {
+			return 0, err
+		}
+		if n.Kind != meta.KindDir {
+			return 0, meta.ErrNotDir
+		}
+		return n.Ino, nil
+	}
+	if clean == "/.backups" || strings.HasPrefix(clean, "/.backups/") {
+		n, err := f.backupLookupPath(clean)
 		if err != nil {
 			return 0, err
 		}
@@ -711,6 +738,9 @@ func (f *FS) LookupPath(relPath string) (*meta.Inode, error) {
 	clean := path.Clean("/" + relPath)
 	if clean == "/.snapshots" || strings.HasPrefix(clean, "/.snapshots/") {
 		return f.snapLookupPath(clean)
+	}
+	if clean == "/.backups" || strings.HasPrefix(clean, "/.backups/") {
+		return f.backupLookupPath(clean)
 	}
 	var n *meta.Inode
 	var err error
@@ -753,6 +783,9 @@ func (f *FS) ReadDir(parent int64) ([]meta.DirEntry, error) {
 	if isSnapIno(parent) {
 		return f.snapReadDir(parent)
 	}
+	if isBackupIno(parent) {
+		return f.backupReadDir(parent)
+	}
 	entries, err := f.meta.ListDir(parent)
 	if err != nil {
 		return nil, err
@@ -762,12 +795,16 @@ func (f *FS) ReadDir(parent int64) ([]meta.DirEntry, error) {
 			snode, _ := f.snapGetAttr(snapRootIno)
 			entries = append(entries, meta.DirEntry{Name: ".snapshots", Inode: *snode})
 		}
+		if f.backupHasCachedSnapshots() {
+			bnode, _ := f.backupGetAttr(backupRootIno)
+			entries = append(entries, meta.DirEntry{Name: ".backups", Inode: *bnode})
+		}
 	}
 	return entries, nil
 }
 
 func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) {
-	if isSnapIno(parent) || (parent == 1 && name == ".snapshots") {
+	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
 	}
 	n, err := f.meta.Mkdir(parent, name, mode)
@@ -778,6 +815,11 @@ func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) 
 	return n, nil
 }
 func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
+	clean := path.Clean("/" + relPath)
+	if clean == "/.snapshots" || strings.HasPrefix(clean, "/.snapshots/") ||
+		clean == "/.backups" || strings.HasPrefix(clean, "/.backups/") {
+		return nil, meta.ErrReadOnly
+	}
 	n, err := f.meta.MkdirAll(relPath, mode)
 	if err != nil {
 		return nil, err
@@ -786,7 +828,7 @@ func (f *FS) MkdirAll(relPath string, mode uint32) (*meta.Inode, error) {
 	return n, nil
 }
 func (f *FS) Symlink(parent int64, name, target string) (*meta.Inode, error) {
-	if isSnapIno(parent) {
+	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
 	}
 	n, err := f.meta.Symlink(parent, name, target)
@@ -797,7 +839,7 @@ func (f *FS) Symlink(parent int64, name, target string) (*meta.Inode, error) {
 	return n, nil
 }
 func (f *FS) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
-	if isSnapIno(ino) {
+	if isSnapIno(ino) || isBackupIno(ino) {
 		return meta.ErrReadOnly
 	}
 	if err := f.meta.SetAttr(ino, mode, mtimeNS); err != nil {
@@ -808,7 +850,7 @@ func (f *FS) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
 }
 
 func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, error) {
-	if isSnapIno(parent) || (parent == 1 && name == ".snapshots") {
+	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly
 	}
 	n, err := f.meta.CreateFile(parent, name, mode)
@@ -829,7 +871,7 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 }
 
 func (f *FS) Unlink(parent int64, name string) error {
-	if isSnapIno(parent) {
+	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return meta.ErrReadOnly
 	}
 	// Atomically unlink in SQLite FIRST and obtain the exact unlinked inode's (Ino, State, LocalPath)
@@ -855,7 +897,7 @@ func (f *FS) Unlink(parent int64, name string) error {
 }
 
 func (f *FS) Rmdir(parent int64, name string) error {
-	if isSnapIno(parent) {
+	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return meta.ErrReadOnly
 	}
 	rem, err := f.meta.RmdirWithInfo(parent, name)
@@ -868,7 +910,9 @@ func (f *FS) Rmdir(parent int64, name string) error {
 }
 
 func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName string) error {
-	if isSnapIno(oldParent) || isSnapIno(newParent) {
+	if isSnapIno(oldParent) || isSnapIno(newParent) || isBackupIno(oldParent) || isBackupIno(newParent) ||
+		(oldParent == 1 && (oldName == ".snapshots" || oldName == ".backups")) ||
+		(newParent == 1 && (newName == ".snapshots" || newName == ".backups")) {
 		return meta.ErrReadOnly
 	}
 	var moving *meta.Inode
@@ -913,7 +957,8 @@ func (f *FS) RemovePath(relPath string, recursive bool) (*RemoveResult, error) {
 	if clean == "/" {
 		return nil, errors.New("refusing to remove root /")
 	}
-	if clean == "/.snapshots" || strings.HasPrefix(clean, "/.snapshots/") {
+	if clean == "/.snapshots" || strings.HasPrefix(clean, "/.snapshots/") ||
+		clean == "/.backups" || strings.HasPrefix(clean, "/.backups/") {
 		return nil, meta.ErrReadOnly
 	}
 	target, err := f.LookupPath(clean)
@@ -991,6 +1036,28 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 	if len(dest) == 0 {
 		return 0, nil
 	}
+	if isBackupIno(ino) {
+		exts, parentIno, fileSize, err := f.backupGetExtents(ino)
+		if err != nil {
+			return 0, err
+		}
+		if off >= fileSize {
+			return 0, io.EOF
+		}
+		if off+int64(len(dest)) > fileSize {
+			dest = dest[:fileSize-off]
+		}
+		if len(exts) == 0 {
+			if len(dest) > 0 {
+				clear(dest)
+				f.Metrics.LocalHits.Add(1)
+				return len(dest), nil
+			}
+			return 0, io.EOF
+		}
+		return f.readExtents(ctx, ino, parentIno, true, exts, dest, off)
+	}
+
 	snapView := isSnapIno(ino)
 
 	// Zero-SQLite hot fast path: if clean/cloud inode is already in extCache (and not open for write),
@@ -1736,7 +1803,7 @@ func (f *FS) readFromBlob(ctx context.Context, parentIno int64, b meta.Blob, off
 // RecordOpenAccess informs the S3-GDSF cache that a clean/cloud small file was opened.
 // This closes the FUSE kernel-page-cache blind spot where repeated hot opens never reach Read().
 func (f *FS) RecordOpenAccess(ino int64) {
-	if isSnapIno(ino) {
+	if isSnapIno(ino) || isBackupIno(ino) {
 		return
 	}
 	f.extMu.RLock()
@@ -2181,7 +2248,7 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 }
 
 func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (int, error) {
-	if isSnapIno(ino) {
+	if isSnapIno(ino) || isBackupIno(ino) {
 		return 0, meta.ErrReadOnly
 	}
 	if err := f.applyStagingBackpressure(ctx, int64(len(data))); err != nil {
@@ -2263,7 +2330,7 @@ func (f *FS) WriteAt(ctx context.Context, ino int64, data []byte, off int64) (in
 }
 
 func (f *FS) Truncate(ctx context.Context, ino int64, size int64) error {
-	if isSnapIno(ino) {
+	if isSnapIno(ino) || isBackupIno(ino) {
 		return meta.ErrReadOnly
 	}
 	mu := f.inoLock(ino)
