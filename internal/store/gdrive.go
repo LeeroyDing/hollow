@@ -126,6 +126,17 @@ type GDrive struct {
 	packsID  string            // vault/packs folder ID
 	metaID   string            // vault/meta folder ID
 	syncID   string            // vault/sync folder ID (lazily ensured)
+
+	syncListMu       sync.Mutex
+	syncListCache    []SnapshotInfo
+	syncListCachedAt time.Time
+	syncListInflight *syncListCall
+}
+
+type syncListCall struct {
+	done chan struct{}
+	res  []SnapshotInfo
+	err  error
 }
 
 func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
@@ -577,6 +588,7 @@ func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
 		return err
 	}
 	_ = resp.Body.Close()
+	g.invalidateSyncListCache()
 	return nil
 }
 
@@ -589,7 +601,15 @@ func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
 		return err
 	}
 	_ = resp.Body.Close()
+	g.invalidateSyncListCache()
 	return nil
+}
+
+func (g *GDrive) invalidateSyncListCache() {
+	g.syncListMu.Lock()
+	g.syncListCache = nil
+	g.syncListCachedAt = time.Time{}
+	g.syncListMu.Unlock()
 }
 
 func (g *GDrive) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
@@ -741,61 +761,125 @@ func (g *GDrive) PutObject(ctx context.Context, objPath string, data []byte) (st
 	if err != nil {
 		return "", err
 	}
-	return g.uploadBytes(ctx, sid, encodeSyncDriveName(objPath), data)
+	rid, err := g.uploadBytes(ctx, sid, encodeSyncDriveName(objPath), data)
+	if err == nil {
+		g.invalidateSyncListCache()
+	}
+	return rid, err
+}
+
+func (g *GDrive) listAllSyncObjects(ctx context.Context) ([]SnapshotInfo, error) {
+	g.syncListMu.Lock()
+	if g.syncListCache != nil && time.Since(g.syncListCachedAt) < 2*time.Second {
+		cp := make([]SnapshotInfo, len(g.syncListCache))
+		copy(cp, g.syncListCache)
+		g.syncListMu.Unlock()
+		return cp, nil
+	}
+	if call := g.syncListInflight; call != nil {
+		g.syncListMu.Unlock()
+		select {
+		case <-call.done:
+			if call.err != nil {
+				return nil, call.err
+			}
+			cp := make([]SnapshotInfo, len(call.res))
+			copy(cp, call.res)
+			return cp, nil
+		case <-ctx.Done():
+			return nil, ctx.Err()
+		}
+	}
+	call := &syncListCall{done: make(chan struct{})}
+	g.syncListInflight = call
+	g.syncListMu.Unlock()
+
+	var all []SnapshotInfo
+	var listErr error
+	sid, err := g.ensureSyncFolder(ctx)
+	if err != nil {
+		listErr = err
+	} else {
+		pageToken := ""
+		for {
+			q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
+			u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
+			if pageToken != "" {
+				u += "&pageToken=" + url.QueryEscape(pageToken)
+			}
+			resp, rerr := g.doWithRetry(ctx, func() (*http.Request, error) {
+				return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+			})
+			if rerr != nil {
+				listErr = rerr
+				break
+			}
+			var res struct {
+				NextPageToken string `json:"nextPageToken"`
+				Files         []struct {
+					ID           string `json:"id"`
+					Name         string `json:"name"`
+					Size         int64  `json:"size,string"`
+					ModifiedTime string `json:"modifiedTime"`
+				} `json:"files"`
+			}
+			derr := json.NewDecoder(resp.Body).Decode(&res)
+			_ = resp.Body.Close()
+			if derr != nil {
+				listErr = derr
+				break
+			}
+			for _, f := range res.Files {
+				mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+				all = append(all, SnapshotInfo{
+					Name:     decodeSyncDriveName(f.Name),
+					RemoteID: f.ID,
+					Size:     f.Size,
+					ModTime:  mt,
+				})
+			}
+			if res.NextPageToken == "" {
+				break
+			}
+			pageToken = res.NextPageToken
+		}
+	}
+
+	call.res = all
+	call.err = listErr
+	g.syncListMu.Lock()
+	g.syncListInflight = nil
+	if listErr == nil {
+		g.syncListCache = all
+		g.syncListCachedAt = time.Now()
+	}
+	g.syncListMu.Unlock()
+	close(call.done)
+
+	if listErr != nil {
+		return nil, listErr
+	}
+	cp := make([]SnapshotInfo, len(all))
+	copy(cp, all)
+	return cp, nil
 }
 
 // ListObjects lists all non-trashed sync objects under vault/sync/ matching prefix.
+// Coalesces concurrent/back-to-back prefix listings into 1 Google Drive HTTP call.
 func (g *GDrive) ListObjects(ctx context.Context, prefix string) ([]SnapshotInfo, error) {
-	sid, err := g.ensureSyncFolder(ctx)
+	all, err := g.listAllSyncObjects(ctx)
 	if err != nil {
 		return nil, err
 	}
 	cleanPfx := strings.TrimPrefix(prefix, "/")
-	var out []SnapshotInfo
-	pageToken := ""
-	for {
-		q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
-		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
-		if pageToken != "" {
-			u += "&pageToken=" + url.QueryEscape(pageToken)
+	if cleanPfx == "" {
+		return all, nil
+	}
+	out := make([]SnapshotInfo, 0, len(all))
+	for _, item := range all {
+		if strings.HasPrefix(item.Name, cleanPfx) {
+			out = append(out, item)
 		}
-		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-		})
-		if err != nil {
-			return nil, err
-		}
-		var res struct {
-			NextPageToken string `json:"nextPageToken"`
-			Files         []struct {
-				ID           string `json:"id"`
-				Name         string `json:"name"`
-				Size         int64  `json:"size,string"`
-				ModifiedTime string `json:"modifiedTime"`
-			} `json:"files"`
-		}
-		err = json.NewDecoder(resp.Body).Decode(&res)
-		_ = resp.Body.Close()
-		if err != nil {
-			return nil, err
-		}
-		for _, f := range res.Files {
-			decoded := decodeSyncDriveName(f.Name)
-			if cleanPfx != "" && !strings.HasPrefix(decoded, cleanPfx) {
-				continue
-			}
-			mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-			out = append(out, SnapshotInfo{
-				Name:     decoded,
-				RemoteID: f.ID,
-				Size:     f.Size,
-				ModTime:  mt,
-			})
-		}
-		if res.NextPageToken == "" {
-			break
-		}
-		pageToken = res.NextPageToken
 	}
 	return out, nil
 }

@@ -1,16 +1,38 @@
 package dirsync
 
 import (
+	"bytes"
 	"database/sql"
 	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
 
+	"github.com/klauspost/compress/zstd"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 	_ "modernc.org/sqlite"
 )
+
+var (
+	stateZstdMagic  = []byte{0x28, 0xb5, 0x2f, 0xfd}
+	stateZstdEnc, _ = zstd.NewWriter(nil, zstd.WithEncoderLevel(zstd.SpeedFastest))
+	stateZstdDec, _ = zstd.NewReader(nil)
+)
+
+func compressEngineState(raw []byte) []byte {
+	if len(raw) < 256 || stateZstdEnc == nil {
+		return raw
+	}
+	return stateZstdEnc.EncodeAll(raw, make([]byte, 0, len(raw)/4))
+}
+
+func decompressEngineState(raw []byte) ([]byte, error) {
+	if len(raw) >= 4 && bytes.Equal(raw[:4], stateZstdMagic) && stateZstdDec != nil {
+		return stateZstdDec.DecodeAll(raw, nil)
+	}
+	return raw, nil
+}
 
 const (
 	kvDeviceID        = "device_id"
@@ -95,8 +117,19 @@ func (s *stateDB) LoadKV(k string) ([]byte, error) {
 }
 
 func (s *stateDB) SaveKV(k string, v []byte) error {
+	if k == kvEngineState {
+		v = compressEngineState(v)
+	}
 	_, err := s.db.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, k, v)
 	return err
+}
+
+func (s *stateDB) LoadEngineState() ([]byte, error) {
+	raw, err := s.LoadKV(kvEngineState)
+	if err != nil || len(raw) == 0 {
+		return raw, err
+	}
+	return decompressEngineState(raw)
 }
 
 func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, error) {
@@ -173,7 +206,7 @@ func (s *stateDB) CommitState(
 	defer func() { _ = tx.Rollback() }()
 
 	if len(engineSnap) > 0 {
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, engineSnap); err != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, compressEngineState(engineSnap)); err != nil {
 			return err
 		}
 	}

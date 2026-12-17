@@ -120,3 +120,105 @@ func TestCgoFUSEOperationsEndToEnd(t *testing.T) {
 		t.Fatalf("Rmdir failed: %d", rc)
 	}
 }
+
+// Regression test for Lazy Copy-on-Write on O_RDWR opens of cloud-only files:
+//   - Open(O_RDWR) downloads 0 bytes and does not dirty or materialize the file
+//   - Read() serves 64 KiB framed Range GETs instead of downloading the full multi-MiB file
+//   - Release() without writes leaves the file StateCloudOnly
+//   - First Write() on an O_RDWR handle seamlessly materializes and persists mutations bit-exact
+func TestCgoFS_LazyCOW_OpenRDWRZeroDownloadOnReadAndMaterializeOnWrite(t *testing.T) {
+	base := t.TempDir()
+	m, err := meta.Open(filepath.Join(base, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(base, "staging"), filepath.Join(base, "cache"), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, err := store.NewLocalDir(filepath.Join(base, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 22
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 << 20
+	pcfg.TargetPackSize = 16 << 20
+	pcfg.Quiescence = 0
+	hfs := vfs.New(vfs.DefaultConfig(), pcfg, mk, m, c, b)
+	cfs := newCgoFS(hfs)
+
+	// Upload a 12 MiB cloud file (3 x 4 MiB framed chunks).
+	raw, _ := crypto.RandomBytes(12 << 20)
+	rc, fh := cfs.Create("/catalog.sqlite", fuse.O_RDWR|fuse.O_CREAT, 0o644)
+	if rc != 0 {
+		t.Fatalf("Create failed: %d", rc)
+	}
+	if n := cfs.Write("/catalog.sqlite", raw, 0, fh); n != len(raw) {
+		t.Fatalf("Write returned %d want %d", n, len(raw))
+	}
+	cfs.Release("/catalog.sqlite", fh)
+	if err := hfs.FlushAll(context.Background()); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := hfs.Evict("/"); err != nil {
+		t.Fatal(err)
+	}
+	hfs.ResetColdReadState()
+
+	// 1. Open O_RDWR (no O_TRUNC): MUST download 0 bytes!
+	gets0 := b.Stats().GetRequests.Load()
+	bytes0 := b.Stats().GetBytes.Load()
+	rc, rwfh := cfs.Open("/catalog.sqlite", fuse.O_RDWR)
+	if rc != 0 {
+		t.Fatalf("Open O_RDWR failed: %d", rc)
+	}
+	if got := b.Stats().GetRequests.Load() - gets0; got != 0 {
+		t.Fatalf("Open(O_RDWR) eagerly downloaded %d GETs before any Read/Write!", got)
+	}
+
+	// 2. Random 4 KiB read at offset 6 MiB: MUST fetch only 1 framed 64 KiB block (< 128 KiB), NOT 12 MiB!
+	buf := make([]byte, 4096)
+	const probeOff = 6*1024*1024 + 4096
+	if n := cfs.Read("/catalog.sqlite", buf, probeOff, rwfh); n != len(buf) || !bytes.Equal(buf, raw[probeOff:probeOff+4096]) {
+		t.Fatalf("lazy O_RDWR read mismatch: n=%d", n)
+	}
+	gotBytes := b.Stats().GetBytes.Load() - bytes0
+	if gotBytes > 128*1024 {
+		t.Fatalf("lazy O_RDWR 4 KiB read downloaded %d bytes (expected <= 128 KiB framed read)", gotBytes)
+	}
+	cfs.Release("/catalog.sqlite", rwfh)
+
+	// File must still be StateCloudOnly (never dirtied or materialized into staging).
+	node, err := hfs.LookupPath("/catalog.sqlite")
+	if err != nil || node.State != meta.StateCloudOnly {
+		t.Fatalf("expected StateCloudOnly after read-only O_RDWR session, got state=%v err=%v", node.State, err)
+	}
+
+	// 3. Open O_RDWR again, read, then Write 16 bytes -> lazy COW MUST materialize and persist cleanly!
+	rc, rwfh2 := cfs.Open("/catalog.sqlite", fuse.O_RDWR)
+	if rc != 0 {
+		t.Fatalf("second Open O_RDWR failed: %d", rc)
+	}
+	patch := []byte("LAZY-COW-PATCHED")
+	if n := cfs.Write("/catalog.sqlite", patch, 100, rwfh2); n != len(patch) {
+		t.Fatalf("lazy COW Write failed: %d", n)
+	}
+	if rc := cfs.Flush("/catalog.sqlite", rwfh2); rc != 0 {
+		t.Fatalf("Flush after lazy COW failed: %d", rc)
+	}
+	if rc := cfs.Release("/catalog.sqlite", rwfh2); rc != 0 {
+		t.Fatalf("Release after lazy COW failed: %d", rc)
+	}
+
+	// Verify mutated bytes AND untouched tail bytes read back bit-exact!
+	want := make([]byte, len(raw))
+	copy(want, raw)
+	copy(want[100:], patch)
+	check := make([]byte, len(want))
+	if n, err := hfs.ReadAt(context.Background(), node.Ino, check, 0); err != nil || n != len(want) || !bytes.Equal(check, want) {
+		t.Fatalf("post-lazy-COW readback mismatch: n=%d err=%v", n, err)
+	}
+}

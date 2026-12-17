@@ -783,12 +783,24 @@ func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
 				initTok = tok
 			}
 		}
-		for _, pfx := range []string{PrefixCheckpoints, PrefixJournals, PrefixDevices} {
-			list, lerr := e.store.ListObjects(ctx, pfx)
-			if lerr != nil {
-				return 0, fmt.Errorf("list %s: %w", pfx, lerr)
+		prefixes := []string{PrefixCheckpoints, PrefixJournals, PrefixDevices}
+		results := make([][]CloudObject, len(prefixes))
+		errs := make([]error, len(prefixes))
+		var lwg sync.WaitGroup
+		for i, pfx := range prefixes {
+			i, pfx := i, pfx
+			lwg.Add(1)
+			go func() {
+				defer lwg.Done()
+				results[i], errs[i] = e.store.ListObjects(ctx, pfx)
+			}()
+		}
+		lwg.Wait()
+		for i, pfx := range prefixes {
+			if errs[i] != nil {
+				return 0, fmt.Errorf("list %s: %w", pfx, errs[i])
 			}
-			objs = append(objs, list...)
+			objs = append(objs, results[i]...)
 		}
 		if initTok != "" {
 			e.mu.Lock()

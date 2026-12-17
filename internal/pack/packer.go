@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"context"
 	"crypto/rand"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
@@ -436,6 +437,21 @@ func (p *Packer) waitInFlight(ctx context.Context) error {
 		case <-time.After(25 * time.Millisecond):
 		}
 	}
+}
+
+func isAllZeroBytes(b []byte) bool {
+	i := 0
+	for ; i+8 <= len(b); i += 8 {
+		if binary.LittleEndian.Uint64(b[i:i+8]) != 0 {
+			return false
+		}
+	}
+	for ; i < len(b); i++ {
+		if b[i] != 0 {
+			return false
+		}
+	}
+	return true
 }
 
 func newPackID() string {
@@ -1055,6 +1071,12 @@ func (p *Packer) processLargeBatch(ctx context.Context, files []meta.DirtyFile) 
 			n, rerr := io.ReadFull(f, buf)
 			if n > 0 {
 				chunk := buf[:n]
+				// Native sparse-hole elision for large files in VFS mounts too:
+				// omit >= 64 KiB all-zero chunks from extents (0 bytes encrypted/uploaded; VFS zero-fills on read).
+				if n >= 64*1024 && isAllZeroBytes(chunk) {
+					fileOff += int64(n)
+					continue
+				}
 				h := crypto.HashBytes(chunk)
 				hHex := crypto.HashHex(h)
 

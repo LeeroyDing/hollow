@@ -170,10 +170,12 @@ func (s *Server) Unmount() error {
 }
 
 type openHandle struct {
-	ino      int64
-	writable bool
-	wh       *vfs.WriteHandle
-	rh       *vfs.ReadHandle
+	mu        sync.Mutex
+	ino       int64
+	writable  bool
+	lazyWrite bool // opened O_RDWR on clean/cloud file without O_TRUNC: materialize only on first Write/Truncate
+	wh        *vfs.WriteHandle
+	rh        *vfs.ReadHandle
 }
 
 type cgoFS struct {
@@ -415,11 +417,26 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 	if n.Kind == meta.KindDir {
 		return -fuse.EISDIR, ^uint64(0)
 	}
-	writable := (flags & (fuse.O_WRONLY | fuse.O_RDWR | fuse.O_APPEND | fuse.O_TRUNC)) != 0
-	if flags&fuse.O_TRUNC != 0 {
+	isTrunc := (flags & fuse.O_TRUNC) != 0
+	isWriteOnly := (flags & fuse.O_WRONLY) != 0
+	isReadWrite := (flags & (fuse.O_RDWR | fuse.O_APPEND)) != 0
+	writable := isTrunc || isWriteOnly || isReadWrite
+	if isTrunc {
 		if err := f.hfs.Truncate(context.Background(), n.Ino, 0); err != nil {
 			return cgoErr(err), ^uint64(0)
 		}
+	}
+	// Lazy Copy-on-Write for O_RDWR opens on cloud/clean files (without O_TRUNC/O_WRONLY):
+	// Many tools (sqlite3, duckdb, editors, mmap, media players) open files O_RDWR even for
+	// read-only queries. Opening a ReadHandle first downloads 0 bytes on open() and serves
+	// 64 KiB framed cloud Range GETs, upgrading atomically to OpenWrite only on the first Write/Truncate!
+	if writable && !isTrunc && !isWriteOnly && (n.State == meta.StateCloudOnly || n.State == meta.StateCachedClean) {
+		f.hfs.RecordOpenAccess(n.Ino)
+		rh, err := f.hfs.OpenRead(n.Ino)
+		if err != nil {
+			return cgoErr(err), ^uint64(0)
+		}
+		return 0, f.allocHandle(&openHandle{ino: n.Ino, writable: true, lazyWrite: true, rh: rh})
 	}
 	if !writable {
 		f.hfs.RecordOpenAccess(n.Ino)
@@ -439,6 +456,28 @@ func (f *cgoFS) Open(p string, flags int) (int, uint64) {
 		oh.rh = rh
 	}
 	return 0, f.allocHandle(oh)
+}
+
+func (f *cgoFS) ensureWriteHandle(h *openHandle) (*vfs.WriteHandle, error) {
+	h.mu.Lock()
+	defer h.mu.Unlock()
+	if h.wh != nil {
+		return h.wh, nil
+	}
+	if !h.lazyWrite {
+		return nil, nil
+	}
+	wh, err := f.hfs.OpenWrite(context.Background(), h.ino)
+	if err != nil {
+		return nil, err
+	}
+	if h.rh != nil {
+		_ = h.rh.Close()
+		h.rh = nil
+	}
+	h.wh = wh
+	h.lazyWrite = false
+	return wh, nil
 }
 
 func (f *cgoFS) Create(p string, flags int, mode uint32) (int, uint64) {
@@ -465,21 +504,24 @@ func (f *cgoFS) Create(p string, flags int, mode uint32) (int, uint64) {
 
 func (f *cgoFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 	if h := f.getHandle(fh); h != nil {
-		if h.wh != nil {
-			n, err := h.wh.ReadAt(buff, ofst)
+		h.mu.Lock()
+		wh, rh, ino := h.wh, h.rh, h.ino
+		h.mu.Unlock()
+		if wh != nil {
+			n, err := wh.ReadAt(buff, ofst)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return cgoErr(err)
 			}
 			return n
 		}
-		if h.rh != nil {
-			n, err := h.rh.ReadAt(context.Background(), buff, ofst)
+		if rh != nil {
+			n, err := rh.ReadAt(context.Background(), buff, ofst)
 			if err != nil && !errors.Is(err, io.EOF) {
 				return cgoErr(err)
 			}
 			return n
 		}
-		n, err := f.hfs.ReadAt(context.Background(), h.ino, buff, ofst)
+		n, err := f.hfs.ReadAt(context.Background(), ino, buff, ofst)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return cgoErr(err)
 		}
@@ -497,12 +539,18 @@ func (f *cgoFS) Read(p string, buff []byte, ofst int64, fh uint64) int {
 }
 
 func (f *cgoFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
-	if h := f.getHandle(fh); h != nil && h.wh != nil {
-		n, err := h.wh.WriteAt(buff, ofst)
+	if h := f.getHandle(fh); h != nil {
+		wh, err := f.ensureWriteHandle(h)
 		if err != nil {
 			return cgoErr(err)
 		}
-		return n
+		if wh != nil {
+			n, err := wh.WriteAt(buff, ofst)
+			if err != nil {
+				return cgoErr(err)
+			}
+			return n
+		}
 	}
 	node, err := f.hfs.LookupPath(p)
 	if err != nil {
@@ -516,8 +564,14 @@ func (f *cgoFS) Write(p string, buff []byte, ofst int64, fh uint64) int {
 }
 
 func (f *cgoFS) Truncate(p string, size int64, fh uint64) int {
-	if h := f.getHandle(fh); h != nil && h.wh != nil {
-		return cgoErr(h.wh.Truncate(size))
+	if h := f.getHandle(fh); h != nil {
+		wh, err := f.ensureWriteHandle(h)
+		if err != nil {
+			return cgoErr(err)
+		}
+		if wh != nil {
+			return cgoErr(wh.Truncate(size))
+		}
 	}
 	node, err := f.hfs.LookupPath(p)
 	if err != nil {
@@ -527,8 +581,13 @@ func (f *cgoFS) Truncate(p string, size int64, fh uint64) int {
 }
 
 func (f *cgoFS) Flush(p string, fh uint64) int {
-	if h := f.getHandle(fh); h != nil && h.wh != nil {
-		return cgoErr(h.wh.Flush())
+	if h := f.getHandle(fh); h != nil {
+		h.mu.Lock()
+		wh := h.wh
+		h.mu.Unlock()
+		if wh != nil {
+			return cgoErr(wh.Flush())
+		}
 	}
 	return 0
 }
@@ -539,11 +598,15 @@ func (f *cgoFS) Fsync(p string, datasync bool, fh uint64) int {
 
 func (f *cgoFS) Release(p string, fh uint64) int {
 	if h := f.delHandle(fh); h != nil {
-		if h.wh != nil {
-			return cgoErr(h.wh.Close())
+		h.mu.Lock()
+		wh, rh := h.wh, h.rh
+		h.wh, h.rh = nil, nil
+		h.mu.Unlock()
+		if wh != nil {
+			return cgoErr(wh.Close())
 		}
-		if h.rh != nil {
-			return cgoErr(h.rh.Close())
+		if rh != nil {
+			return cgoErr(rh.Close())
 		}
 	}
 	return 0

@@ -451,14 +451,18 @@ func (rh *ReadHandle) ReadAt(ctx context.Context, dest []byte, off int64) (int, 
 		}
 		return stg.ReadAt(dest, off)
 	}
-	if len(exts) == 0 {
-		return 0, io.EOF
-	}
 	if off >= sz {
 		return 0, io.EOF
 	}
 	if off+int64(len(dest)) > sz {
 		dest = dest[:sz-off]
+	}
+	if len(exts) == 0 {
+		if len(dest) > 0 {
+			clear(dest)
+			return len(dest), nil
+		}
+		return 0, io.EOF
 	}
 	return rh.fs.readExtents(ctx, rh.ino, 0, isSnapIno(rh.ino), exts, dest, off)
 }

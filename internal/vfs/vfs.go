@@ -114,6 +114,7 @@ type seqState struct {
 	winStart  int64
 	winEnd    int64
 	seqBytes  int64
+	readCount int
 	inSeq     bool
 	updatedAt time.Time
 }
@@ -1143,15 +1144,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		// MP4 moov atoms, EXIF thumbnails, PDF xrefs, and ZIP central directories -> high-priority metadata frames!
 		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
 
-		// Treat large (>= 512 KiB) non-Head/Tail kernel cluster reads near the start of a file
-		// (e.g. macOS FSKit readahead right after an OS page-cache hit on the first MiB) as sequential
-		// immediately, without misclassifying random seeks deeper in the file as sequential streams.
-		seqLike := isSequential || (len(exts) > 1 && !isHeadTail && want >= 512*1024 && curFileOff <= 2*1024*1024)
-		if seqLike && len(exts) > 1 {
+		if isSequential && len(exts) > 1 {
 			f.scheduleSequentialPrefetch(exts, idx+1)
 		}
 
-		n, err := f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+		n, err := f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
@@ -1168,11 +1165,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 					ex = exts[idx]
 					offInBlob = curFileOff - ex.FileOffset
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
-					n, err = f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+					n, err = f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
 				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+				n, err = f.readFromBlob(ctx, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
 			}
 		}
 		if err != nil {
@@ -1199,12 +1196,12 @@ func (f *FS) recordSeqAccess(ino, off, length int64) bool {
 
 	st, ok := f.seqTrack[ino]
 	if !ok || now.Sub(st.updatedAt) > 30*time.Second {
-		f.seqTrack[ino] = &seqState{winStart: off, winEnd: off + length, seqBytes: length, inSeq: false, updatedAt: now}
+		f.seqTrack[ino] = &seqState{winStart: off, winEnd: off + length, seqBytes: length, readCount: 1, inSeq: false, updatedAt: now}
 		return false
 	}
 	end := off + length
-	// Tolerate out-of-order concurrent FUSE kernel readahead reads within [-256 KiB, +512 KiB]
-	// of the active forward window, while resetting immediately on true random seeks (> 2 MiB jump).
+	// Tolerate out-of-order concurrent FUSE kernel readahead reads within [-2 MiB, +8 MiB]
+	// of the active forward window once streaming, while resetting immediately on true random seeks.
 	if st.inSeq {
 		if off >= st.winEnd-2*1024*1024 && off <= st.winEnd+8*1024*1024 {
 			if end > st.winEnd {
@@ -1214,25 +1211,25 @@ func (f *FS) recordSeqAccess(ino, off, length int64) bool {
 			return true
 		}
 		// True random jump away from sequential stream.
-		f.seqTrack[ino] = &seqState{winStart: off, winEnd: end, seqBytes: length, inSeq: false, updatedAt: now}
+		f.seqTrack[ino] = &seqState{winStart: off, winEnd: end, seqBytes: length, readCount: 1, inSeq: false, updatedAt: now}
 		return false
 	}
 
-	if off >= st.winStart-128*1024 && off <= st.winEnd+512*1024 {
-		if off < st.winStart {
-			st.winStart = off
-		}
-		if end > st.winEnd {
-			st.winEnd = end
-		}
+	// Require strictly forward progression (disallow backward tail reads such as ZIP EOCD -> Central Dir
+	// or scattered SQLite B-tree seeks) and at least 3 forward reads spanning >= 512 KiB before
+	// engaging whole-pack sequential prefetch. This engages immediately on real sequential streams
+	// (3 x 256 KiB = 768 KiB) while preventing false 16-64 MiB prefetches on remote SQLite/ZIP/Parquet queries.
+	if off >= st.winStart && off <= st.winEnd+512*1024 && end > st.winEnd {
+		st.winEnd = end
 		st.seqBytes += length
+		st.readCount++
 		st.updatedAt = now
-		if st.seqBytes >= 384*1024 && (st.winEnd-st.winStart) >= 256*1024 {
+		if st.readCount >= 3 && st.seqBytes >= 512*1024 && (st.winEnd-st.winStart) >= 512*1024 {
 			st.inSeq = true
 		}
 		return st.inSeq
 	}
-	f.seqTrack[ino] = &seqState{winStart: off, winEnd: end, seqBytes: length, inSeq: false, updatedAt: now}
+	f.seqTrack[ino] = &seqState{winStart: off, winEnd: end, seqBytes: length, readCount: 1, inSeq: false, updatedAt: now}
 	return false
 }
 

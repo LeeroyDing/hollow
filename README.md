@@ -7,11 +7,12 @@ All devices share **one encrypted vault** with global BLAKE3 deduplication acros
 ## Key Features
 
 - **Always-on E2EE**: XChaCha20-Poly1305 AEAD encrypts all data packs, paths, journals, and snapshots locally.
-- **High-RTT pack engine**: Directory-grouped `16–64 MiB` `.hpk` packs eliminate per-file API storms; 64 KiB seekable frames keep random reads small.
+- **High-RTT pack engine**: Directory-grouped `16–64 MiB` `.hpk` packs eliminate per-file API storms; 64 KiB seekable frames and lazy COW `O_RDWR` keep remote random reads tiny.
 - **Local-speed metadata & writes**: SQLite WAL + local staging keep `ls`, `stat`, `rename`, and writes at local disk speed.
 - **Zero-copy offload**: Atomically moves folders into staging on the same volume, leaves a symlink/NTFS Junction behind, and frees space pack-by-pack.
+- **Production server backups**: Automatic live SQLite online backup (`sqlite3_backup` + WAL folding), native sparse files + FastCDC (64–256 KiB), Merkle-sharded snapshots, and `--pre-hook`/`--post-hook`.
 - **Serverless CRDT sync**: Per-device encrypted journals with cycle-free moves, conflict copies, and multi-device safe GC.
-- **Cloud-tuned cache & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache with `--min-free-mb` safety floors, zero-bandwidth dead-pack GC, and zero-decrypt compaction.
+- **Adaptive locality & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache, per-directory prefetch locality detection, zero-bandwidth dead-pack GC, and `--auto-compact-tiny`.
 
 ## Install
 
@@ -47,7 +48,7 @@ hollow init --master-key <64-hex-key> --backend gdrive --vault-folder hollow-vau
 ### Cloud Mode (Virtual Drive & Offload)
 
 ```bash
-hollow mount --sync --device-id macbook --compression fast ~/HollowMnt          # macOS / Linux (use H: on Windows)
+hollow mount --sync --device-id macbook --compression fast --auto-compact-tiny ~/HollowMnt  # macOS / Linux (use H: on Windows)
 hollow cloud offload ~/Projects/old-project                                     # zero-copy offload (--policy drop-caches --dry-run)
 hollow cloud list --json && hollow cloud jobs --json
 hollow cloud pin /offloads/old-project && hollow cloud evict /offloads/old-project
@@ -72,6 +73,7 @@ hollow sync devices --json
 
 ```bash
 hollow backup add ~/Photos /backups/photos --policy mirror --snapshot=true      # or --policy append-only
+hollow backup add /srv/app /backups/app --pre-hook "./freeze.sh" --post-hook "./thaw.sh"  # live SQLite online backup is on by default
 hollow backup run                                                               # or --watch --interval 5m
 hollow backup snapshots --json
 hollow backup restore <snapshot-id> ./restored-photos
@@ -102,6 +104,21 @@ hollow gc --min-live 0.60 --min-pack-mb 4                                       
 | Always-on E2EE + dedup | Yes | E2EE only (`crypt`) | Optional | TLS only | Yes |
 | External metadata server | None | None | Redis / SQL / TiKV | None | None |
 | Zero-copy folder offload | Yes | No | No | No | No |
+| Live SQLite online backup | Auto (`sqlite3_backup`) | No (corrupt risk) | No | No | Manual scripts |
+| Sparse disk images + CDC | Yes (sparse restore) | No (dense) | Fixed 4 MiB | Blocks only | CDC (dense restore) |
+
+### Workloads That Usually Break Cloud Drives
+
+Measured offline against the same **800 ms RTT, 25 req/s, 100 Mbps** harsh-cloud emulator (E2EE on macOS FSKit):
+
+| Workload | How Hollow Handles It | **Hollow** | **rclone + crypt** |
+|---|---|---:|---:|
+| Direct `sqlite3` `SELECT` on a 64 MiB cloud DB | Lazy COW on `O_RDWR` + 64 KiB seekable frames (0 B fetched on `open()`) | **1.3 MiB** (6 GETs) | 32.1 MiB (25 GETs) |
+| Extract 1 file from a 64 MiB cloud ZIP | Tail EOCD + entry fetched in 64 KiB frames without false prefetch | **1.67 s / 1.1 MiB** (3 GETs) | 5.51 s / 28.9 MiB (14 GETs) |
+| 128 MiB sparse disk image (4 MiB data) initial backup | `SEEK_DATA`/`SEEK_HOLE` + zero-block elision + sparse restore (`FSCTL_SET_SPARSE` on NTFS) | **4.0 MiB** uploaded | 128.0 MiB uploaded |
+| 128 MiB sparse image + 8×4 KiB random writes | Normalized FastCDC (64–256 KiB) delta upload | **12.2 s / 1.2 MiB** | 14.7 s / 128.0 MiB |
+| Live 32 MiB WAL SQLite DB + 20 KiB WAL append | Online `sqlite3_backup` folds WAL atomically (`integrity_check = ok`), skips `-wal`/`-shm` | **548 KiB** uploaded | 35.3 MiB (unsafe raw copy) |
+| Flat 1M-file random-hash blob store | Per-directory locality suppresses pack prefetch on random dirs (thumbnails stay 2 GETs) + Merkle V2 snapshots | 1 shard / 0-GET `list` | Pack/API storm |
 
 ### Deterministic Harsh-Cloud Benchmark
 

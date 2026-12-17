@@ -7,6 +7,7 @@ import (
 	"errors"
 	"io"
 	"os"
+	"sync"
 	"syscall"
 	"time"
 
@@ -176,14 +177,25 @@ func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
 }
 
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
-	writable := (flags & (syscall.O_WRONLY | syscall.O_RDWR | syscall.O_APPEND | syscall.O_TRUNC)) != 0
-	if !writable {
-		n.hfs.RecordOpenAccess(n.ino)
-	}
-	if flags&syscall.O_TRUNC != 0 {
+	isTrunc := (flags & syscall.O_TRUNC) != 0
+	isWriteOnly := (flags & syscall.O_WRONLY) != 0
+	isReadWrite := (flags & (syscall.O_RDWR | syscall.O_APPEND)) != 0
+	writable := isTrunc || isWriteOnly || isReadWrite
+	if isTrunc {
 		if err := n.hfs.Truncate(ctx, n.ino, 0); err != nil {
 			return nil, 0, toErrno(err)
 		}
+	}
+	// Lazy Copy-on-Write for O_RDWR on clean/cloud files (without O_TRUNC/O_WRONLY):
+	// avoid full-file materialization on read-only queries (e.g. sqlite3, duckdb, mmap).
+	if writable && !isTrunc && !isWriteOnly {
+		if cur, err := n.hfs.GetAttr(n.ino); err == nil && (cur.State == meta.StateCloudOnly || cur.State == meta.StateCachedClean) {
+			n.hfs.RecordOpenAccess(n.ino)
+			return &fileHandle{hfs: n.hfs, ino: n.ino, writable: true, lazyWrite: true}, fuse.FOPEN_KEEP_CACHE, 0
+		}
+	}
+	if !writable {
+		n.hfs.RecordOpenAccess(n.ino)
 	}
 	fh := &fileHandle{hfs: n.hfs, ino: n.ino, writable: writable}
 	if writable {
@@ -261,8 +273,16 @@ func (n *node) Readlink(ctx context.Context) ([]byte, syscall.Errno) {
 
 func (n *node) Setattr(ctx context.Context, f fs.FileHandle, in *fuse.SetAttrIn, out *fuse.AttrOut) syscall.Errno {
 	if sz, ok := in.GetSize(); ok {
-		if fh, isFH := f.(*fileHandle); isFH && fh != nil && fh.wh != nil {
-			if err := fh.wh.Truncate(int64(sz)); err != nil {
+		if fh, isFH := f.(*fileHandle); isFH && fh != nil {
+			wh, err := fh.ensureWrite(ctx)
+			if err != nil {
+				return toErrno(err)
+			}
+			if wh != nil {
+				if err := wh.Truncate(int64(sz)); err != nil {
+					return toErrno(err)
+				}
+			} else if err := n.hfs.Truncate(ctx, n.ino, int64(sz)); err != nil {
 				return toErrno(err)
 			}
 		} else if err := n.hfs.Truncate(ctx, n.ino, int64(sz)); err != nil {
@@ -307,10 +327,30 @@ func (n *node) Statfs(ctx context.Context, out *fuse.StatfsOut) syscall.Errno {
 }
 
 type fileHandle struct {
-	hfs      *vfs.FS
-	ino      int64
-	writable bool
-	wh       *vfs.WriteHandle
+	mu        sync.Mutex
+	hfs       *vfs.FS
+	ino       int64
+	writable  bool
+	lazyWrite bool
+	wh        *vfs.WriteHandle
+}
+
+func (fh *fileHandle) ensureWrite(ctx context.Context) (*vfs.WriteHandle, error) {
+	fh.mu.Lock()
+	defer fh.mu.Unlock()
+	if fh.wh != nil {
+		return fh.wh, nil
+	}
+	if !fh.lazyWrite {
+		return nil, nil
+	}
+	wh, err := fh.hfs.OpenWrite(ctx, fh.ino)
+	if err != nil {
+		return nil, err
+	}
+	fh.wh = wh
+	fh.lazyWrite = false
+	return wh, nil
 }
 
 var (
@@ -321,8 +361,11 @@ var (
 )
 
 func (fh *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.ReadResult, syscall.Errno) {
-	if fh.wh != nil {
-		n, err := fh.wh.ReadAt(dest, off)
+	fh.mu.Lock()
+	wh := fh.wh
+	fh.mu.Unlock()
+	if wh != nil {
+		n, err := wh.ReadAt(dest, off)
 		if err != nil && !errors.Is(err, io.EOF) {
 			return nil, toErrno(err)
 		}
@@ -336,8 +379,12 @@ func (fh *fileHandle) Read(ctx context.Context, dest []byte, off int64) (fuse.Re
 }
 
 func (fh *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32, syscall.Errno) {
-	if fh.wh != nil {
-		n, err := fh.wh.WriteAt(data, off)
+	wh, err := fh.ensureWrite(ctx)
+	if err != nil {
+		return 0, toErrno(err)
+	}
+	if wh != nil {
+		n, err := wh.WriteAt(data, off)
 		if err != nil {
 			return uint32(n), toErrno(err)
 		}
@@ -353,17 +400,22 @@ func (fh *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32
 func DriverName() string { return "fuse3" }
 
 func (fh *fileHandle) Flush(ctx context.Context) syscall.Errno {
-	if fh.wh != nil {
-		return toErrno(fh.wh.Flush())
+	fh.mu.Lock()
+	wh := fh.wh
+	fh.mu.Unlock()
+	if wh != nil {
+		return toErrno(wh.Flush())
 	}
 	return 0
 }
 
 func (fh *fileHandle) Release(ctx context.Context) syscall.Errno {
-	if fh.wh != nil {
-		err := fh.wh.Close()
-		fh.wh = nil
-		return toErrno(err)
+	fh.mu.Lock()
+	wh := fh.wh
+	fh.wh = nil
+	fh.mu.Unlock()
+	if wh != nil {
+		return toErrno(wh.Close())
 	}
 	return 0
 }

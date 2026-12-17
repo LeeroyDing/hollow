@@ -142,8 +142,26 @@ func isSQLiteNotADB(err error) bool {
 // Unlike VACUUM INTO, sqlite3_backup preserves exact B-tree page offsets so unchanged 64-256 KiB
 // FastCDC chunks deduplicate cleanly across backups while folding all committed WAL frames into
 // a single self-contained database file.
-func sqliteOnlineBackup(ctx context.Context, srcPath string) (string, error) {
-	tmpFile, err := os.CreateTemp("", "hollow-sqlite-snap-*.db")
+// cleanStaleSQLiteTemps removes any orphaned temporary SQLite backup files left behind by a prior crash.
+func cleanStaleSQLiteTemps(tmpDir string) {
+	entries, err := os.ReadDir(tmpDir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), "hollow-sqlite-snap-") {
+			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
+		}
+	}
+}
+
+func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (string, error) {
+	if tmpDir != "" {
+		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
+			return "", fmt.Errorf("create sqlite temp dir: %w", err)
+		}
+	}
+	tmpFile, err := os.CreateTemp(tmpDir, "hollow-sqlite-snap-*.db")
 	if err != nil {
 		return "", fmt.Errorf("create temp sqlite snapshot: %w", err)
 	}

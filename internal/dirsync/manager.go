@@ -54,6 +54,7 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 	if err := os.MkdirAll(dirsyncRoot, 0o700); err != nil {
 		return nil, err
 	}
+	cleanStaleSQLiteTemps(filepath.Join(dirsyncRoot, "tmp"))
 
 	var plock *procLock
 	if !cfg.DisableLock {
@@ -119,7 +120,7 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		ProjOptions:     projOpts,
 	}, syncStore)
 
-	if raw, err := sdb.LoadKV(kvEngineState); err == nil && len(raw) > 0 {
+	if raw, err := sdb.LoadEngineState(); err == nil && len(raw) > 0 {
 		if uerr := eng.UnmarshalSnapshot(raw); uerr != nil {
 			_ = sdb.Close()
 			if plock != nil {
@@ -398,13 +399,23 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 		}
 	}
 
+	allBackup := len(selected) > 0
+	for _, fc := range selected {
+		if fc.Mode != ModeBackup {
+			allBackup = false
+			break
+		}
+	}
+
 	totalPulled := 0
+	didPrePull := false
 	if needPrePull && !opts.SkipCloudPull {
 		n, perr := m.eng.Pull(ctx)
 		if perr != nil {
 			return nil, false, fmt.Errorf("pre-scan cloud pull: %w", perr)
 		}
 		totalPulled += n
+		didPrePull = true
 	}
 
 	preProj := m.eng.Project()
@@ -479,7 +490,8 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 	}
 
 	// 2. Cloud Pull & Push (with Pre-Push Audit blob repack callback) + Heartbeat.
-	if !opts.SkipCloudPull {
+	// Skip redundant second Pull on backup-only passes that just pulled before scanning.
+	if !opts.SkipCloudPull && !(didPrePull && allBackup) {
 		n, perr := m.eng.Pull(ctx)
 		if perr != nil {
 			return nil, false, fmt.Errorf("cloud pull: %w", perr)
@@ -538,9 +550,24 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 	}
 
 	// 5. Atomically persist updated baselines + engine snapshot in one SQLite transaction.
-	engSnap, err := m.eng.MarshalSnapshot()
-	if err != nil {
-		return nil, false, fmt.Errorf("marshal sync engine snapshot: %w", err)
+	// Skip expensive re-marshaling on completely idle passes where nothing changed locally or remotely.
+	engDirty := totalPulled > 0 || pushed > 0 || !opts.SkipCloudPull
+	if !engDirty {
+		for _, r := range folderReports {
+			if r.LocalCreated+r.LocalModified+r.LocalDeleted+r.LocalMoved+r.LocalResolved+
+				r.RemoteApplied+r.RemoteDeleted+r.RemoteMoved > 0 || r.SnapshotID != "" {
+				engDirty = true
+				break
+			}
+		}
+	}
+	var engSnap []byte
+	if engDirty {
+		var merr error
+		engSnap, merr = m.eng.MarshalSnapshot()
+		if merr != nil {
+			return nil, false, fmt.Errorf("marshal sync engine snapshot: %w", merr)
+		}
 	}
 	if err := m.state.CommitState(prevBaselines, nextBaselines, engSnap, extraKV); err != nil {
 		return nil, false, fmt.Errorf("commit dirsync state: %w", err)

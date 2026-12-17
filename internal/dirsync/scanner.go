@@ -1283,7 +1283,11 @@ func scanBackupOneWay(
 			var sz, mt int64
 			var serr error
 			if isSQLite {
-				snapPath, berr := sqliteOnlineBackup(ctx, de.AbsPath)
+				sqliteTmpDir := ""
+				if cfg.DataDir != "" {
+					sqliteTmpDir = filepath.Join(cfg.DataDir, "dirsync", "tmp")
+				}
+				snapPath, berr := sqliteOnlineBackup(ctx, de.AbsPath, sqliteTmpDir)
 				if berr == nil {
 					exts, ch, sz, _, serr = batcher.stageFileInternal(ctx, snapPath, rel, false)
 					cleanupSQLiteTemp(snapPath)

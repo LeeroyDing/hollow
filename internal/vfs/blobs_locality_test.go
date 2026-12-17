@@ -420,3 +420,118 @@ func TestVFS_SparseFileReadHoles(t *testing.T) {
 		t.Fatalf("all-zero sparse read mismatch: n=%d err=%v", rn, err)
 	}
 }
+
+// Regression test verifying remote ZIP (tail EOCD -> backward CD -> mid entry) and remote SQLite
+// (header -> index -> leaf) random access NEVER false-trigger multi-MiB sequential pack prefetch.
+func TestVFS_RemoteSQLiteAndZipNoFalseSequentialPrefetch(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 * 1024 * 1024
+	pcfg.TargetPackSize = 8 * 1024 * 1024 // 2 x 8 MiB packs for a 16 MiB file
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	const fileSize = 16 * 1024 * 1024
+	raw, _ := crypto.RandomBytes(fileSize)
+	n, err := fs.CreateFile(1, "archive.zip", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, raw, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. ZIP pattern: tail 512 KiB -> backward 512 KiB (Central Dir) -> middle 64 KiB entry.
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	whole0 := fs.Metrics.WholePackFetches.Load()
+	bytes0 := backend.Stats().GetBytes.Load()
+	for _, r := range []struct{ off, sz int64 }{
+		{fileSize - 512*1024, 512 * 1024},
+		{fileSize - 1024*1024, 512 * 1024},
+		{8 * 1024 * 1024, 64 * 1024},
+	} {
+		buf := make([]byte, r.sz)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, r.off); err != nil || !bytes.Equal(buf, raw[r.off:r.off+r.sz]) {
+			t.Fatalf("zip read at %d failed: %v", r.off, err)
+		}
+	}
+	fs.WaitPrefetch()
+	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp != 0 {
+		t.Fatalf("ZIP random access false-triggered %d whole-pack sequential prefetches!", wp)
+	}
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 1600*1024 {
+		t.Fatalf("ZIP random access downloaded %.2f MiB (expected <= 1.5 MiB)", float64(dl)/(1<<20))
+	}
+
+	// 2. SQLite pattern: header 512 KiB -> B-tree index at 10 MiB (64 KiB) -> leaf at 5 MiB (64 KiB).
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	whole0 = fs.Metrics.WholePackFetches.Load()
+	bytes0 = backend.Stats().GetBytes.Load()
+	for _, r := range []struct{ off, sz int64 }{
+		{0, 512 * 1024},
+		{10 * 1024 * 1024, 64 * 1024},
+		{5 * 1024 * 1024, 64 * 1024},
+	} {
+		buf := make([]byte, r.sz)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, r.off); err != nil || !bytes.Equal(buf, raw[r.off:r.off+r.sz]) {
+			t.Fatalf("sqlite read at %d failed: %v", r.off, err)
+		}
+	}
+	fs.WaitPrefetch()
+	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp != 0 {
+		t.Fatalf("SQLite random access false-triggered %d whole-pack sequential prefetches!", wp)
+	}
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 1024*1024 {
+		t.Fatalf("SQLite random access downloaded %.2f MiB (expected <= 1 MiB)", float64(dl)/(1<<20))
+	}
+}
+
+// Regression test verifying VFS Packer omits >= 64 KiB all-zero chunks on sparse large files
+// and reads them back bit-exact after cache eviction.
+func TestVFS_PackerSparseLargeFileZeroHoleElision(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 * 1024 * 1024
+	pcfg.TargetPackSize = 16 * 1024 * 1024
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	// 16 MiB file with 12 MiB of zeros and only 4 MiB of real random data at [4 MiB..8 MiB).
+	raw := make([]byte, 16*1024*1024)
+	payload, _ := crypto.RandomBytes(4 * 1024 * 1024)
+	copy(raw[4*1024*1024:8*1024*1024], payload)
+
+	n, err := fs.CreateFile(1, "vm_sparse.raw", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, raw, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+
+	puts0 := backend.Stats().PutBytes.Load()
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	uploaded := backend.Stats().PutBytes.Load() - puts0
+	t.Logf("VFS Packer 16 MiB sparse file (4 MiB data) uploaded: %.2f MiB", float64(uploaded)/(1<<20))
+	if uploaded > 5*1024*1024 {
+		t.Fatalf("VFS Packer failed to elide 12 MiB of zero holes: uploaded %.2f MiB", float64(uploaded)/(1<<20))
+	}
+
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	got := make([]byte, len(raw))
+	if rn, err := fs.ReadAt(ctx, n.Ino, got, 0); err != nil || rn != len(raw) || !bytes.Equal(got, raw) {
+		t.Fatalf("sparse VFS readback mismatch: rn=%d err=%v", rn, err)
+	}
+}

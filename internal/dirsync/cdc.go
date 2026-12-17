@@ -19,9 +19,10 @@ const (
 	cdcAvgChunk = 128 * 1024
 	cdcMaxChunk = 256 * 1024
 
-	// Normalized FastCDC Gear masks for 128 KiB target average (Xia et al., USENIX ATC '16).
-	cdcMaskS uint64 = 0x0000d90303530000 // 18 bits set (harder cut before avg)
-	cdcMaskL uint64 = 0x0000d90003530000 // 16 bits set (easier cut after avg)
+	// Normalized FastCDC Gear masks for ~128 KiB true average (min=64K, normal=128K, max=256K):
+	// 17-bit maskS before normal (1/131072), 15-bit maskL after normal (1/32768) -> ~134 KiB mean.
+	cdcMaskS uint64 = 0x0000d93353550000 // exact popcount = 17
+	cdcMaskL uint64 = 0x0000d93353030000 // exact popcount = 15
 )
 
 var gearTable [256]uint64
@@ -191,6 +192,15 @@ func streamFileChunks(
 			}
 			if buffered == 0 {
 				break
+			}
+
+			// Fast dense-zero skip: bypass Gear hashing completely on zero-filled regions
+			// (e.g. APFS/NTFS zero extents or freshly zeroed disk-image blocks).
+			if buffered >= maxSz && isAllZero(buf[:maxSz]) {
+				copy(buf, buf[maxSz:buffered])
+				buffered -= maxSz
+				bufOff += int64(maxSz)
+				continue
 			}
 
 			var cut int
