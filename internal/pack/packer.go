@@ -467,7 +467,10 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 
 	// Query small (<= ChunkSize) and large (> ChunkSize) dirty queues SEPARATELY so thousands of
 	// large files can never starve small-file batching into 1-blob tiny packs!
-	const smallQueryLimit = 4000
+	// Also cap blobs per small pack (maxFilesPerSmallPack) so thousands of tiny/0-byte files whose
+	// combined size is < TargetPackSize never deadlock when len(smallCandidates) == smallQueryLimit.
+	const maxFilesPerSmallPack = 2000
+	smallQueryLimit := min(max(4000, slots*maxFilesPerSmallPack), 16000)
 	smallCandidates, err := p.meta.ListDirtySmallReady(minCloseCutoff, p.cfg.ChunkSize, smallQueryLimit)
 	if err != nil {
 		log.Printf("packer: list dirty small error: %v", err)
@@ -495,7 +498,7 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		}
 		curBatch = append(curBatch, df)
 		curBytes += df.Inode.Size
-		if curBytes >= p.cfg.TargetPackSize {
+		if curBytes >= p.cfg.TargetPackSize || len(curBatch) >= maxFilesPerSmallPack {
 			for _, x := range curBatch {
 				p.inFlight[x.Inode.Ino] = true
 			}
@@ -504,10 +507,11 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 			curBytes = 0
 		}
 	}
-	// Partial small-file tail (< TargetPackSize): two-tier quiescence.
-	// Only flush a partial tail when either FlushAll() was called OR the small-file queue itself
-	// is drained (< smallQueryLimit rows returned), preventing 1-blob tiny packs mid-offload!
-	if len(curBatch) > 0 && len(smallBatches) < slots && (ignoreQuiescence || len(smallCandidates) < smallQueryLimit) {
+	// Partial small-file tail (< TargetPackSize and < maxFilesPerSmallPack): two-tier quiescence.
+	// Flush a partial tail when FlushAll() was called, when the small-file queue itself is drained
+	// (< smallQueryLimit rows returned), OR as a zero-progress safeguard when no full packs could
+	// be formed and nothing else is currently uploading.
+	if len(curBatch) > 0 && len(smallBatches) < slots && (ignoreQuiescence || len(smallCandidates) < smallQueryLimit || (len(smallBatches) == 0 && p.activeUploads.Load() == 0)) {
 		tailQuiet := ignoreQuiescence
 		effectiveCutoff := quietCutoff
 		if curBytes < p.cfg.TinyBatchThreshold && tinyQuietCutoff < effectiveCutoff {

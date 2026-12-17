@@ -1549,3 +1549,69 @@ func TestWeird_SequentialPrefetchWholePackNoShatter(t *testing.T) {
 	}
 	t.Logf("[SEQ PREFETCH WHOLE-PACK PASS] 4 MiB (16 chunks / 4 packs) read sequentially in %d GETs", gets)
 }
+
+// Scenario 17 (Production regression from 317 GiB live offload of 105k files):
+// When > smallQueryLimit (4,000+) tiny files (e.g. Python .venv/.pyc) collectively sum to less
+// than TargetPackSize (32 MiB), the background packer MUST still drain them via maxFilesPerSmallPack
+// and never permanently stall waiting for a 32 MiB pack that 4,000 tiny files can never fill.
+func TestWeird_ManyTinyFilesUnderTargetPackSizeNoStarvation(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 * 1024 * 1024
+	pcfg.TargetPackSize = 32 * 1024 * 1024 // 32 MiB target (> total size of 4,500 tiny files!)
+	pcfg.Quiescence = 100 * time.Millisecond
+	pcfg.TinyQuiescence = 100 * time.Millisecond
+	pcfg.MaxUploads = 2
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	// Build an offload folder of 4,500 unique tiny files (~1 KiB each = ~4.4 MiB total, + 100 zero-byte files).
+	const totalFiles = 4500
+	srcDir := filepath.Join(t.TempDir(), "venv_pyc")
+	mntDir := filepath.Join(t.TempDir(), "mnt")
+	_ = os.MkdirAll(srcDir, 0o755)
+	_ = os.MkdirAll(mntDir, 0o755)
+	pad := bytes.Repeat([]byte("pyc"), 340) // 1,020 bytes
+	for i := 0; i < totalFiles; i++ {
+		p := filepath.Join(srcDir, fmt.Sprintf("m_%05d.pyc", i))
+		var data []byte
+		if i >= 100 {
+			data = append([]byte(fmt.Sprintf("%05d:", i)), pad...)
+		}
+		if err := os.WriteFile(p, data, 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	res, err := fs.OffloadLocalDirWithOptions(OffloadOptions{
+		SrcDir:           srcDir,
+		MountPoint:       mntDir,
+		Policy:           PolicyUpload,
+		EvictAfterUpload: true,
+	})
+	if err != nil || res.Files != totalFiles {
+		t.Fatalf("offload failed: res=%+v err=%v", res, err)
+	}
+
+	// Start background packer ONLY (do NOT call FlushAll!).
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	deadline := time.Now().Add(20 * time.Second)
+	for time.Now().Before(deadline) {
+		st, err := fs.Meta().Stats()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if st.DirtyFiles == 0 && fs.Packer().ActiveUploads() == 0 {
+			if st.PackCount < 2 || st.PackCount > 6 {
+				t.Fatalf("unexpected pack count %d for %d unique tiny files", st.PackCount, totalFiles)
+			}
+			t.Logf("[TINY-FILE NO-STARVATION PASS] %d unique tiny files (4.4 MiB < 32 MiB pack) auto-drained into %d packs!", totalFiles, st.PackCount)
+			return
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	st, _ := fs.Meta().Stats()
+	t.Fatalf("background packer stalled on tiny files: %d/%d dirty files still stuck!", st.DirtyFiles, totalFiles)
+}
