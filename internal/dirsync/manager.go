@@ -426,18 +426,50 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 			Mode:         fc.Mode,
 			BackupPolicy: fc.BackupPolicy,
 		}
+		if fc.PreHook != "" {
+			if herr := runFolderHook(ctx, fc, "pre", fc.PreHook, m.cfg.HookTimeout); herr != nil {
+				return nil, false, fmt.Errorf("folder %s: %w", fc.ID, herr)
+			}
+		}
+
+		var sqliteStamps map[string]string
+		var hadSQLiteStamps bool
+		if fc.Mode == ModeBackup && fc.UseSQLiteConsistent() {
+			sqliteStamps = make(map[string]string)
+			if rawSt, _ := m.state.LoadKV(kvSQLiteStampsPfx + fc.ID); len(rawSt) > 0 {
+				hadSQLiteStamps = true
+				_ = json.Unmarshal(rawSt, &sqliteStamps)
+			}
+		}
+
 		batcher := newPackBatcher(m.cfg, m.eng, m.backend, m.blobCache)
 		var serr error
 		if fc.Mode == ModeBackup {
-			serr = scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, nextBaselines[fc.ID], preProj, lastScans[fc.ID], opts, &rep)
+			serr = scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, nextBaselines[fc.ID], sqliteStamps, preProj, lastScans[fc.ID], opts, &rep)
 		} else {
 			serr = scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, nextBaselines[fc.ID], preProj, lastScans[fc.ID], opts, &rep)
+		}
+		var flushErr error
+		if serr == nil {
+			flushErr = batcher.Flush(ctx)
+		}
+		var postErr error
+		if fc.PostHook != "" {
+			postErr = runFolderHook(ctx, fc, "post", fc.PostHook, m.cfg.HookTimeout)
 		}
 		if serr != nil {
 			return nil, false, fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, serr)
 		}
-		if err := batcher.Flush(ctx); err != nil {
-			return nil, false, fmt.Errorf("flush packs for %s: %w", fc.ID, err)
+		if flushErr != nil {
+			return nil, false, fmt.Errorf("flush packs for %s: %w", fc.ID, flushErr)
+		}
+		if postErr != nil {
+			return nil, false, fmt.Errorf("folder %s: %w", fc.ID, postErr)
+		}
+		if len(sqliteStamps) > 0 || hadSQLiteStamps {
+			if rawSt, merr := json.Marshal(sqliteStamps); merr == nil {
+				extraKV[kvSQLiteStampsPfx+fc.ID] = rawSt
+			}
 		}
 		rep.UploadedPacks = batcher.uploadedPacks
 		rep.UploadedBytes = batcher.uploadedBytes
@@ -748,6 +780,14 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 			continue
 		}
 		rep.SkippedUnsafe++
+	}
+
+	if !dryRun {
+		grace := m.cfg.PackGrace
+		if grace <= 0 {
+			grace = 24 * time.Hour
+		}
+		_, _ = hsync.PruneUnreferencedBackupTrees(ctx, m.syncStore, m.cfg.MasterKey, grace)
 	}
 
 	if !dryRun && stateChanged {

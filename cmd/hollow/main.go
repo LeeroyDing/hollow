@@ -406,6 +406,8 @@ func runMount(args []string) error {
 	autoGC := fs.Duration("auto-gc", time.Hour, "Gear-1 automatic dead-pack GC interval (0 disables; 0 bandwidth, uses Trash)")
 	autoGCGrace := fs.Duration("auto-gc-grace", 24*time.Hour, "minimum pack age before automatic GC removes a 0%-live pack")
 	autoRepack := fs.Bool("auto-repack", false, "Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)")
+	autoCompactTiny := fs.Bool("auto-compact-tiny", false, "Gear-2 automatic zero-decrypt compaction of accumulated tiny (<4 MiB) packs during auto-gc")
+	autoCompactTinyMin := fs.Int("auto-compact-tiny-min-packs", 16, "minimum tiny packs before --auto-compact-tiny compacts them into full packs")
 	syncEnabled := fs.Bool("sync", false, "enable serverless multi-device CRDT sync (encrypted per-device journals)")
 	deviceID := fs.String("device-id", "", "optional explicit device ID for multi-device sync (auto-generated & persisted if empty)")
 	syncInterval := fs.Duration("sync-interval", 5*time.Second, "background sync pull/push interval when --sync is enabled (0 disables background loop)")
@@ -488,6 +490,8 @@ func runMount(args []string) error {
 	vcfg.AutoGCInterval = *autoGC
 	vcfg.AutoGCGrace = *autoGCGrace
 	vcfg.AutoRepack = *autoRepack
+	vcfg.AutoCompactTiny = *autoCompactTiny
+	vcfg.AutoCompactTinyMinPacks = *autoCompactTinyMin
 	vcfg.SyncEnabled = *syncEnabled
 	vcfg.DeviceID = *deviceID
 	vcfg.SyncInterval = *syncInterval

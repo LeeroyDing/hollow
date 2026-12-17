@@ -1069,6 +1069,7 @@ func scanBackupOneWay(
 	eng *hsync.Engine,
 	batcher *packBatcher,
 	baseline map[string]*BaselineEntry,
+	sqliteStamps map[string]string,
 	remoteProj *hsync.Projection,
 	lastScanNS int64,
 	opts SyncOptions,
@@ -1079,6 +1080,26 @@ func scanBackupOneWay(
 	if err != nil {
 		return err
 	}
+
+	// In ModeBackup with SQLiteConsistent enabled (default), detect live SQLite DBs by magic
+	// header and skip their transient -wal / -shm / -journal siblings because sqliteOnlineBackup
+	// folds all committed WAL frames atomically into the main database snapshot.
+	sqliteSet := make(map[string]bool)
+	if fc.UseSQLiteConsistent() {
+		for rel, de := range disk {
+			if de.Kind == meta.KindFile && isSQLiteFile(de.AbsPath, de.Size) {
+				sqliteSet[rel] = true
+			}
+		}
+		if len(sqliteSet) > 0 {
+			for rel := range disk {
+				if base, ok := sqliteSiblingBase(rel); ok && sqliteSet[base] {
+					delete(disk, rel)
+				}
+			}
+		}
+	}
+
 	nowNS := cfg.NowFn().UnixNano()
 	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
 	resolver := newDirResolver(eng, fc.RemotePrefix, remoteProj, baseline)
@@ -1151,7 +1172,8 @@ func scanBackupOneWay(
 		de := disk[rel]
 		b := baseline[rel]
 		re := remoteByRel[rel]
-		if opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
+		isSQLite := fc.UseSQLiteConsistent() && sqliteSet[rel]
+		if !isSQLite && opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
 			if b == nil || de.Size != b.Size || de.MtimeNS != b.MtimeNS {
 				rep.DeferredLocked = append(rep.DeferredLocked, rel)
 				continue
@@ -1213,7 +1235,21 @@ func scanBackupOneWay(
 			}
 
 		case meta.KindFile:
-			if b != nil && b.Kind == meta.KindFile && re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy &&
+			var sqliteCurStamp string
+			var sqliteMaxMT int64
+			if isSQLite {
+				sqliteCurStamp, sqliteMaxMT = sqliteSourceStamp(de.AbsPath, de.Size, de.MtimeNS)
+				if b != nil && b.Kind == meta.KindFile && re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy &&
+					sqliteStamps != nil && sqliteStamps[rel] == sqliteCurStamp && sqliteCurStamp != "" &&
+					!isRacyMtime(sqliteMaxMT, lastScanNS, nowNS) &&
+					re.ContentHash == b.ContentHash {
+					b.ObjID = re.ObjID
+					b.HeadRev = re.HeadOpID.String()
+					b.DevID = de.DevID
+					b.InoID = de.InoID
+					continue
+				}
+			} else if b != nil && b.Kind == meta.KindFile && re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy &&
 				de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) &&
 				re.ContentHash == b.ContentHash {
 				b.ObjID = re.ObjID
@@ -1235,14 +1271,40 @@ func scanBackupOneWay(
 						b = oldB.Clone()
 						b.RelPath = rel
 						baseline[rel] = b
-						if de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
+						if !isSQLite && de.Size == b.Size && de.MtimeNS == b.MtimeNS && !isRacyMtime(de.MtimeNS, lastScanNS, nowNS) {
 							continue
 						}
 					}
 				}
 			}
 
-			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
+			var exts []hsync.ExtentRef
+			var ch string
+			var sz, mt int64
+			var serr error
+			if isSQLite {
+				snapPath, berr := sqliteOnlineBackup(ctx, de.AbsPath)
+				if berr == nil {
+					exts, ch, sz, _, serr = batcher.stageFileInternal(ctx, snapPath, rel, false)
+					cleanupSQLiteTemp(snapPath)
+					mt = sqliteMaxMT
+					if serr == nil {
+						if sqliteStamps != nil {
+							sqliteStamps[rel] = sqliteCurStamp
+						}
+						rep.SQLiteSnapshots++
+					}
+				} else if isSQLiteNotADB(berr) {
+					exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
+				} else if isSQLiteBusyErr(berr) {
+					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					continue
+				} else {
+					return fmt.Errorf("sqlite online backup %s: %w", rel, berr)
+				}
+			} else {
+				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
+			}
 			if serr != nil {
 				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -1362,6 +1424,15 @@ func scanBackupOneWay(
 		for rel := range baseline {
 			if _, onDisk := disk[rel]; !onDisk {
 				delete(baseline, rel)
+			}
+		}
+	}
+
+	// Prune SQLite stamps for deleted/non-SQLite files so sync_kv stays compact.
+	if sqliteStamps != nil {
+		for k := range sqliteStamps {
+			if !sqliteSet[k] {
+				delete(sqliteStamps, k)
 			}
 		}
 	}

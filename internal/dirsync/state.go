@@ -13,10 +13,11 @@ import (
 )
 
 const (
-	kvDeviceID     = "device_id"
-	kvEngineState  = "sync_engine_state"
-	kvLastScanPfx  = "last_scan_ns:"
-	kvLastTreePfx  = "last_backup_tree:"
+	kvDeviceID        = "device_id"
+	kvEngineState     = "sync_engine_state"
+	kvLastScanPfx     = "last_scan_ns:"
+	kvLastTreePfx     = "last_backup_tree:"
+	kvSQLiteStampsPfx = "sqlite_stamps:"
 )
 
 type stateDB struct {

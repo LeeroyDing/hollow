@@ -119,18 +119,44 @@ type seqState struct {
 }
 
 type extCacheEntry struct {
-	size int64
-	exts []meta.ExtentWithBlob
+	parentIno int64
+	size      int64
+	exts      []meta.ExtentWithBlob
 }
 
+// dirLocalityState tracks whether whole-pack prefetching for small files in a given parent
+// directory actually yields useful neighbor hits (e.g. thumbnails, source trees) or wastes
+// bandwidth on unrelated random-hash blobs (e.g. content-addressed blob stores).
+type dirLocalityState struct {
+	completedPacks          int
+	prefetchedBlobs         int
+	usedBlobs               int
+	coldMissesSincePrefetch int
+	randomMode              bool
+	randomModeAt            time.Time
+	suppressed              int
+	lastMissPackID          string
+	samePackStreak          int
+}
+
+const (
+	maxTrackedPrefetchBlobs = 32768
+	dirLocalityReprobeHits  = 64
+	dirLocalityReprobeAge   = 5 * time.Minute
+	dirLocalityStreakExit   = 6
+)
+
 type Config struct {
-	PrefetchWorkers int           // async sequential lookahead concurrency (default 4 packs = ~128 MiB in flight)
-	LookaheadPacks  int           // number of upcoming 32 MiB packs to prefetch sequentially (default 4)
-	PackHitWindow   time.Duration // window for 2nd cold read in a pack to trigger whole-pack fetch (default 30s)
-	AutoSnapshot    bool          // automatically upload encrypted metadata snapshot after upload batches settle
-	AutoGCInterval  time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
-	AutoGCGrace     time.Duration // minimum pack age before automatic GC touches it (default 24h)
-	AutoRepack      bool          // Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)
+	PrefetchWorkers         int           // async sequential lookahead concurrency (default 4 packs = ~128 MiB in flight)
+	LookaheadPacks          int           // number of upcoming 32 MiB packs to prefetch sequentially (default 4)
+	PackHitWindow           time.Duration // window for 2nd cold read in a pack to trigger whole-pack fetch (default 30s)
+	AutoSnapshot            bool          // automatically upload encrypted metadata snapshot after upload batches settle
+	AutoGCInterval          time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
+	AutoGCGrace             time.Duration // minimum pack age before automatic GC touches it (default 24h)
+	AutoRepack              bool          // Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)
+	AutoCompactTiny         bool          // Gear-2 automatic tiny-pack (<4 MiB) compaction during AutoGC ticks
+	AutoCompactTinyMinPacks int           // minimum tiny packs before AutoCompactTiny triggers (default 16)
+	AutoCompactTinyMaxSize  int64         // tiny-pack cutoff size in bytes for AutoCompactTiny (default 4 MiB)
 
 	// Serverless multi-device sync (Stage 3 CRDT + Encrypted Per-Device Journals)
 	SyncEnabled          bool
@@ -147,22 +173,26 @@ type Config struct {
 
 func DefaultConfig() Config {
 	return Config{
-		PrefetchWorkers: 4,
-		LookaheadPacks:  4,
-		PackHitWindow:   30 * time.Second,
-		AutoSnapshot:    false, // enabled explicitly in hollow mount daemon
-		AutoGCInterval:  0,
-		AutoGCGrace:     24 * time.Hour,
-		AutoRepack:      false,
+		PrefetchWorkers:         4,
+		LookaheadPacks:          4,
+		PackHitWindow:           30 * time.Second,
+		AutoSnapshot:            false, // enabled explicitly in hollow mount daemon
+		AutoGCInterval:          0,
+		AutoGCGrace:             24 * time.Hour,
+		AutoRepack:              false,
+		AutoCompactTiny:         false,
+		AutoCompactTinyMinPacks: 16,
+		AutoCompactTinyMaxSize:  4 * 1024 * 1024,
 	}
 }
 
 type Metrics struct {
-	LocalHits       atomic.Int64
-	FrameFetches    atomic.Int64
-	BlobFetches     atomic.Int64
-	WholePackFetches atomic.Int64
-	PrefetchHits    atomic.Int64
+	LocalHits          atomic.Int64
+	FrameFetches       atomic.Int64
+	BlobFetches        atomic.Int64
+	WholePackFetches   atomic.Int64
+	PrefetchHits       atomic.Int64
+	PrefetchSuppressed atomic.Int64
 }
 
 // FS is the platform-agnostic Hollow virtual filesystem core.
@@ -201,11 +231,15 @@ type FS struct {
 	packBlobs  map[string][]meta.Blob
 
 	// Adaptive cold-read trackers.
-	hitMu        sync.Mutex
-	packHits     map[string]*packHitRecord
-	packInFlight map[string]bool // packs currently being downloaded by background sequential prefetch
-	seqMu        sync.Mutex
-	seqTrack     map[int64]*seqState
+	hitMu           sync.Mutex
+	packHits        map[string]*packHitRecord
+	packInFlight    map[string]bool // packs currently being downloaded by background sequential prefetch
+	dirLocMu        sync.Mutex
+	dirLocality     map[int64]*dirLocalityState
+	prefetchedByDir map[string]int64 // neighbor blob hash -> parentIno that prefetched it
+	hasPrefetched   atomic.Bool
+	seqMu           sync.Mutex
+	seqTrack        map[int64]*seqState
 
 	sf              sfGroup
 	stopCtx         context.Context
@@ -267,11 +301,13 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 		openingWrites: make(map[int64]int),
 		pinnedBlobs: make(map[string]bool),
 		extCache:    make(map[int64]extCacheEntry),
-		dirCache:    make(map[string]int64),
-		packBlobs:    make(map[string][]meta.Blob),
-		packHits:     make(map[string]*packHitRecord),
-		packInFlight: make(map[string]bool),
-		seqTrack:     make(map[int64]*seqState),
+		dirCache:        make(map[string]int64),
+		packBlobs:       make(map[string][]meta.Blob),
+		packHits:        make(map[string]*packHitRecord),
+		packInFlight:    make(map[string]bool),
+		dirLocality:     make(map[int64]*dirLocalityState),
+		prefetchedByDir: make(map[string]int64),
+		seqTrack:        make(map[int64]*seqState),
 		prefetchSem:  make(chan struct{}, cfg.PrefetchWorkers),
 		packFetchSem: make(chan struct{}, max(2, cfg.PrefetchWorkers)),
 		stagingFreed: make(chan struct{}),
@@ -537,21 +573,22 @@ func (f *FS) getExtents(ino int64) ([]meta.ExtentWithBlob, error) {
 	return exts, nil
 }
 
-func (f *FS) getCleanExtents(ino int64, size int64) ([]meta.ExtentWithBlob, error) {
+func (f *FS) getCleanExtents(ino int64, size int64) ([]meta.ExtentWithBlob, int64, error) {
 	f.extMu.RLock()
 	ent, ok := f.extCache[ino]
 	f.extMu.RUnlock()
 	if ok {
-		return ent.exts, nil
+		return ent.exts, ent.parentIno, nil
 	}
 	exts, err := f.meta.GetExtents(ino)
 	if err != nil {
-		return nil, err
+		return nil, 0, err
 	}
+	parentIno, _, _ := f.meta.LookupParentOf(ino)
 	f.extMu.Lock()
-	f.extCache[ino] = extCacheEntry{size: size, exts: exts}
+	f.extCache[ino] = extCacheEntry{parentIno: parentIno, size: size, exts: exts}
 	f.extMu.Unlock()
-	return exts, nil
+	return exts, parentIno, nil
 }
 
 func (f *FS) getPackBlobs(packID string) ([]meta.Blob, error) {
@@ -959,11 +996,13 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 	// serve straight from RAM ring / SSD cache with 0 SQLite round-trips!
 	var exts []meta.ExtentWithBlob
 	var fileSize int64
+	var parentIno int64
 	if !snapView {
 		f.extMu.RLock()
 		ent, ok := f.extCache[ino]
 		f.extMu.RUnlock()
 		if ok && !f.isOpenForWrite(ino) {
+			parentIno = ent.parentIno
 			fileSize = ent.size
 			exts = ent.exts
 			if off >= fileSize {
@@ -1051,20 +1090,26 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 			sid, origIno := decodeSnapIno(ino)
 			exts, err = f.meta.SnapGetExtents(sid, origIno)
 		} else {
-			exts, err = f.getCleanExtents(ino, node.Size)
+			exts, parentIno, err = f.getCleanExtents(ino, node.Size)
 		}
 		if err != nil {
 			return 0, err
 		}
 	}
 	if len(exts) == 0 {
+		if len(dest) > 0 {
+			// Entirely sparse all-zero file (0 non-zero extents, Size > 0): zero-fill cleanly.
+			clear(dest)
+			f.Metrics.LocalHits.Add(1)
+			return len(dest), nil
+		}
 		return 0, io.EOF
 	}
 
-	return f.readExtents(ctx, ino, snapView, exts, dest, off)
+	return f.readExtents(ctx, ino, parentIno, snapView, exts, dest, off)
 }
 
-func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
+func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
 	// Track sequential access on multi-extent (large) files.
 	isSequential := false
 	if len(exts) > 1 {
@@ -1106,7 +1151,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []m
 			f.scheduleSequentialPrefetch(exts, idx+1)
 		}
 
-		n, err := f.readFromBlob(ctx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+		n, err := f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
@@ -1123,11 +1168,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []m
 					ex = exts[idx]
 					offInBlob = curFileOff - ex.FileOffset
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
-					n, err = f.readFromBlob(ctx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+					n, err = f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
 				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
+				n, err = f.readFromBlob(ctx, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, seqLike, isHeadTail)
 			}
 		}
 		if err != nil {
@@ -1138,6 +1183,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, snapView bool, exts []m
 			break
 		}
 		idx++
+	}
+	// Trailing sparse hole beyond the last non-zero extent up to clamped file size.
+	if totalRead < len(dest) {
+		clear(dest[totalRead:])
+		totalRead = len(dest)
 	}
 	return totalRead, nil
 }
@@ -1277,7 +1327,7 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 				defer f.releasePackInFlight(packID)
 				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
 				defer cancel()
-				_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream)
+				_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream, 0, "")
 			}) {
 				f.releasePackInFlight(packID)
 				return
@@ -1461,18 +1511,137 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob, target meta.
 	return rec.hits >= 2
 }
 
-func (f *FS) readFromBlob(ctx context.Context, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, isHeadTail bool) (int, error) {
+func (f *FS) recordDirColdMiss(parentIno int64, packID string) {
+	if parentIno <= 0 {
+		return
+	}
+	f.dirLocMu.Lock()
+	st, ok := f.dirLocality[parentIno]
+	if !ok {
+		st = &dirLocalityState{}
+		f.dirLocality[parentIno] = st
+	}
+	st.coldMissesSincePrefetch++
+	if st.lastMissPackID == packID {
+		st.samePackStreak++
+	} else {
+		st.lastMissPackID = packID
+		st.samePackStreak = 1
+	}
+	f.dirLocMu.Unlock()
+}
+
+func (f *FS) recordPrefetchHit(blobHash string) {
+	if !f.hasPrefetched.Load() {
+		return
+	}
+	f.dirLocMu.Lock()
+	if parentIno, ok := f.prefetchedByDir[blobHash]; ok {
+		delete(f.prefetchedByDir, blobHash)
+		if len(f.prefetchedByDir) == 0 {
+			f.hasPrefetched.Store(false)
+		}
+		if st, exists := f.dirLocality[parentIno]; exists {
+			st.usedBlobs++
+		}
+	}
+	f.dirLocMu.Unlock()
+}
+
+func (f *FS) recordDirPackPrefetched(parentIno int64, fetched map[string][]byte, triggerHash string) {
+	if parentIno <= 0 || len(fetched) <= 1 {
+		return
+	}
+	f.dirLocMu.Lock()
+	defer f.dirLocMu.Unlock()
+	st, ok := f.dirLocality[parentIno]
+	if !ok {
+		st = &dirLocalityState{}
+		f.dirLocality[parentIno] = st
+	}
+	if len(f.prefetchedByDir)+len(fetched) > maxTrackedPrefetchBlobs {
+		clear(f.prefetchedByDir)
+	}
+	neighbors := 0
+	for h := range fetched {
+		if h == triggerHash {
+			continue
+		}
+		f.prefetchedByDir[h] = parentIno
+		neighbors++
+	}
+	if neighbors > 0 {
+		st.completedPacks++
+		st.prefetchedBlobs += neighbors
+		st.coldMissesSincePrefetch = 0
+		f.hasPrefetched.Store(true)
+	}
+}
+
+// allowDirWholePackPrefetch evaluates per-directory prefetch usefulness and suppresses
+// whole-pack prefetching for low-locality directories (e.g. random-hash blob stores where
+// < 5% of prefetched neighbors are read), while periodically re-probing and immediately
+// re-enabling on sequential pack streaks (e.g. gallery browse or tar scan).
+func (f *FS) allowDirWholePackPrefetch(parentIno int64) bool {
+	if parentIno <= 0 {
+		return true
+	}
+	f.dirLocMu.Lock()
+	defer f.dirLocMu.Unlock()
+	st, ok := f.dirLocality[parentIno]
+	if !ok {
+		return true
+	}
+	if st.randomMode {
+		if st.samePackStreak >= dirLocalityStreakExit ||
+			st.suppressed >= dirLocalityReprobeHits ||
+			time.Since(st.randomModeAt) >= dirLocalityReprobeAge {
+			st.randomMode = false
+			st.completedPacks = 0
+			st.prefetchedBlobs = 0
+			st.usedBlobs = 0
+			st.coldMissesSincePrefetch = 0
+			st.suppressed = 0
+			return true
+		}
+		st.suppressed++
+		return false
+	}
+	if st.completedPacks >= 2 && st.prefetchedBlobs >= 16 && st.coldMissesSincePrefetch >= 1 {
+		// Suppress whole-pack prefetch if neighbor hit ratio < 5% (used*20 < prefetched).
+		if st.usedBlobs*20 < st.prefetchedBlobs {
+			st.randomMode = true
+			st.randomModeAt = time.Now()
+			st.suppressed = 1
+			return false
+		}
+		// Slide window on high-locality directories so future workload phase shifts still adapt.
+		if st.prefetchedBlobs >= 4096 {
+			st.prefetchedBlobs /= 2
+			st.usedBlobs /= 2
+		}
+	}
+	return true
+}
+
+func (f *FS) readFromBlob(ctx context.Context, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, isHeadTail bool) (int, error) {
 	// 1. Full blob cache hit (DRAM ring or local SSD).
 	if n, hit, err := f.cache.ReadBlob(b.Hash, offInBlob, dest); err == nil && hit {
 		f.Metrics.LocalHits.Add(1)
+		if isSmallFile {
+			f.recordPrefetchHit(b.Hash)
+		}
 		return n, nil
 	}
 
 	// 2. For small files inside multi-file packs: adaptive directory-pack (or aligned DRAM-bucket) prefetch!
 	if isSmallFile && b.RawLen <= 2*1024*1024 {
+		f.recordDirColdMiss(parentIno, b.PackID)
 		pBlobs, err := f.getPackBlobs(b.PackID)
 		if err == nil && f.shouldFetchWholePack(b.PackID, pBlobs, b) {
-			if fetched, perr := f.fetchPackPrefetch(ctx, b.PackID, b.RemoteID, pBlobs, b); perr == nil {
+			if !f.allowDirWholePackPrefetch(parentIno) {
+				f.Metrics.PrefetchSuppressed.Add(1)
+			} else if fetched, perr := f.fetchPackPrefetch(ctx, parentIno, b.PackID, b.RemoteID, pBlobs, b); perr == nil {
 				if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
 					return n, nil
 				}
@@ -1523,7 +1692,7 @@ func (f *FS) readFromBlob(ctx context.Context, b meta.Blob, offInBlob int64, des
 		if pBlobs, err := f.getPackBlobs(b.PackID); err == nil && len(pBlobs) > 1 {
 			ramCap := f.cache.RAMCap()
 			if ramCap > 0 && packRawBytes(pBlobs) <= ramCap {
-				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream); perr == nil {
+				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream, 0, ""); perr == nil {
 					if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
 						return n, nil
 					}
@@ -1651,11 +1820,11 @@ func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind)
 // grid-aligned DRAM-sized bucket containing target (when an oversized pack exceeds ramCap, e.g. 16 MiB
 // pack on a 4 MiB RAM ring). Returning the decrypted blob map directly prevents post-prefetch DRAM
 // eviction races when multiple concurrent buckets finish simultaneously.
-func (f *FS) fetchPackPrefetch(ctx context.Context, packID, remoteID string, blobs []meta.Blob, target meta.Blob) (map[string][]byte, error) {
+func (f *FS) fetchPackPrefetch(ctx context.Context, parentIno int64, packID, remoteID string, blobs []meta.Blob, target meta.Blob) (map[string][]byte, error) {
 	ramCap := f.cache.RAMCap()
 	totalRaw := packRawBytes(blobs)
 	if ramCap <= 0 || totalRaw <= ramCap {
-		return f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindPrefetch)
+		return f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindPrefetch, parentIno, target.Hash)
 	}
 
 	windowCap := max((ramCap*3)/4, int64(256*1024))
@@ -1756,6 +1925,7 @@ func (f *FS) fetchPackPrefetch(ctx context.Context, packID, remoteID string, blo
 		}
 		rec.bucketEvict[bMin] = evBytes
 		f.hitMu.Unlock()
+		f.recordDirPackPrefetched(parentIno, out, target.Hash)
 		return out, nil
 	})
 	if err != nil {
@@ -1767,7 +1937,7 @@ func (f *FS) fetchPackPrefetch(ctx context.Context, packID, remoteID string, blo
 	return val.(map[string][]byte), nil
 }
 
-func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs []meta.Blob, kind cache.PutKind) (map[string][]byte, error) {
+func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs []meta.Blob, kind cache.PutKind, parentIno int64, triggerHash string) (map[string][]byte, error) {
 	val, err := f.sf.Do(ctx, "pack:"+packID, func(callCtx context.Context) (any, error) {
 		select {
 		case f.packFetchSem <- struct{}{}:
@@ -1852,6 +2022,9 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 				}
 			}
 			f.hitMu.Unlock()
+		}
+		if kind == cache.KindPrefetch && parentIno > 0 {
+			f.recordDirPackPrefetched(parentIno, out, triggerHash)
 		}
 		return out, nil
 	})
@@ -2241,7 +2414,7 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 			if err != nil {
 				return len(nodes), err
 			}
-			if _, err := f.fetchWholePack(ctx, pid, needed[0].RemoteID, pBlobs, cache.KindPrefetch); err != nil {
+			if _, err := f.fetchWholePack(ctx, pid, needed[0].RemoteID, pBlobs, cache.KindPrefetch, 0, ""); err != nil {
 				return len(nodes), err
 			}
 		}
@@ -2390,10 +2563,15 @@ func (f *FS) Evict(relPath string) (evictedFiles int, freedBytes int64, err erro
 	f.hitMu.Lock()
 	f.packHits = make(map[string]*packHitRecord)
 	f.hitMu.Unlock()
+	f.dirLocMu.Lock()
+	f.dirLocality = make(map[int64]*dirLocalityState)
+	f.prefetchedByDir = make(map[string]int64)
+	f.hasPrefetched.Store(false)
+	f.dirLocMu.Unlock()
 	return evictedFiles, freedBytes, nil
 }
 
-// ResetColdReadState clears in-memory hit/extent/seq trackers (used after clearing cache for benchmarks).
+// ResetColdReadState clears in-memory hit/extent/seq/locality trackers (used after clearing cache for benchmarks).
 func (f *FS) ResetColdReadState() {
 	f.extMu.Lock()
 	f.extCache = make(map[int64]extCacheEntry)
@@ -2401,6 +2579,11 @@ func (f *FS) ResetColdReadState() {
 	f.hitMu.Lock()
 	f.packHits = make(map[string]*packHitRecord)
 	f.hitMu.Unlock()
+	f.dirLocMu.Lock()
+	f.dirLocality = make(map[int64]*dirLocalityState)
+	f.prefetchedByDir = make(map[string]int64)
+	f.hasPrefetched.Store(false)
+	f.dirLocMu.Unlock()
 	f.seqMu.Lock()
 	f.seqTrack = make(map[int64]*seqState)
 	f.seqMu.Unlock()

@@ -576,6 +576,9 @@ Subcommands:
 		id := fs.String("id", "", "optional backup ID")
 		policy := fs.String("policy", string(dirsync.PolicyMirror), "deletion policy: mirror | append-only")
 		autoSnap := fs.Bool("snapshot", true, "automatically create a point-in-time encrypted snapshot on changes")
+		sqliteConsistent := fs.Bool("sqlite-consistent", true, "use online sqlite3_backup for consistent live SQLite DB snapshots")
+		preHook := fs.String("pre-hook", "", "optional shell command to run before scanning this folder")
+		postHook := fs.String("post-hook", "", "optional shell command to run after scanning this folder")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "also exclude build artifacts (node_modules, target, .venv, etc.)")
 		var extraIgnore stringSliceFlag
 		fs.Var(&extraIgnore, "ignore", "extra ignore glob pattern (repeatable)")
@@ -592,15 +595,19 @@ Subcommands:
 			abs, _ := filepath.Abs(localDir)
 			remotePrefix = "/backups/" + filepath.Base(abs)
 		}
+		sc := *sqliteConsistent
 		fc, err := registerFolder(*dataDir, dirsync.FolderConfig{
-			ID:             *id,
-			LocalDir:       localDir,
-			RemotePrefix:   remotePrefix,
-			Mode:           dirsync.ModeBackup,
-			BackupPolicy:   dirsync.BackupPolicy(*policy),
-			AutoSnapshot:   *autoSnap,
-			IgnoreDefaults: *ignoreDefaults,
-			ExtraIgnore:    extraIgnore,
+			ID:               *id,
+			LocalDir:         localDir,
+			RemotePrefix:     remotePrefix,
+			Mode:             dirsync.ModeBackup,
+			BackupPolicy:     dirsync.BackupPolicy(*policy),
+			AutoSnapshot:     *autoSnap,
+			SQLiteConsistent: &sc,
+			PreHook:          *preHook,
+			PostHook:         *postHook,
+			IgnoreDefaults:   *ignoreDefaults,
+			ExtraIgnore:      extraIgnore,
 		})
 		if err != nil {
 			return err
@@ -662,6 +669,9 @@ Subcommands:
 		deviceID := fs.String("device-id", "", "optional explicit device ID")
 		policy := fs.String("policy", string(dirsync.PolicyMirror), "policy for ad-hoc backup: mirror | append-only")
 		autoSnap := fs.Bool("snapshot", true, "create point-in-time snapshot on changes (ad-hoc mode)")
+		sqliteConsistent := fs.Bool("sqlite-consistent", true, "use online sqlite3_backup for live SQLite DBs (ad-hoc mode)")
+		preHook := fs.String("pre-hook", "", "optional shell command to run before scanning (ad-hoc mode)")
+		postHook := fs.String("post-hook", "", "optional shell command to run after scanning (ad-hoc mode)")
 		forceSnap := fs.Bool("force-snapshot", false, "create a snapshot even if no files changed")
 		note := fs.String("note", "", "optional snapshot note")
 		watch := fs.Bool("watch", false, "keep running periodically on --interval")
@@ -687,13 +697,17 @@ Subcommands:
 			if fs.NArg() >= 2 {
 				remotePrefix = fs.Arg(1)
 			}
+			sc := *sqliteConsistent
 			folders = []dirsync.FolderConfig{{
-				LocalDir:       localDir,
-				RemotePrefix:   remotePrefix,
-				Mode:           dirsync.ModeBackup,
-				BackupPolicy:   dirsync.BackupPolicy(*policy),
-				AutoSnapshot:   *autoSnap,
-				IgnoreDefaults: *ignoreDefaults,
+				LocalDir:         localDir,
+				RemotePrefix:     remotePrefix,
+				Mode:             dirsync.ModeBackup,
+				BackupPolicy:     dirsync.BackupPolicy(*policy),
+				AutoSnapshot:     *autoSnap,
+				SQLiteConsistent: &sc,
+				PreHook:          *preHook,
+				PostHook:         *postHook,
+				IgnoreDefaults:   *ignoreDefaults,
 			}}
 		} else {
 			reg, err := dirsync.LoadFolderRegistry(*dataDir)

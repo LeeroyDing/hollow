@@ -406,7 +406,7 @@ func (f *FS) OpenRead(ino int64) (*ReadHandle, error) {
 			rh.size = fresh.Size
 		}
 	}
-	if exts, eerr := f.getCleanExtents(ino, node.Size); eerr == nil && len(exts) > 0 {
+	if exts, _, eerr := f.getCleanExtents(ino, node.Size); eerr == nil && len(exts) > 0 {
 		rh.exts = exts
 		seen := make(map[string]struct{}, len(exts))
 		for _, ex := range exts {
@@ -460,7 +460,7 @@ func (rh *ReadHandle) ReadAt(ctx context.Context, dest []byte, off int64) (int, 
 	if off+int64(len(dest)) > sz {
 		dest = dest[:sz-off]
 	}
-	return rh.fs.readExtents(ctx, rh.ino, isSnapIno(rh.ino), exts, dest, off)
+	return rh.fs.readExtents(ctx, rh.ino, 0, isSnapIno(rh.ino), exts, dest, off)
 }
 
 func (rh *ReadHandle) Stat() *meta.Inode {

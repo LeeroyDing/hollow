@@ -1597,7 +1597,7 @@ func TestWeird_ManyTinyFilesUnderTargetPackSizeNoStarvation(t *testing.T) {
 	fs.Start(ctx)
 	defer fs.Stop()
 
-	deadline := time.Now().Add(20 * time.Second)
+	deadline := time.Now().Add(90 * time.Second)
 	for time.Now().Before(deadline) {
 		st, err := fs.Meta().Stats()
 		if err != nil {

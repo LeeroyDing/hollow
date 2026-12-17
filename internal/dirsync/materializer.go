@@ -836,6 +836,12 @@ func writeExtentsToTempFile(
 	sorted := cloneExtents(extents)
 	sort.Slice(sorted, func(i, j int) bool { return sorted[i].FileOffset < sorted[j].FileOffset })
 
+	spans := make([]struct{ Off, Len int64 }, len(sorted))
+	for i, ex := range sorted {
+		spans[i] = struct{ Off, Len int64 }{Off: ex.FileOffset, Len: ex.Length}
+	}
+	markSparseIfNeeded(f, expectedSize > 0 && hasSparseGaps(spans, expectedSize))
+
 	for _, ex := range sorted {
 		if err := ctx.Err(); err != nil {
 			return err

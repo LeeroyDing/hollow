@@ -1,0 +1,422 @@
+package vfs
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"fmt"
+	"path/filepath"
+	"testing"
+	"time"
+
+	"github.com/wspl/hollow/internal/cache"
+	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/meta"
+	"github.com/wspl/hollow/internal/pack"
+	"github.com/wspl/hollow/internal/store"
+)
+
+// Regression test for Module 4 (Adaptive VFS Pack-Prefetch Locality Detector):
+//   - High-locality thumbnail directory (/thumbs) MUST stay at <= 2 GETs (zero degradation!)
+//   - Low-locality random-hash blob store (/blobs) MUST automatically suppress whole-pack prefetch
+//     after observing <5% neighbor usefulness, keeping random cold reads at single-blob Range GETs
+//   - Per-directory isolation: /blobs entering randomMode MUST NOT degrade /thumbs
+//   - Sequential recovery: scanning a pack sequentially in /blobs exits randomMode cleanly
+func TestVFS_AdaptiveLocality_RandomBlobStoreVsThumbnailDir(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.TargetPackSize = 32 * 1024 * 1024
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	// 1. Populate /thumbs with 80 thumbnail files (32 KiB each -> 1 single pack of ~2.5 MiB).
+	thumbsDir, err := fs.Mkdir(1, "thumbs", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const numThumbs = 80
+	thumbData := make([][]byte, numThumbs)
+	thumbInos := make([]int64, numThumbs)
+	for i := 0; i < numThumbs; i++ {
+		buf := make([]byte, 32*1024)
+		_, _ = rand.Read(buf)
+		thumbData[i] = buf
+		n, err := fs.CreateFile(thumbsDir.Ino, fmt.Sprintf("pic_%03d.jpg", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.WriteAt(ctx, n.Ino, buf, 0); err != nil {
+			t.Fatal(err)
+		}
+		fs.CloseFile(n.Ino)
+		thumbInos[i] = n.Ino
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// 2. Populate /blobs with 8 separate packs of 30 random-hash 32 KiB blobs each (240 blobs total).
+	blobsDir, err := fs.Mkdir(1, "blobs", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const numBlobPacks = 8
+	const blobsPerPack = 30
+	blobInos := make([][]int64, numBlobPacks)
+	blobData := make([][][]byte, numBlobPacks)
+	for p := 0; p < numBlobPacks; p++ {
+		blobInos[p] = make([]int64, blobsPerPack)
+		blobData[p] = make([][]byte, blobsPerPack)
+		for j := 0; j < blobsPerPack; j++ {
+			buf := make([]byte, 32*1024)
+			_, _ = rand.Read(buf)
+			h := crypto.HashHex(crypto.HashBytes(buf))
+			n, err := fs.CreateFile(blobsDir.Ino, h, 0o644)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fs.WriteAt(ctx, n.Ino, buf, 0); err != nil {
+				t.Fatal(err)
+			}
+			fs.CloseFile(n.Ino)
+			blobInos[p][j] = n.Ino
+			blobData[p][j] = buf
+		}
+		// Flush each batch as its own pack so /blobs spans 8 distinct multi-blob packs.
+		if err := fs.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Part A: Cold read all 80 thumbnails in /thumbs -> MUST stay at <= 2 GETs (zero degradation!).
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+	getsA0 := backend.Stats().GetRequests.Load()
+	for i := 0; i < numThumbs; i++ {
+		got := make([]byte, len(thumbData[i]))
+		if _, err := fs.ReadAt(ctx, thumbInos[i], got, 0); err != nil || !bytes.Equal(got, thumbData[i]) {
+			t.Fatalf("cold thumb read %d failed: %v", i, err)
+		}
+	}
+	getsA := backend.Stats().GetRequests.Load() - getsA0
+	t.Logf("Part A (/thumbs cold read 80 files): %d GETs", getsA)
+	if getsA > 2 {
+		t.Fatalf("regression! /thumbs cold read took %d GETs (must be <= 2)", getsA)
+	}
+	if fs.Metrics.PrefetchSuppressed.Load() != 0 {
+		t.Fatalf("unexpected prefetch suppression on high-locality /thumbs: %d", fs.Metrics.PrefetchSuppressed.Load())
+	}
+
+	// Part B: Interleaved random cold reads across all 8 packs in /blobs (3 random files per pack = 24 reads).
+	// Round 0 touches 1 blob per pack (8 single GETs).
+	// Round 1 touches a 2nd blob per pack: first 2 packs probe whole-pack fetch (0% neighbor use),
+	// then /blobs automatically suppresses whole-pack prefetch for packs 2..7!
+	// Round 2 touches a 3rd blob per pack: packs 2..7 stay single-blob Range GETs!
+	bytesB0 := backend.Stats().GetBytes.Load()
+	wholeB0 := fs.Metrics.WholePackFetches.Load()
+	suppB0 := fs.Metrics.PrefetchSuppressed.Load()
+	for round := 0; round < 3; round++ {
+		for p := 0; p < numBlobPacks; p++ {
+			idx := round * 7
+			got := make([]byte, 32*1024)
+			if _, err := fs.ReadAt(ctx, blobInos[p][idx], got, 0); err != nil || !bytes.Equal(got, blobData[p][idx]) {
+				t.Fatalf("random blob read pack=%d idx=%d failed: %v", p, idx, err)
+			}
+		}
+	}
+	bytesB := backend.Stats().GetBytes.Load() - bytesB0
+	wholeB := fs.Metrics.WholePackFetches.Load() - wholeB0
+	suppB := fs.Metrics.PrefetchSuppressed.Load() - suppB0
+	t.Logf("Part B (/blobs 24 random reads across 8 packs): wholePacks=%d suppressed=%d downloaded=%.2f MiB (vs ~7.6 MiB unsuppressed)",
+		wholeB, suppB, float64(bytesB)/(1<<20))
+	if wholeB > 2 {
+		t.Fatalf("expected at most 2 probe whole-pack fetches on random /blobs, got %d", wholeB)
+	}
+	if suppB < 10 {
+		t.Fatalf("expected >= 10 suppressed whole-pack prefetches on random /blobs, got %d", suppB)
+	}
+	// 2 probe packs (~1.9 MiB) + ~18 single 32 KiB blobs (~0.6 MiB) <= 3.0 MiB (vs ~7.6 MiB if all 8 packs downloaded!).
+	if bytesB > 3200*1024 {
+		t.Fatalf("random /blobs read amplification too high: downloaded %.2f MiB", float64(bytesB)/(1<<20))
+	}
+
+	// Part C: Per-directory isolation! Clear cache WITHOUT resetting locality state (/blobs stays in randomMode),
+	// and verify /thumbs STILL warms in <= 2 GETs!
+	_ = fs.Cache().ClearCleanCache()
+	fs.hitMu.Lock()
+	fs.packHits = make(map[string]*packHitRecord)
+	fs.hitMu.Unlock()
+	getsC0 := backend.Stats().GetRequests.Load()
+	for i := 0; i < numThumbs; i++ {
+		got := make([]byte, len(thumbData[i]))
+		if _, err := fs.ReadAt(ctx, thumbInos[i], got, 0); err != nil || !bytes.Equal(got, thumbData[i]) {
+			t.Fatalf("isolated thumb read %d failed: %v", i, err)
+		}
+	}
+	getsC := backend.Stats().GetRequests.Load() - getsC0
+	t.Logf("Part C (/thumbs while /blobs in randomMode): %d GETs", getsC)
+	if getsC > 2 {
+		t.Fatalf("/blobs randomMode leaked into /thumbs! got %d GETs (expected <= 2)", getsC)
+	}
+
+	// Part D: Sequential scan recovery on /blobs! While /blobs is STILL in randomMode, scan all 30 files
+	// of pack 5 sequentially -> samePackStreak >= 6 exits randomMode and fetches the rest in 1 whole-pack GET!
+	getsD0 := backend.Stats().GetRequests.Load()
+	for j := 0; j < blobsPerPack; j++ {
+		got := make([]byte, 32*1024)
+		if _, err := fs.ReadAt(ctx, blobInos[5][j], got, 0); err != nil || !bytes.Equal(got, blobData[5][j]) {
+			t.Fatalf("sequential recovery read pack=5 j=%d failed: %v", j, err)
+		}
+	}
+	getsD := backend.Stats().GetRequests.Load() - getsD0
+	t.Logf("Part D (/blobs sequential recovery on 30-blob pack): %d GETs (vs 30 if stuck in randomMode)", getsD)
+	if getsD > 8 {
+		t.Fatalf("expected /blobs sequential scan to exit randomMode (<= 8 GETs), got %d", getsD)
+	}
+}
+
+// Regression test for Module 5 (--auto-compact-tiny):
+//   - Background AutoGC loop automatically compacts accumulated tiny (<4 MiB) packs into 1 pack
+//   - Large sparse packs are left untouched when AutoRepack=false & AutoCompactTiny=true (TinyOnlyRepack)
+//   - Cold reads after background tiny-pack compaction remain bit-exact
+func TestVFS_AutoCompactTinyPacksBackground(t *testing.T) {
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+
+	dir := t.TempDir()
+	backend, err := store.NewLocalDir(filepath.Join(dir, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 64*1024*1024)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var key [32]byte
+	_, _ = rand.Read(key[:])
+
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	pcfg.TargetPackSize = 32 * 1024 * 1024
+
+	vcfg := DefaultConfig()
+	vcfg.AutoSnapshot = false
+	vcfg.AutoGCInterval = 100 * time.Millisecond
+	vcfg.AutoGCGrace = 0
+	vcfg.AutoRepack = false
+	vcfg.AutoCompactTiny = true
+	vcfg.AutoCompactTinyMinPacks = 8
+	vcfg.AutoCompactTinyMaxSize = 4 * 1024 * 1024
+
+	// Create 12 tiny packs BEFORE starting background auto-gc (using a non-auto-gc FS first),
+	// plus 1 large (>4 MiB) 50%-live sparse pack to verify TinyOnlyRepack leaves large sparse packs alone!
+	initCfg := DefaultConfig()
+	initFS := New(initCfg, pcfg, key, m, c, backend)
+	initFS.Start(ctx)
+
+	// 1. Large >4 MiB pack made 50% sparse (2 x 3 MiB files -> delete 1 -> 6 MiB pack with 3 MiB live).
+	bigDir, err := initFS.Mkdir(1, "big", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	bigKeep := make([]byte, 3*1024*1024)
+	bigDel := make([]byte, 3*1024*1024)
+	_, _ = rand.Read(bigKeep)
+	_, _ = rand.Read(bigDel)
+	nKeep, _ := initFS.CreateFile(bigDir.Ino, "keep.bin", 0o644)
+	_, _ = initFS.WriteAt(ctx, nKeep.Ino, bigKeep, 0)
+	initFS.CloseFile(nKeep.Ino)
+	nDel, _ := initFS.CreateFile(bigDir.Ino, "del.bin", 0o644)
+	_, _ = initFS.WriteAt(ctx, nDel.Ino, bigDel, 0)
+	initFS.CloseFile(nDel.Ino)
+	if err := initFS.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	if err := initFS.Unlink(bigDir.Ino, "del.bin"); err != nil {
+		t.Fatal(err)
+	}
+	largeExtsBefore, err := m.GetExtents(nKeep.Ino)
+	if err != nil || len(largeExtsBefore) == 0 {
+		t.Fatalf("expected extents for big keep.bin: %v", err)
+	}
+	largePackIDBefore := largeExtsBefore[0].Blob.PackID
+
+	// 2. 12 separate tiny packs (simulating continuous server drip uploading small tail packs).
+	dripDir, err := initFS.Mkdir(1, "drip", 0o755)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := make(map[int64][]byte, 12)
+	for i := 0; i < 12; i++ {
+		buf := make([]byte, 8*1024)
+		_, _ = rand.Read(buf)
+		n, err := initFS.CreateFile(dripDir.Ino, fmt.Sprintf("b_%02d.bin", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := initFS.WriteAt(ctx, n.Ino, buf, 0); err != nil {
+			t.Fatal(err)
+		}
+		initFS.CloseFile(n.Ino)
+		if err := initFS.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+		want[n.Ino] = buf
+	}
+	initFS.Stop()
+
+	// Total packs before background AutoCompactTiny: 1 large sparse pack + 12 tiny packs = 13 packs.
+	stBefore, _ := m.Stats()
+	if stBefore.PackCount != 13 {
+		t.Fatalf("expected 13 packs before auto-compact, got %d", stBefore.PackCount)
+	}
+
+	// Now start FS with AutoCompactTiny=true, AutoRepack=false!
+	fs := New(vcfg, pcfg, key, m, c, backend)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	// Wait for background AutoCompactTiny to compact the 12 tiny packs into 1 (leaving 1 large sparse + 1 merged = 2 packs).
+	deadline := time.Now().Add(8 * time.Second)
+	for time.Now().Before(deadline) {
+		st, _ := fs.Meta().Stats()
+		if st.PackCount == 2 {
+			break
+		}
+		time.Sleep(100 * time.Millisecond)
+	}
+	st, err := fs.Meta().Stats()
+	if err != nil {
+		t.Fatal(err)
+	}
+	if st.PackCount != 2 {
+		t.Fatalf("expected AutoCompactTiny to merge 12 tiny packs into 1 while preserving 1 large sparse pack (total 2), got %d packs", st.PackCount)
+	}
+	// Verify the large sparse pack was NOT repacked (TinyOnlyRepack honored!).
+	largeExtsAfter, err := m.GetExtents(nKeep.Ino)
+	if err != nil || len(largeExtsAfter) == 0 || largeExtsAfter[0].Blob.PackID != largePackIDBefore {
+		t.Fatalf("TinyOnlyRepack should not have repacked large sparse pack %s!", largePackIDBefore)
+	}
+
+	// Clear local cache and verify all 12 files read back bit-exact from the newly compacted pack!
+	_ = fs.Cache().ClearCleanCache()
+	fs.ResetColdReadState()
+	for ino, expected := range want {
+		got := make([]byte, len(expected))
+		if _, err := fs.ReadAt(ctx, ino, got, 0); err != nil || !bytes.Equal(got, expected) {
+			t.Fatalf("post-auto-compact read ino=%d failed: err=%v", ino, err)
+		}
+	}
+}
+
+// Regression test for VFS sparse file reading (leading, interior, trailing holes, and 100% sparse files).
+func TestVFS_SparseFileReadHoles(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, _ := newSlowTestFS(t, pcfg, 0)
+
+	// 1. Create a file with a real data blob, then replace its extents with sparse gaps (leading + interior + trailing holes).
+	n, err := fs.CreateFile(1, "sparse.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	segA := bytes.Repeat([]byte("A"), 4096)
+	segB := bytes.Repeat([]byte("B"), 4096)
+	if _, err := fs.WriteAt(ctx, n.Ino, segA, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	n2, err := fs.CreateFile(1, "segb.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n2.Ino, segB, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n2.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	extsA, err := fs.Meta().GetExtents(n.Ino)
+	if err != nil || len(extsA) != 1 {
+		t.Fatalf("get extents A: %v len=%d", err, len(extsA))
+	}
+	extsB, err := fs.Meta().GetExtents(n2.Ino)
+	if err != nil || len(extsB) != 1 {
+		t.Fatalf("get extents B: %v len=%d", err, len(extsB))
+	}
+
+	// Build a 32 KiB sparse file:
+	//   [0..4K): leading hole (zeros)
+	//   [4K..8K): segA
+	//   [8K..20K): interior hole (zeros)
+	//   [20K..24K): segB
+	//   [24K..32K): trailing hole (zeros)
+	sparseNode, err := fs.CreateFile(1, "sparse_holes.img", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Meta().CommitPack(nil, nil, []meta.FileExtentCommit{{
+		Ino:         sparseNode.Ino,
+		ExpectedGen: sparseNode.DirtyGen,
+		Size:        32 * 1024,
+		Extents: []meta.Extent{
+			{FileOffset: 4096, Length: 4096, BlobHash: extsA[0].Blob.Hash},
+			{FileOffset: 20480, Length: 4096, BlobHash: extsB[0].Blob.Hash},
+		},
+		NewState: meta.StateCloudOnly,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	// Also build a 100% all-zero 16 KiB sparse file (0 extents, size = 16 KiB).
+	allZeroNode, err := fs.CreateFile(1, "all_zero_vfs.img", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.Meta().CommitPack(nil, nil, []meta.FileExtentCommit{{
+		Ino:         allZeroNode.Ino,
+		ExpectedGen: allZeroNode.DirtyGen,
+		Size:        16 * 1024,
+		Extents:     nil,
+		NewState:    meta.StateCloudOnly,
+	}}); err != nil {
+		t.Fatal(err)
+	}
+
+	fs.ResetColdReadState()
+	_ = fs.Cache().ClearCleanCache()
+
+	want := make([]byte, 32*1024)
+	copy(want[4096:8192], segA)
+	copy(want[20480:24576], segB)
+
+	// Full read across all leading/interior/trailing holes.
+	got := make([]byte, 32*1024)
+	rn, err := fs.ReadAt(ctx, sparseNode.Ino, got, 0)
+	if err != nil || rn != len(want) || !bytes.Equal(got, want) {
+		t.Fatalf("full sparse read mismatch: n=%d err=%v", rn, err)
+	}
+	// Read strictly inside the trailing hole [26K..32K).
+	tail := bytes.Repeat([]byte{0xff}, 6*1024)
+	rn, err = fs.ReadAt(ctx, sparseNode.Ino, tail, 26*1024)
+	if err != nil || rn != len(tail) || !bytes.Equal(tail, make([]byte, len(tail))) {
+		t.Fatalf("trailing hole read mismatch: n=%d err=%v", rn, err)
+	}
+	// Read 100% all-zero sparse file.
+	zeroBuf := bytes.Repeat([]byte{0xee}, 16*1024)
+	rn, err = fs.ReadAt(ctx, allZeroNode.Ino, zeroBuf, 0)
+	if err != nil || rn != len(zeroBuf) || !bytes.Equal(zeroBuf, make([]byte, len(zeroBuf))) {
+		t.Fatalf("all-zero sparse read mismatch: n=%d err=%v", rn, err)
+	}
+}

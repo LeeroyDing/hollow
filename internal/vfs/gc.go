@@ -45,7 +45,9 @@ func decodeSnapIno(ino int64) (snapID, origIno int64) {
 type GCOptions struct {
 	DryRun           bool            // compute plan without modifying DB or cloud
 	MinLiveRatio     float64         // sparse packs with 0 < liveRatio < MinLiveRatio get repacked (default 0.60)
-	MinPackSize      int64           // compact healthy tiny packs smaller than this threshold when >=2 exist (0 = disabled; CLI defaults 4 MiB)
+	MinPackSize      int64           // compact healthy tiny packs smaller than this threshold when >= MinTinyPacks exist (0 = disabled; CLI defaults 4 MiB)
+	MinTinyPacks     int             // minimum tiny packs required to trigger standalone tiny-pack compaction (default 2)
+	TinyOnlyRepack   bool            // when AllowRepack is true, repack only tiny packs (leave large sparse packs untouched)
 	TargetPackSize   int64           // target repacked .hpk size (default 32 MiB)
 	Permanent        bool            // false = move old packs to Drive Trash (30-day undo); true = permanent DELETE
 	AllowRepack      bool            // false = Gear-1 dead-pack-only (0 bandwidth); true = dead + sparse + tiny repack
@@ -151,7 +153,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		} else if info.LiveRatio < opt.MinLiveRatio {
 			sparsePacks = append(sparsePacks, info)
 			rep.SparsePacks++
-			if opt.AllowRepack {
+			if opt.AllowRepack && !opt.TinyOnlyRepack {
 				rep.ReclaimableBytes += info.DeadBytes
 				if len(info.LiveBlobs) >= 4 {
 					rep.DownloadBytes += info.Pack.Size
@@ -171,11 +173,15 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	}
 
 	// Only compact tiny packs when doing so strictly reduces cloud pack count
-	// (>=2 tiny packs that merge into fewer packs, or piggybacking on sparse repack).
+	// (>= MinTinyPacks that merge into fewer packs, or piggybacking on sparse repack).
+	minTiny := opt.MinTinyPacks
+	if minTiny < 2 {
+		minTiny = 2
+	}
 	var tinyPacks []meta.PackGCInfo
 	estMergedTiny := (tinyLiveBytes + opt.TargetPackSize - 1) / opt.TargetPackSize
-	if (len(tinyCandidates) >= 2 && estMergedTiny < int64(len(tinyCandidates))) ||
-		(len(tinyCandidates) >= 1 && len(sparsePacks) >= 1) {
+	if (len(tinyCandidates) >= minTiny && estMergedTiny < int64(len(tinyCandidates))) ||
+		(!opt.TinyOnlyRepack && len(tinyCandidates) >= 1 && len(sparsePacks) >= 1) {
 		tinyPacks = tinyCandidates
 		rep.TinyPacks = len(tinyPacks)
 		if opt.AllowRepack {
@@ -230,6 +236,8 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	if !opt.AllowRepack {
 		sparsePacks = nil
 		tinyPacks = nil
+	} else if opt.TinyOnlyRepack {
+		sparsePacks = nil
 	}
 	repackPacks := make([]meta.PackGCInfo, 0, len(sparsePacks)+len(tinyPacks))
 	repackPacks = append(repackPacks, sparsePacks...)
@@ -901,6 +909,12 @@ func (f *FS) startMaintenance(ctx context.Context) {
 		if f.syncEng != nil && f.cfg.SyncInterval > 0 && f.cfg.SyncInterval < tickPeriod {
 			tickPeriod = f.cfg.SyncInterval
 		}
+		if f.cfg.AutoGCInterval > 0 && f.cfg.AutoGCInterval < tickPeriod {
+			tickPeriod = f.cfg.AutoGCInterval
+		}
+		if tickPeriod < 50*time.Millisecond {
+			tickPeriod = 50 * time.Millisecond
+		}
 		ticker := time.NewTicker(tickPeriod)
 		defer ticker.Stop()
 		lastAutoGC := time.Now()
@@ -945,21 +959,35 @@ func (f *FS) startMaintenance(ctx context.Context) {
 						log.Printf("auto-sync warning: %v", serr)
 					}
 				}
-				// 2. Gear-1 Safe Auto-GC: reclaim 0%-live dead packs only (0 bandwidth!) after GracePeriod.
+				// 2. Auto-GC: Gear-1 dead packs (0 bandwidth) + optional Gear-2 sparse/tiny-pack compaction.
 				if f.cfg.AutoGCInterval > 0 && time.Since(lastAutoGC) >= f.cfg.AutoGCInterval && f.packer.ActiveUploads() == 0 {
 					lastAutoGC = time.Now()
-					rep, err := f.RunGC(ctx, GCOptions{
-						DryRun:       false,
-						AllowRepack:  f.cfg.AutoRepack,
-						MinLiveRatio: 0.60,
-						Permanent:    false, // always use Drive Trash 30-day safety net for automatic GC
-						GracePeriod:  f.cfg.AutoGCGrace,
-					})
+					gcOpt := GCOptions{
+						DryRun:         false,
+						AllowRepack:    f.cfg.AutoRepack || f.cfg.AutoCompactTiny,
+						TinyOnlyRepack: !f.cfg.AutoRepack && f.cfg.AutoCompactTiny,
+						MinLiveRatio:   0.60,
+						Permanent:      false, // always use Drive Trash 30-day safety net for automatic GC
+						GracePeriod:    f.cfg.AutoGCGrace,
+					}
+					if f.cfg.AutoCompactTiny {
+						gcOpt.MinPackSize = f.cfg.AutoCompactTinyMaxSize
+						if gcOpt.MinPackSize <= 0 {
+							gcOpt.MinPackSize = 4 * 1024 * 1024
+						}
+						gcOpt.MinTinyPacks = f.cfg.AutoCompactTinyMinPacks
+						if gcOpt.MinTinyPacks <= 0 {
+							gcOpt.MinTinyPacks = 16
+						}
+					} else if f.cfg.AutoRepack {
+						gcOpt.MinPackSize = 4 * 1024 * 1024
+					}
+					rep, err := f.RunGC(ctx, gcOpt)
 					if err != nil {
 						log.Printf("auto-gc warning: %v", err)
 					} else if rep.DeadPacks > 0 || rep.NewPacks > 0 {
-						log.Printf("auto-gc: reclaimed %.1f MiB (%d dead packs, %d repacked)",
-							float64(rep.ReclaimedBytes)/(1<<20), rep.DeadPacks, rep.NewPacks)
+						log.Printf("auto-gc: reclaimed %.1f MiB (%d dead packs, %d tiny compacted, %d new packs)",
+							float64(rep.ReclaimedBytes)/(1<<20), rep.DeadPacks, rep.TinyPacks, rep.NewPacks)
 					}
 				}
 			}

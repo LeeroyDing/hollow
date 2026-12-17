@@ -37,14 +37,29 @@ const stagingDirName = ".hollow-sync-tmp"
 
 // FolderConfig configures one local directory <-> vault subpath mapping.
 type FolderConfig struct {
-	ID             string       `json:"id"`
-	LocalDir       string       `json:"local_dir"`
-	RemotePrefix   string       `json:"remote_prefix"`
-	Mode           Mode         `json:"mode"`
-	BackupPolicy   BackupPolicy `json:"backup_policy,omitempty"`
-	AutoSnapshot   bool         `json:"auto_snapshot,omitempty"`
-	IgnoreDefaults bool         `json:"ignore_defaults,omitempty"`
-	ExtraIgnore    []string     `json:"extra_ignore,omitempty"`
+	ID               string       `json:"id"`
+	LocalDir         string       `json:"local_dir"`
+	RemotePrefix     string       `json:"remote_prefix"`
+	Mode             Mode         `json:"mode"`
+	BackupPolicy     BackupPolicy `json:"backup_policy,omitempty"`
+	AutoSnapshot     bool         `json:"auto_snapshot,omitempty"`
+	SQLiteConsistent *bool        `json:"sqlite_consistent,omitempty"` // default true for ModeBackup
+	PreHook          string       `json:"pre_hook,omitempty"`
+	PostHook         string       `json:"post_hook,omitempty"`
+	IgnoreDefaults   bool         `json:"ignore_defaults,omitempty"`
+	ExtraIgnore      []string     `json:"extra_ignore,omitempty"`
+}
+
+// UseSQLiteConsistent reports whether live SQLite databases in this folder should be
+// snapshotted atomically via sqlite3_backup (default true for ModeBackup, false for bidirectional).
+func (fc FolderConfig) UseSQLiteConsistent() bool {
+	if fc.Mode != ModeBackup {
+		return false
+	}
+	if fc.SQLiteConsistent == nil {
+		return true
+	}
+	return *fc.SQLiteConsistent
 }
 
 func (fc *FolderConfig) Normalize() error {
@@ -103,6 +118,7 @@ type Config struct {
 	ScanInterval     time.Duration
 	SyncInterval     time.Duration
 	Quiescence       time.Duration
+	HookTimeout      time.Duration
 	NowFn            func() time.Time
 	DeviceActiveTTL  time.Duration
 	PackGrace        time.Duration
@@ -227,6 +243,7 @@ type FolderReport struct {
 	Conflicts       int          `json:"conflicts"`
 	DeferredLocked  []string     `json:"deferred_locked,omitempty"`
 	SnapshotID      string       `json:"snapshot_id,omitempty"`
+	SQLiteSnapshots int          `json:"sqlite_snapshots,omitempty"`
 	UploadedPacks   int          `json:"uploaded_packs"`
 	UploadedBytes   int64        `json:"uploaded_bytes"`
 	DedupSavedBytes int64        `json:"dedup_saved_bytes"`
