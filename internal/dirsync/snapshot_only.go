@@ -39,6 +39,7 @@ type snapEntryRow struct {
 	Target      string
 	ExtentsJSON string
 	SQLiteStamp string
+	PackSeq     uint64 // highest pack sequence referenced; committed to SQLite only once watermark >= PackSeq
 }
 
 type snapShardRow struct {
@@ -177,6 +178,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 
 	// Pass nil blobCache so backing up 1M files does not create 1M extra local cache files.
 	batcher := newPackBatcherWithSink(m.cfg, sink, m.backend, nil)
+	defer batcher.Abort()
 
 	lookupStmt, err := m.state.db.Prepare(`
 		SELECT kind, mode, size, mtime_ns, dev_id, ino_id, content_hash, target, extents_json, sqlite_stamp
@@ -220,8 +222,23 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		return nil
 	}
 
-	flushUpserts := func() error {
+	flushUpsertsUpTo := func(maxSeq uint64, flushAll bool) error {
 		if len(pendingUpserts) == 0 {
+			return nil
+		}
+		var toCommit, keep []snapEntryRow
+		if flushAll {
+			toCommit = pendingUpserts
+		} else {
+			for _, r := range pendingUpserts {
+				if r.PackSeq <= maxSeq {
+					toCommit = append(toCommit, r)
+				} else {
+					keep = append(keep, r)
+				}
+			}
+		}
+		if len(toCommit) == 0 {
 			return nil
 		}
 		tx, err := m.state.db.Begin()
@@ -237,7 +254,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		if err != nil {
 			return err
 		}
-		for _, r := range pendingUpserts {
+		for _, r := range toCommit {
 			if _, err := stmt.Exec(
 				fc.ID, r.RelPath, r.Bucket512, r.Gen, int(r.Kind), int64(r.Mode),
 				r.Size, r.MtimeNS, int64(r.DevID), int64(r.InoID),
@@ -251,12 +268,22 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		if err := tx.Commit(); err != nil {
 			return err
 		}
-		pendingUpserts = pendingUpserts[:0]
+		if flushAll {
+			pendingUpserts = pendingUpserts[:0]
+		} else {
+			pendingUpserts = keep
+		}
 		return nil
 	}
+	flushUpserts := func() error {
+		return flushUpsertsUpTo(0, true)
+	}
 
-	// Crash-safety invariant: commit staged entries ONLY AFTER their pack & blobs are durably
+	// Crash-safety invariant: commit staged entries ONLY AFTER every pack <= row.PackSeq is durably
 	// uploaded and registered in snapshot_packs + snapshot_blobs!
+	batcher.onWatermark = func(wm uint64) error {
+		return flushUpsertsUpTo(wm, false)
+	}
 	batcher.onFlushed = func() error {
 		return flushUpserts()
 	}
@@ -390,7 +417,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 				DevID:     devID,
 				InoID:     inoID,
 			})
-			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && batcher.curBuf.Len() == 0 {
+			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && !batcher.HasUncommitted() {
 				return flushUpserts()
 			}
 			return nil
@@ -425,7 +452,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 				ContentHash: hsync.ContentFingerprint(meta.KindSymlink, 0, target, nil),
 				Target:      target,
 			})
-			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && batcher.curBuf.Len() == 0 {
+			if len(pendingUpserts) >= snapOnlyUpsertBatchSize && !batcher.HasUncommitted() {
 				return flushUpserts()
 			}
 			return nil
@@ -528,9 +555,21 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			ContentHash: contentHash,
 			ExtentsJSON: extJSON,
 			SQLiteStamp: curSQLStamp,
+			PackSeq:     batcher.LastTouchedSeq(),
 		})
-		if len(pendingUpserts) >= snapOnlyUpsertBatchSize && batcher.curBuf.Len() == 0 {
+		if len(pendingUpserts)%snapOnlyUpsertBatchSize == 0 {
+			if err := batcher.DrainReady(); err != nil {
+				return err
+			}
+		}
+		if len(pendingUpserts) >= snapOnlyUpsertBatchSize && !batcher.HasUncommitted() {
 			if err := flushUpserts(); err != nil {
+				return err
+			}
+		} else if len(pendingUpserts) >= 65536 {
+			// Cap in-memory pendingUpserts at 64K entries (~12 MiB, > 2 concurrent 16K-blob packs)
+			// so 2-way async pack uploads never stall while keeping RAM tightly bounded for 1M+ file scans.
+			if err := batcher.Flush(ctx); err != nil {
 				return err
 			}
 		}

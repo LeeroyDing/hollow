@@ -27,7 +27,7 @@ const (
 	driveFilesAPI       = "https://www.googleapis.com/drive/v3/files"
 	driveUploadAPI      = "https://www.googleapis.com/upload/drive/v3/files"
 	driveFolderMime     = "application/vnd.google-apps.folder"
-	resumableChunkBytes = 16 * 1024 * 1024 // 16 MiB chunks: avoids timeouts on 30-50 Mbps uplinks
+	resumableChunkBytes = 32 * 1024 * 1024 // 32 MiB chunks: uploads a full 32 MiB pack in 1 single PUT RTT
 )
 
 type GDriveConfig struct {
@@ -120,9 +120,10 @@ type GDrive struct {
 	resumableChunk int
 	backoffBase    time.Duration
 
-	folderMu sync.Mutex
-	folders  map[string]string // "parentID/name" -> folderID
-	rootID   string            // vault root folder ID
+	folderMu       sync.Mutex
+	folders        map[string]string       // "parentID/name" -> folderID
+	folderInflight map[string]*folderCall  // per-key singleflight to avoid duplicate folder creation
+	rootID         string                  // vault root folder ID
 	packsID  string            // vault/packs folder ID
 	metaID   string            // vault/meta folder ID
 	syncID   string            // vault/sync folder ID (lazily ensured)
@@ -136,6 +137,12 @@ type GDrive struct {
 type syncListCall struct {
 	done chan struct{}
 	res  []SnapshotInfo
+	err  error
+}
+
+type folderCall struct {
+	done chan struct{}
+	id   string
 	err  error
 }
 
@@ -201,19 +208,34 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 		resumableChunk: resumableChunkBytes,
 		backoffBase:    300 * time.Millisecond,
 		folders:        make(map[string]string),
+		folderInflight: make(map[string]*folderCall),
 	}
 	// Ensure vault root, packs/, meta/ folders exist.
 	rootID, err := g.ensurePath(ctx, "root", strings.Split(strings.Trim(cfg.VaultFolder, "/"), "/"))
 	if err != nil {
 		return nil, fmt.Errorf("ensure vault folder %q: %w", cfg.VaultFolder, err)
 	}
-	packsID, err := g.ensureFolder(ctx, rootID, "packs")
-	if err != nil {
-		return nil, err
+	// Ensure packs/ and meta/ siblings concurrently (saves 1-2 RTTs on startup).
+	var (
+		packsID, metaID   string
+		packsErr, metaErr error
+		initWG            sync.WaitGroup
+	)
+	initWG.Add(2)
+	go func() {
+		defer initWG.Done()
+		packsID, packsErr = g.ensureFolder(ctx, rootID, "packs")
+	}()
+	go func() {
+		defer initWG.Done()
+		metaID, metaErr = g.ensureFolder(ctx, rootID, "meta")
+	}()
+	initWG.Wait()
+	if packsErr != nil {
+		return nil, packsErr
 	}
-	metaID, err := g.ensureFolder(ctx, rootID, "meta")
-	if err != nil {
-		return nil, err
+	if metaErr != nil {
+		return nil, metaErr
 	}
 	g.rootID = rootID
 	g.packsID = packsID
@@ -302,8 +324,37 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 		g.folderMu.Unlock()
 		return id, nil
 	}
+	if call, ok := g.folderInflight[key]; ok {
+		g.folderMu.Unlock()
+		select {
+		case <-call.done:
+			return call.id, call.err
+		case <-ctx.Done():
+			return "", ctx.Err()
+		}
+	}
+	call := &folderCall{done: make(chan struct{})}
+	if g.folderInflight == nil {
+		g.folderInflight = make(map[string]*folderCall)
+	}
+	g.folderInflight[key] = call
 	g.folderMu.Unlock()
 
+	id, err := g.ensureFolderUncached(ctx, parentID, name)
+
+	g.folderMu.Lock()
+	if err == nil {
+		g.folders[key] = id
+	}
+	delete(g.folderInflight, key)
+	call.id = id
+	call.err = err
+	close(call.done)
+	g.folderMu.Unlock()
+	return id, err
+}
+
+func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string) (string, error) {
 	// Search first
 	q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
 		strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
@@ -323,11 +374,7 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 		return "", err
 	}
 	if len(listRes.Files) > 0 {
-		id := listRes.Files[0].ID
-		g.folderMu.Lock()
-		g.folders[key] = id
-		g.folderMu.Unlock()
-		return id, nil
+		return listRes.Files[0].ID, nil
 	}
 
 	// Create folder
@@ -353,9 +400,6 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 	if err != nil {
 		return "", err
 	}
-	g.folderMu.Lock()
-	g.folders[key] = createRes.ID
-	g.folderMu.Unlock()
 	return createRes.ID, nil
 }
 
@@ -680,52 +724,101 @@ func (g *GDrive) ListPacks(ctx context.Context) ([]SnapshotInfo, error) {
 		pageToken = res.NextPageToken
 	}
 
-	var out []SnapshotInfo
+	if len(shardIDs) == 0 {
+		return nil, nil
+	}
+
+	lctx, lcancel := context.WithCancel(ctx)
+	defer lcancel()
+	ch := make(chan string, len(shardIDs))
 	for _, sid := range shardIDs {
-		pt := ""
-		for {
-			q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
-			u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
-			if pt != "" {
-				u += "&pageToken=" + url.QueryEscape(pt)
-			}
-			resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-				return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-			})
-			if err != nil {
-				return nil, err
-			}
-			var res struct {
-				NextPageToken string `json:"nextPageToken"`
-				Files         []struct {
-					ID           string `json:"id"`
-					Name         string `json:"name"`
-					Size         int64  `json:"size,string"`
-					ModifiedTime string `json:"modifiedTime"`
-				} `json:"files"`
-			}
-			err = json.NewDecoder(resp.Body).Decode(&res)
-			_ = resp.Body.Close()
-			if err != nil {
-				return nil, err
-			}
-			for _, f := range res.Files {
-				if !strings.HasSuffix(f.Name, ".hpk") {
-					continue
+		ch <- sid
+	}
+	close(ch)
+
+	var (
+		outMu    sync.Mutex
+		out      []SnapshotInfo
+		firstErr error
+		wg       sync.WaitGroup
+	)
+	workers := min(16, len(shardIDs))
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for sid := range ch {
+				if lctx.Err() != nil {
+					return
 				}
-				mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-				out = append(out, SnapshotInfo{
-					Name:     f.Name,
-					RemoteID: f.ID,
-					Size:     f.Size,
-					ModTime:  mt,
-				})
+				pt := ""
+				var local []SnapshotInfo
+				for {
+					q := fmt.Sprintf("'%s' in parents and trashed=false", sid)
+					u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=500"
+					if pt != "" {
+						u += "&pageToken=" + url.QueryEscape(pt)
+					}
+					resp, err := g.doWithRetry(lctx, func() (*http.Request, error) {
+						return http.NewRequestWithContext(lctx, http.MethodGet, u, nil)
+					})
+					if err != nil {
+						outMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							lcancel()
+						}
+						outMu.Unlock()
+						return
+					}
+					var res struct {
+						NextPageToken string `json:"nextPageToken"`
+						Files         []struct {
+							ID           string `json:"id"`
+							Name         string `json:"name"`
+							Size         int64  `json:"size,string"`
+							ModifiedTime string `json:"modifiedTime"`
+						} `json:"files"`
+					}
+					err = json.NewDecoder(resp.Body).Decode(&res)
+					_ = resp.Body.Close()
+					if err != nil {
+						outMu.Lock()
+						if firstErr == nil {
+							firstErr = err
+							lcancel()
+						}
+						outMu.Unlock()
+						return
+					}
+					for _, f := range res.Files {
+						if !strings.HasSuffix(f.Name, ".hpk") {
+							continue
+						}
+						mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+						local = append(local, SnapshotInfo{
+							Name:     f.Name,
+							RemoteID: f.ID,
+							Size:     f.Size,
+							ModTime:  mt,
+						})
+					}
+					if res.NextPageToken == "" {
+						break
+					}
+					pt = res.NextPageToken
+				}
+				if len(local) > 0 {
+					outMu.Lock()
+					out = append(out, local...)
+					outMu.Unlock()
+				}
 			}
-			if res.NextPageToken == "" {
-				break
-			}
-			pt = res.NextPageToken
-		}
+		}()
+	}
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
 	return out, nil
 }

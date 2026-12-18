@@ -572,6 +572,57 @@ func TestVFS_LinuxFUSE128KZipAndMP4SeekNoWholePackBlast(t *testing.T) {
 	}
 }
 
+// TestVFS_EOFTailCoalesces256KInOneGET verifies that Parquet/MP4/ZIP EOF footer probes
+// (e.g. read last 8B -> seek back 64 KiB -> read footer/CD/moov) coalesce into a single
+// 1-RTT 256 KiB tail Range GET with zero extra round trips on the follow-up footer read.
+func TestVFS_EOFTailCoalesces256KInOneGET(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 * 1024 * 1024
+	pcfg.TargetPackSize = 16 * 1024 * 1024
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	const fileSize = 16 * 1024 * 1024
+	raw, _ := crypto.RandomBytes(fileSize)
+	n, err := fs.CreateFile(1, "wide.parquet", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, raw, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	gets0 := backend.Stats().GetRequests.Load()
+	bytes0 := backend.Stats().GetBytes.Load()
+
+	// Step 1: DuckDB/ZIP reads last 8 bytes at EOF.
+	tail8 := make([]byte, 8)
+	if _, err := fs.ReadAt(ctx, n.Ino, tail8, fileSize-8); err != nil || !bytes.Equal(tail8, raw[fileSize-8:]) {
+		t.Fatalf("EOF 8B read failed: %v", err)
+	}
+	// Step 2: Follow-up footer / Central Dir / moov read 100 KiB before EOF MUST be a 0-GET cache hit!
+	footer := make([]byte, 64*1024)
+	footOff := int64(fileSize - 100*1024)
+	if _, err := fs.ReadAt(ctx, n.Ino, footer, footOff); err != nil || !bytes.Equal(footer, raw[footOff:footOff+int64(len(footer))]) {
+		t.Fatalf("EOF footer read failed: %v", err)
+	}
+
+	if gets := backend.Stats().GetRequests.Load() - gets0; gets != 1 {
+		t.Fatalf("expected 1 coalesced tail GET, got %d", gets)
+	}
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 160*1024 {
+		t.Fatalf("coalesced tail GET downloaded %.1f KiB (want <= 160 KiB)", float64(dl)/1024)
+	}
+}
+
 // Regression test verifying VFS Packer omits >= 64 KiB all-zero chunks on sparse large files
 // and reads them back bit-exact after cache eviction.
 func TestVFS_PackerSparseLargeFileZeroHoleElision(t *testing.T) {

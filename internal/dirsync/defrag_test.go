@@ -318,8 +318,9 @@ func TestDirsyncGear2Defrag60RoundsCompactsSpacePacksAndScatter(t *testing.T) {
 	if after1.dbPacks > 2 {
 		t.Fatalf("expected app.sqlite in <= 2 contiguous packs after Gear-2, got %d", after1.dbPacks)
 	}
-	if after1.treeShards != 16 {
-		t.Fatalf("expected exact 16 live tree shards after pruning, got %d", after1.treeShards)
+	wantShards := hsync.MerkleShardFanout(402) // 400 small files + app.sqlite + files/ dir
+	if after1.treeShards != wantShards {
+		t.Fatalf("expected exact %d live tree shards after pruning, got %d", wantShards, after1.treeShards)
 	}
 
 	// Full restore of the single defragmented snapshot must match disk bit-for-bit!

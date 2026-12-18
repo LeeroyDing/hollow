@@ -389,7 +389,7 @@ func (m *Manager) runGear2DefragLocked(
 		return nil
 	}
 
-	const fetchConcurrency = 8
+	const fetchConcurrency = 16
 	for _, wave := range waves {
 		var (
 			fetchMu   sync.Mutex

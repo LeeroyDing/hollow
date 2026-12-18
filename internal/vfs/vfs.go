@@ -1210,14 +1210,15 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		}
 
 		// Head (first 128 KiB) & Tail (last 128 KiB) frames of multi-extent large files carry
-		// MP4 moov atoms, EXIF thumbnails, PDF xrefs, and ZIP central directories -> high-priority metadata frames!
-		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
+		// MP4 moov atoms, Parquet footers, PDF xrefs, and ZIP EOCD+Central Directories -> high-priority metadata frames!
+		isTailEOF := len(exts) > 1 && idx == len(exts)-1 && offInBlob >= max(int64(0), ex.Length-128*1024)
+		isHeadTail := (len(exts) > 1 && idx == 0 && offInBlob < 128*1024) || isTailEOF
 
 		if isSequential && len(exts) > 1 {
 			f.scheduleSequentialPrefetch(exts, idx+1)
 		}
 
-		n, err := f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+		n, err := f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail, isTailEOF)
 		if err != nil && !snapView && ctx.Err() == nil {
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
@@ -1234,11 +1235,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 					ex = exts[idx]
 					offInBlob = curFileOff - ex.FileOffset
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
-					n, err = f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+					n, err = f.readFromBlob(ctx, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail, isTailEOF)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
 				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+				n, err = f.readFromBlob(ctx, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail, isTailEOF)
 			}
 		}
 		if err != nil {
@@ -1324,10 +1325,7 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 			st.inSeq = true
 			return true, 0
 		}
-		if st.readCount >= 2 && st.seqBytes >= 256*1024 {
-			if st.seqBytes >= 1024*1024 {
-				return false, 1024 * 1024
-			}
+		if st.readCount >= 2 && st.seqBytes >= 128*1024 {
 			return false, 512 * 1024
 		}
 		return false, 0
@@ -1732,7 +1730,7 @@ func (f *FS) allowDirWholePackPrefetch(parentIno int64) bool {
 	return true
 }
 
-func (f *FS) readFromBlob(ctx context.Context, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool) (int, error) {
+func (f *FS) readFromBlob(ctx context.Context, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool, isTailEOF bool) (int, error) {
 	// 1. Full blob cache hit (DRAM ring or local SSD).
 	if n, hit, err := f.cache.ReadBlob(b.Hash, offInBlob, dest); err == nil && hit {
 		f.Metrics.LocalHits.Add(1)
@@ -1789,6 +1787,15 @@ func (f *FS) readFromBlob(ctx context.Context, parentIno int64, b meta.Blob, off
 		kind := cache.KindNormal
 		if isHeadTail {
 			kind = cache.KindHeadTail
+		}
+		if isTailEOF {
+			// Coalesce multi-step EOF footer probes (Parquet footer+RG meta, MP4 moov, ZIP EOCD+CD)
+			// into a single 1-RTT Range GET covering the final 128 KiB of the file!
+			tailStart := max(int64(0), b.RawLen-128*1024)
+			tailStart = (tailStart / crypto.FramePlainSize) * crypto.FramePlainSize
+			if tailStart <= offInBlob {
+				return f.fetchFramesAt(ctx, b, tailStart, b.RawLen-tailStart, offInBlob, dest, kind)
+			}
 		}
 		return f.fetchFrames(ctx, b, offInBlob, dest, frameAhead, kind)
 	}
@@ -1867,7 +1874,11 @@ func (f *FS) fetchFrames(ctx context.Context, b meta.Blob, offInBlob int64, dest
 	if rem := b.RawLen - offInBlob; fetchLen > rem {
 		fetchLen = rem
 	}
-	sf, fps, coff, clen, err := crypto.FrameCipherRange(b.RawLen, offInBlob, fetchLen)
+	return f.fetchFramesAt(ctx, b, offInBlob, fetchLen, offInBlob, dest, kind)
+}
+
+func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen, readOff int64, dest []byte, kind cache.PutKind) (int, error) {
+	sf, fps, coff, clen, err := crypto.FrameCipherRange(b.RawLen, fetchOff, fetchLen)
 	if err != nil {
 		return 0, err
 	}
@@ -1893,8 +1904,8 @@ func (f *FS) fetchFrames(ctx context.Context, b meta.Blob, offInBlob int64, dest
 		return 0, err
 	}
 	plain := val.([]byte)
-	sliceStart := int(offInBlob - fps)
-	if sliceStart >= len(plain) {
+	sliceStart := int(readOff - fps)
+	if sliceStart < 0 || sliceStart >= len(plain) {
 		return 0, io.EOF
 	}
 	return copy(dest, plain[sliceStart:]), nil

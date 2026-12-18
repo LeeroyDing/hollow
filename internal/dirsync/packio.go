@@ -211,19 +211,44 @@ func (s enginePackSink) DeviceID() string {
 	return s.eng.DeviceID()
 }
 
-// packBatcher streams local files into deduplicated, encrypted TargetPackSize packs
-// and registers every pack with its sink BEFORE any metadata references its blobs.
-type packBatcher struct {
-	cfg       Config
-	sink      packSink
-	backend   store.Backend
-	blobCache *localBlobCache
-	onFlushed func() error
+const packBatcherMaxInFlight = 2
 
-	curPackID string
-	curBuf    bytes.Buffer
-	curBlobs  []hsync.BlobRecord
-	inCurPack map[string]bool
+// packBatcher streams local files into deduplicated, encrypted TargetPackSize packs
+// with a bounded async upload pool (max 3 concurrent packs in flight) and registers
+// every uploaded pack with its sink on the caller goroutine BEFORE metadata references its blobs.
+type readyPack struct {
+	seq uint64
+	rec hsync.PackRecord
+}
+
+type packBatcher struct {
+	cfg         Config
+	sink        packSink
+	backend     store.Backend
+	blobCache   *localBlobCache
+	onFlushed   func() error
+	onWatermark func(committedSeq uint64) error
+
+	curPackID      string
+	curPackSeq     uint64
+	nextPackSeq    uint64
+	lastTouchedSeq uint64
+	curBuf         bytes.Buffer
+	curBlobs       []hsync.BlobRecord
+	inCurPack      map[string]bool
+
+	committedSeqs      map[uint64]bool
+	committedWatermark uint64
+
+	sem          chan struct{}
+	wg           sync.WaitGroup
+	mu           sync.Mutex
+	inFlight     int
+	inFlightBlob map[string]int
+	ready        []readyPack
+	asyncErr     error
+	upCtx        context.Context
+	upCancel     context.CancelFunc
 
 	uploadedPacks   int
 	uploadedBytes   int64
@@ -236,16 +261,104 @@ func newPackBatcher(cfg Config, eng *hsync.Engine, backend store.Backend, cache 
 
 func newPackBatcherWithSink(cfg Config, sink packSink, backend store.Backend, cache *localBlobCache) *packBatcher {
 	return &packBatcher{
-		cfg:       cfg,
-		sink:      sink,
-		backend:   backend,
-		blobCache: cache,
-		inCurPack: make(map[string]bool),
+		cfg:           cfg,
+		sink:          sink,
+		backend:       backend,
+		blobCache:     cache,
+		inCurPack:     make(map[string]bool),
+		committedSeqs: make(map[uint64]bool),
+		sem:           make(chan struct{}, packBatcherMaxInFlight),
+		inFlightBlob:  make(map[string]int),
 	}
+}
+
+// LastTouchedSeq returns the highest pack sequence number referenced by blobs staged so far.
+// Entries tagged with this seq are safe to commit to SQLite once CommittedWatermark() >= seq.
+func (b *packBatcher) LastTouchedSeq() uint64 { return b.lastTouchedSeq }
+
+// CommittedWatermark returns the highest contiguous pack sequence W where all packs 1..W are durable.
+func (b *packBatcher) CommittedWatermark() uint64 { return b.committedWatermark }
+
+// HasUncommitted reports whether any staged or in-flight pack has not yet been durably registered.
+func (b *packBatcher) HasUncommitted() bool {
+	if b.curBuf.Len() > 0 {
+		return true
+	}
+	b.mu.Lock()
+	pending := b.inFlight > 0 || len(b.ready) > 0
+	b.mu.Unlock()
+	return pending
+}
+
+// Abort cancels and waits for any in-flight async pack uploads, then drains & checkpoints
+// any packs that already completed before cancellation (safe to defer on error paths).
+func (b *packBatcher) Abort() {
+	b.mu.Lock()
+	cancel := b.upCancel
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	b.wg.Wait()
+	b.mu.Lock()
+	b.upCtx = nil
+	b.upCancel = nil
+	b.mu.Unlock()
+	_ = b.drainReady()
+}
+
+func (b *packBatcher) isBlobInFlight(hashHex string) bool {
+	b.mu.Lock()
+	ok := b.inFlightBlob[hashHex] > 0
+	b.mu.Unlock()
+	return ok
+}
+
+// DrainReady registers completed async pack uploads on the caller goroutine (single-threaded SQLite/Engine access)
+// and advances the contiguous committedWatermark so crash-resume checkpoints can persist safely.
+func (b *packBatcher) DrainReady() error { return b.drainReady() }
+
+func (b *packBatcher) drainReady() error {
+	b.mu.Lock()
+	ready := b.ready
+	b.ready = nil
+	aerr := b.asyncErr
+	b.mu.Unlock()
+
+	prevWM := b.committedWatermark
+	for _, rp := range ready {
+		if err := b.sink.RegisterPack(rp.rec); err != nil {
+			return fmt.Errorf("register pack %s: %w", rp.rec.PackID, err)
+		}
+		b.uploadedPacks++
+		b.uploadedBytes += rp.rec.Size
+		b.committedSeqs[rp.seq] = true
+		b.mu.Lock()
+		for _, br := range rp.rec.Blobs {
+			if c := b.inFlightBlob[br.Hash]; c <= 1 {
+				delete(b.inFlightBlob, br.Hash)
+			} else {
+				b.inFlightBlob[br.Hash] = c - 1
+			}
+		}
+		b.mu.Unlock()
+	}
+	for b.committedSeqs[b.committedWatermark+1] {
+		b.committedWatermark++
+		delete(b.committedSeqs, b.committedWatermark)
+	}
+	if b.committedWatermark > prevWM && b.onWatermark != nil {
+		if err := b.onWatermark(b.committedWatermark); err != nil {
+			return err
+		}
+	}
+	return aerr
 }
 
 func (b *packBatcher) ensurePackLocked() {
 	if b.curPackID == "" {
+		b.nextPackSeq++
+		b.curPackSeq = b.nextPackSeq
 		b.curPackID = newPackID()
 	}
 }
@@ -278,6 +391,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 	type pendingChunk struct {
 		hashHex string
 		raw     []byte
+		rawLen  int64
 		enc     []byte
 		flags   uint8
 	}
@@ -293,7 +407,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 			BlobHash:   hHex,
 		})
 
-		alreadyHave := b.inCurPack[hHex]
+		alreadyHave := b.inCurPack[hHex] || b.isBlobInFlight(hHex)
 		if !alreadyHave {
 			if b.sink.CanDedupBlob(hHex) {
 				alreadyHave = true
@@ -321,13 +435,21 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 		if eerr != nil {
 			return eerr
 		}
-		rawCopy := make([]byte, n)
-		copy(rawCopy, chunk)
 		if !isMultiChunk && checkStability {
-			buffered = append(buffered, pendingChunk{hashHex: hHex, raw: rawCopy, enc: enc, flags: flags})
+			var rawCopy []byte
+			if b.blobCache != nil {
+				rawCopy = make([]byte, n)
+				copy(rawCopy, chunk)
+			}
+			buffered = append(buffered, pendingChunk{hashHex: hHex, raw: rawCopy, enc: enc, flags: flags, rawLen: int64(n)})
 			return nil
 		}
-		return b.appendEncryptedChunk(ctx, hHex, rawCopy, enc, flags)
+		var rawForCache []byte
+		if b.blobCache != nil {
+			rawForCache = make([]byte, n)
+			copy(rawForCache, chunk)
+		}
+		return b.appendEncryptedChunk(ctx, hHex, rawForCache, int64(n), enc, flags)
 	}); err != nil {
 		return nil, "", 0, 0, err
 	}
@@ -343,7 +465,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 	}
 
 	for _, pc := range buffered {
-		if err := b.appendEncryptedChunk(ctx, pc.hashHex, pc.raw, pc.enc, pc.flags); err != nil {
+		if err := b.appendEncryptedChunk(ctx, pc.hashHex, pc.raw, pc.rawLen, pc.enc, pc.flags); err != nil {
 			return nil, "", 0, 0, err
 		}
 	}
@@ -352,10 +474,10 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 	return extents, ch, fi1.Size(), fi1.ModTime().UnixNano(), nil
 }
 
-func (b *packBatcher) appendEncryptedChunk(ctx context.Context, hashHex string, raw, enc []byte, flags uint8) error {
+func (b *packBatcher) appendEncryptedChunk(ctx context.Context, hashHex string, raw []byte, rawLen int64, enc []byte, flags uint8) error {
 	b.ensurePackLocked()
 	if b.curBuf.Len() > 0 && int64(b.curBuf.Len()+len(enc)) > b.cfg.TargetPackSize+64*1024 {
-		if err := b.Flush(ctx); err != nil {
+		if err := b.enqueueCurPack(ctx); err != nil {
 			return err
 		}
 		b.ensurePackLocked()
@@ -367,52 +489,136 @@ func (b *packBatcher) appendEncryptedChunk(ctx context.Context, hashHex string, 
 		PackID:     b.curPackID,
 		PackOffset: off,
 		EncLen:     int64(len(enc)),
-		RawLen:     int64(len(raw)),
+		RawLen:     rawLen,
 		Flags:      flags,
 	})
 	b.inCurPack[hashHex] = true
-	b.blobCache.Put(hashHex, raw)
+	if b.curPackSeq > b.lastTouchedSeq {
+		b.lastTouchedSeq = b.curPackSeq
+	}
+	if b.blobCache != nil && len(raw) > 0 {
+		b.blobCache.Put(hashHex, raw)
+	}
 
 	const maxBlobsPerPack = 16384
 	if int64(b.curBuf.Len()) >= b.cfg.TargetPackSize || len(b.curBlobs) >= maxBlobsPerPack {
-		return b.Flush(ctx)
+		return b.enqueueCurPack(ctx)
 	}
 	return nil
 }
 
-// Flush uploads any staged encrypted blobs as an immutable pack and registers it in Engine.
-func (b *packBatcher) Flush(ctx context.Context) error {
+// enqueueCurPack hands the current sealed pack buffer to the bounded async uploader pool.
+func (b *packBatcher) enqueueCurPack(ctx context.Context) error {
+	if err := b.drainReady(); err != nil {
+		return err
+	}
 	if b.curBuf.Len() == 0 {
 		return nil
 	}
+
+	// Acquire bounded upload slot (backpressure keeps peak heap bounded at <= 3 packs).
+	select {
+	case b.sem <- struct{}{}:
+	case <-ctx.Done():
+		return ctx.Err()
+	}
+	if err := b.drainReady(); err != nil {
+		<-b.sem
+		return err
+	}
+
 	packID := b.curPackID
-	payload := b.curBuf.Bytes()
-	rid, err := b.backend.PutPack(ctx, packID, payload)
-	if err != nil {
-		return fmt.Errorf("upload pack %s: %w", packID, err)
+	packSeq := b.curPackSeq
+	// Trim payload to exact length if buffer over-grew by doubling, preventing 2x peak RSS spikes.
+	rawBytes := b.curBuf.Bytes()
+	var payload []byte
+	if cap(rawBytes) > len(rawBytes)+len(rawBytes)/4 {
+		payload = make([]byte, len(rawBytes))
+		copy(payload, rawBytes)
+	} else {
+		payload = rawBytes
 	}
-	blobs := make([]hsync.BlobRecord, len(b.curBlobs))
-	for i, br := range b.curBlobs {
-		br.RemoteID = rid
-		blobs[i] = br
-	}
-	if err := b.sink.RegisterPack(hsync.PackRecord{
-		PackID:       packID,
-		RemoteID:     rid,
-		Size:         int64(len(payload)),
-		BlobCount:    len(blobs),
-		CreatedNS:    b.cfg.NowFn().UnixNano(),
-		OriginDevice: b.sink.DeviceID(),
-		Blobs:        blobs,
-	}); err != nil {
-		return fmt.Errorf("register pack %s: %w", packID, err)
-	}
-	b.uploadedPacks++
-	b.uploadedBytes += int64(len(payload))
+	blobs := b.curBlobs
+	createdNS := b.cfg.NowFn().UnixNano()
+	originDev := b.sink.DeviceID()
+
+	// Hand ownership of payload & blobs to the uploader goroutine; start fresh buffer.
 	b.curPackID = ""
-	b.curBuf.Reset()
+	b.curPackSeq = 0
+	b.curBuf = bytes.Buffer{}
 	b.curBlobs = nil
 	b.inCurPack = make(map[string]bool)
+
+	b.mu.Lock()
+	if b.upCtx == nil {
+		b.upCtx, b.upCancel = context.WithCancel(ctx)
+	}
+	uctx := b.upCtx
+	b.inFlight++
+	for _, br := range blobs {
+		b.inFlightBlob[br.Hash]++
+	}
+	b.mu.Unlock()
+
+	b.wg.Add(1)
+	go func() {
+		defer b.wg.Done()
+		defer func() { <-b.sem }()
+
+		rid, err := b.backend.PutPack(uctx, packID, payload)
+		b.mu.Lock()
+		defer b.mu.Unlock()
+		b.inFlight--
+		if err != nil {
+			if b.asyncErr == nil {
+				b.asyncErr = fmt.Errorf("upload pack %s: %w", packID, err)
+				if b.upCancel != nil {
+					b.upCancel()
+				}
+			}
+			return
+		}
+		for i := range blobs {
+			blobs[i].RemoteID = rid
+		}
+		size := int64(len(payload))
+		payload = nil // release ciphertext buffer immediately upon PutPack completion
+		b.ready = append(b.ready, readyPack{
+			seq: packSeq,
+			rec: hsync.PackRecord{
+				PackID:       packID,
+				RemoteID:     rid,
+				Size:         size,
+				BlobCount:    len(blobs),
+				CreatedNS:    createdNS,
+				OriginDevice: originDev,
+				Blobs:        blobs,
+			},
+		})
+	}()
+	return nil
+}
+
+// Flush uploads any staged encrypted blobs, waits for all in-flight pack uploads to complete,
+// registers every pack with its sink, and invokes onFlushed once durable.
+func (b *packBatcher) Flush(ctx context.Context) error {
+	enqErr := b.enqueueCurPack(ctx)
+	b.wg.Wait()
+	b.mu.Lock()
+	cancel := b.upCancel
+	b.upCtx = nil
+	b.upCancel = nil
+	b.mu.Unlock()
+	if cancel != nil {
+		cancel()
+	}
+	drainErr := b.drainReady()
+	if enqErr != nil {
+		return enqErr
+	}
+	if drainErr != nil {
+		return drainErr
+	}
 	if b.onFlushed != nil {
 		if err := b.onFlushed(); err != nil {
 			return err

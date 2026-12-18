@@ -495,6 +495,8 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncRe
 		var flushErr error
 		if serr == nil {
 			flushErr = batcher.Flush(ctx)
+		} else {
+			batcher.Abort()
 		}
 		var postErr error
 		if fc.PostHook != "" {
