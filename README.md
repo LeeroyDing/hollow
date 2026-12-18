@@ -10,9 +10,9 @@ All devices share **one encrypted vault** with global BLAKE3 deduplication acros
 - **High-RTT pack engine**: Directory-grouped `16–64 MiB` `.hpk` packs eliminate per-file API storms; 64 KiB seekable frames and lazy COW `O_RDWR` keep remote random reads tiny.
 - **Local-speed metadata & writes**: SQLite WAL + local staging keep `ls`, `stat`, `rename`, and writes at local disk speed.
 - **Zero-copy offload**: Atomically moves folders into staging on the same volume, leaves a symlink/NTFS Junction behind, and frees space pack-by-pack.
-- **Production server backups & time-travel mounts**: Automatic live SQLite online backup (`sqlite3_backup` + WAL folding), native sparse files + FastCDC (64–256 KiB), `--snapshot-only` low-RAM direct mode (`< 35 MiB` peak heap at 100K+ files), interrupt-safe `--pre-hook`/`--post-hook`, and instant read-only `/.backups/<snapshot-id>/` mounting from any blank machine with only the master key.
-- **Serverless CRDT sync**: Per-device encrypted journals with cycle-free moves, conflict copies, and multi-device safe GC.
-- **Adaptive locality & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache, per-directory prefetch locality detection, zero-bandwidth dead-pack GC (Gear 1), zero-decrypt sparse/tiny pack defragmentation across Cloud and Backup snapshots (Gear 2), plus automatic checkpoint journal & Merkle shard pruning.
+- **Server backups & time-travel mounts**: Live SQLite online backup (`sqlite3_backup`), native sparse files + FastCDC, `--snapshot-only` direct mode (`30.8 MiB` peak heap at 100K files), interrupt-safe hooks, and instant read-only `/.backups/<id>/` mounting from any blank machine.
+- **Serverless CRDT sync**: Per-device encrypted journals with cycle-free moves, conflict copies, checkpoint journal pruning, and multi-device safe GC.
+- **Adaptive cache & zero-decrypt defrag**: DRAM + SSD `S3-GDSF V3` cache, per-directory prefetch locality, zero-bandwidth dead-pack GC (Gear 1), and zero-decrypt sparse/tiny pack defragmentation across Cloud and Backup snapshots (Gear 2).
 
 ## Install
 
@@ -87,7 +87,7 @@ hollow backup delete <snapshot-id>
 hollow status --json
 hollow gc --dry-run --scan-orphans --min-pack-mb 4
 hollow gc --dead-only                                                           # Gear 1: delete 0%-live packs (0 bytes transferred)
-hollow gc --min-live 0.60 --min-pack-mb 4                                       # Gear 2: compact sparse & tiny packs
+hollow gc --min-live 0.60 --min-pack-mb 4                                       # Gear 2: zero-decrypt defrag (Cloud & Backup)
 ```
 
 > Hollow never reads `.gitignore` automatically so untracked secrets (`.env`, keys) are never silently dropped; use `.hollowignore`, `--ignore-defaults`, or `--policy drop-caches` explicitly.
@@ -115,14 +115,15 @@ Measured offline against the same **800 ms RTT, 25 req/s, 100 Mbps** harsh-cloud
 
 | Workload | How Hollow Handles It | **Hollow** | **rclone + crypt** |
 |---|---|---:|---:|
-| Query 1 column of 1 row group in a 67 MiB Parquet (`pyarrow`) | Footer + column range fetched in 64 KiB seekable frames | **1.63 s / 202 KiB** (2 GETs) | 4.30 s / 7.64 MiB (10 GETs) |
-| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` 1-frame seek | Exact head/EOF `moov` + mid-file keyframe frames without multi-MiB over-read | **4.13 s / 893 KiB** (6 GETs) | 5.01 s / 47.5 MiB (25 GETs) |
-| Direct `sqlite3` `SELECT` on a 64 MiB cloud DB | Lazy COW on `O_RDWR` + 64 KiB frames (0 B fetched on `open()`) | **1.3 MiB** (6 GETs) | 32.1 MiB (25 GETs) |
-| Time-travel `sqlite3` on a 78 MiB historical WAL backup (`/.backups/`) | Blank-machine RO mount (`O_RDWR` -> `EROFS` -> `O_RDONLY`) + WAL->DELETE backup header | **8.06 s / 1.05 MiB** (0 restore) | N/A (must restore full DB) |
-| Extract 1 file from a 64 MiB cloud ZIP | Tail EOCD + entry fetched in 64 KiB frames without false prefetch | **1.67 s / 1.1 MiB** (3 GETs) | 5.51 s / 28.9 MiB (14 GETs) |
-| 128 MiB sparse disk image (4 MiB data) + 8×4 KiB random writes | `SEEK_DATA`/`SEEK_HOLE` + FastCDC (64–256 KiB) + sparse NTFS/APFS/XFS restore | **4.0 MiB** init / **1.2 MiB** delta | 128.0 MiB init / 128.0 MiB delta |
-| Live 32 MiB WAL SQLite DB + 20 KiB WAL append | Online `sqlite3_backup` folds WAL atomically (`integrity_check = ok`), skips `-wal`/`-shm` | **548 KiB** uploaded | 35.3 MiB (unsafe raw copy) |
-| 100K-file server backup (`--snapshot-only`) + 10-file incremental | Streaming SQLite baseline + V2 Merkle shards (no CRDT in RAM) + per-dir locality | **7.44 s** / **3.57 s** (`30.8 MiB` peak heap) | API storm |
+| Query 1 column of 1 row group in a 67 MiB Parquet (`pyarrow`) | Footer + column range in 64 KiB seekable frames | **1.63 s / 202 KiB** | 4.30 s / 7.64 MiB |
+| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` 1-frame seek | Exact head/EOF `moov` + mid-file keyframe frames | **4.13 s / 893 KiB** | 5.01 s / 47.5 MiB |
+| Direct `sqlite3` `SELECT` on a 64 MiB cloud DB | Lazy COW on `O_RDWR` + 64 KiB frames | **1.3 MiB** | 32.1 MiB |
+| Time-travel `sqlite3` on a 78 MiB historical WAL backup (`/.backups/`) | Blank-machine RO mount + WAL-normalized backup copy | **8.06 s / 1.05 MiB** | Full DB restore |
+| Extract 1 file from a 64 MiB cloud ZIP | Tail EOCD + entry fetched in 64 KiB frames | **1.67 s / 1.1 MiB** | 5.51 s / 28.9 MiB |
+| 128 MiB sparse disk image (4 MiB data) + 8×4 KiB random writes | `SEEK_DATA`/`SEEK_HOLE` + FastCDC + sparse restore | **4.0 MiB** / **1.2 MiB** | 128.0 MiB / 128.0 MiB |
+| Live 32 MiB WAL SQLite DB + 20 KiB WAL append | Online `sqlite3_backup` (`integrity_check = ok`), skips `-wal`/`-shm` | **548 KiB** | 35.3 MiB (unsafe copy) |
+| 100K-file server backup (`--snapshot-only`) + 10-file incremental | Streaming SQLite baseline + V2 Merkle shards | **7.44 s** / **3.57 s** (`30.8 MiB` heap) | API storm |
+| 60-round backup churn (keep 7) + `hollow gc` defrag | Zero-decrypt repack + locality re-clustering + atomic snapshot rewrite | **38.7 MiB / 3 packs** (`1.00x`) | No pack defrag |
 
 ### Deterministic Harsh-Cloud Benchmark
 
