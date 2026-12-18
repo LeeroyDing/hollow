@@ -120,10 +120,11 @@ type GDrive struct {
 	resumableChunk int
 	backoffBase    time.Duration
 
-	folderMu       sync.Mutex
-	folders        map[string]string       // "parentID/name" -> folderID
-	folderInflight map[string]*folderCall  // per-key singleflight to avoid duplicate folder creation
-	rootID         string                  // vault root folder ID
+	folderMu          sync.Mutex
+	folders           map[string]string      // "parentID/name" -> folderID
+	folderInflight    map[string]*folderCall // per-key singleflight to avoid duplicate folder creation
+	packsShardsLoaded bool                   // true once existing packs/<shard> subfolders are pre-cached
+	rootID            string                 // vault root folder ID
 	packsID  string            // vault/packs folder ID
 	metaID   string            // vault/meta folder ID
 	syncID   string            // vault/sync folder ID (lazily ensured)
@@ -240,6 +241,9 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 	g.rootID = rootID
 	g.packsID = packsID
 	g.metaID = metaID
+	// Pre-cache existing packs/<00..ff> shard folder IDs in 1 single LIST so PutPack never wastes
+	// an extra 800 ms lookup RTT per shard (and brand-new shards skip the lookup straight to CREATE).
+	_ = g.preloadPacksShards(ctx)
 	return g, nil
 }
 
@@ -354,27 +358,80 @@ func (g *GDrive) ensureFolder(ctx context.Context, parentID, name string) (strin
 	return id, err
 }
 
+func (g *GDrive) preloadPacksShards(ctx context.Context) error {
+	pageToken := ""
+	loaded := make(map[string]string)
+	for {
+		q := fmt.Sprintf("'%s' in parents and mimeType='%s' and trashed=false", g.packsID, driveFolderMime)
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=nextPageToken,files(id,name)&pageSize=500"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return err
+		}
+		var res struct {
+			NextPageToken string `json:"nextPageToken"`
+			Files         []struct {
+				ID   string `json:"id"`
+				Name string `json:"name"`
+			} `json:"files"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&res)
+		_ = resp.Body.Close()
+		if err != nil {
+			return err
+		}
+		for _, f := range res.Files {
+			if f.Name != "" && f.ID != "" {
+				loaded[g.packsID+"/"+f.Name] = f.ID
+			}
+		}
+		if res.NextPageToken == "" {
+			break
+		}
+		pageToken = res.NextPageToken
+	}
+	g.folderMu.Lock()
+	for k, id := range loaded {
+		g.folders[k] = id
+	}
+	g.packsShardsLoaded = true
+	g.folderMu.Unlock()
+	return nil
+}
+
 func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string) (string, error) {
-	// Search first
-	q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
-		strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
-	u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
-	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	})
-	if err != nil {
-		return "", err
-	}
-	var listRes struct {
-		Files []struct{ ID string `json:"id"` } `json:"files"`
-	}
-	err = json.NewDecoder(resp.Body).Decode(&listRes)
-	_ = resp.Body.Close()
-	if err != nil {
-		return "", err
-	}
-	if len(listRes.Files) > 0 {
-		return listRes.Files[0].ID, nil
+	// Skip the search LIST if we already preloaded every existing shard under packs/ (saves 1 RTT/shard!).
+	g.folderMu.Lock()
+	skipSearch := parentID == g.packsID && g.packsShardsLoaded
+	g.folderMu.Unlock()
+
+	if !skipSearch {
+		// Search first
+		q := fmt.Sprintf("name='%s' and '%s' in parents and mimeType='%s' and trashed=false",
+			strings.ReplaceAll(name, "'", "\\'"), parentID, driveFolderMime)
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&fields=files(id)&pageSize=1"
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
+		})
+		if err != nil {
+			return "", err
+		}
+		var listRes struct {
+			Files []struct{ ID string `json:"id"` } `json:"files"`
+		}
+		err = json.NewDecoder(resp.Body).Decode(&listRes)
+		_ = resp.Body.Close()
+		if err != nil {
+			return "", err
+		}
+		if len(listRes.Files) > 0 {
+			return listRes.Files[0].ID, nil
+		}
 	}
 
 	// Create folder
@@ -383,7 +440,7 @@ func (g *GDrive) ensureFolderUncached(ctx context.Context, parentID, name string
 		"mimeType": driveFolderMime,
 		"parents":  []string{parentID},
 	})
-	resp, err = g.doWithRetry(ctx, func() (*http.Request, error) {
+	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		req, err := http.NewRequestWithContext(ctx, http.MethodPost, g.filesAPI+"?fields=id", bytes.NewReader(metaBody))
 		if err != nil {
 			return nil, err

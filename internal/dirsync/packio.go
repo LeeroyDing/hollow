@@ -211,7 +211,7 @@ func (s enginePackSink) DeviceID() string {
 	return s.eng.DeviceID()
 }
 
-const packBatcherMaxInFlight = 2
+const packBatcherMaxInFlight = 3
 
 // packBatcher streams local files into deduplicated, encrypted TargetPackSize packs
 // with a bounded async upload pool (max 3 concurrent packs in flight) and registers

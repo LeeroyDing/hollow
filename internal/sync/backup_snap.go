@@ -105,17 +105,18 @@ func BackupTreeShardObjectPath(shardHash string) string {
 }
 
 // MerkleShardFanout returns the deterministic power-of-2 shard fanout for entryCount (max 512).
-// Small folders (<= BackupMerkleShardThreshold) fit cleanly in 1 shard to avoid tiny-shard churn.
+// Targets ~4K-8K entries (~250-400 KiB compressed) per shard so 100K-file backups upload all
+// 16 shards in a single parallel RTT wave while keeping 1M+ file backups O(1-shard) in RAM.
 func MerkleShardFanout(entryCount int) int {
 	if entryCount <= BackupMerkleShardThreshold {
 		return 1
 	}
 	switch {
-	case entryCount <= 32768:
-		return 16
 	case entryCount <= 131072:
-		return 64
+		return 16
 	case entryCount <= 524288:
+		return 64
+	case entryCount <= 2097152:
 		return 256
 	default:
 		return 512
