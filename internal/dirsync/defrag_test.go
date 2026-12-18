@@ -241,8 +241,11 @@ func TestDirsyncGear2Defrag60RoundsCompactsSpacePacksAndScatter(t *testing.T) {
 	if after7.packCount > 4 {
 		t.Fatalf("expected <= 4 compacted packs (keep 7), got %d (before=%d)", after7.packCount, before7.packCount)
 	}
-	if after7.dbPacks > 2 {
-		t.Fatalf("expected app.sqlite re-clustered into <= 2 contiguous packs, got %d (before=%d)", after7.dbPacks, before7.dbPacks)
+	// app.sqlite (~17-18 MiB > 16 MiB TargetPackSize) can legitimately span up to 3 packs
+	// (e.g. 1 untouched >=60%-live healthy pack + 2 repacked packs across a 16 MiB boundary),
+	// still down sharply from ~14 scattered packs before Gear-2.
+	if after7.dbPacks > 3 {
+		t.Fatalf("expected app.sqlite re-clustered into <= 3 contiguous packs, got %d (before=%d)", after7.dbPacks, before7.dbPacks)
 	}
 
 	// Verify ALL 7 retained snapshots are still intact on a blank VFS time-travel mount AND idle scan stays 0-op!
@@ -315,8 +318,8 @@ func TestDirsyncGear2Defrag60RoundsCompactsSpacePacksAndScatter(t *testing.T) {
 	if after1.packCount > 3 {
 		t.Fatalf("expected <= 3 packs for single snapshot after Gear-2, got %d", after1.packCount)
 	}
-	if after1.dbPacks > 2 {
-		t.Fatalf("expected app.sqlite in <= 2 contiguous packs after Gear-2, got %d", after1.dbPacks)
+	if after1.dbPacks > 3 {
+		t.Fatalf("expected app.sqlite in <= 3 contiguous packs after Gear-2, got %d", after1.dbPacks)
 	}
 	wantShards := hsync.MerkleShardFanout(402) // 400 small files + app.sqlite + files/ dir
 	if after1.treeShards != wantShards {
