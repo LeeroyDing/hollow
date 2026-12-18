@@ -111,19 +111,21 @@ hollow gc --min-live 0.60 --min-pack-mb 4                                       
 
 ### Workloads That Usually Break Cloud Drives
 
-Measured offline against the same **800 ms RTT, 25 req/s, 100 Mbps** harsh-cloud emulator (E2EE on macOS FSKit):
+All 4 tools run offline on **Linux FUSE3** with client-side E2EE against the same local harsh-cloud emulator (`scripts/harshcloud`: **800 ms RTT, 25 req/s quota, 100 Mbps bandwidth**) and identical high-entropy datasets:
 
-| Workload | How Hollow Handles It | **Hollow** | **rclone + crypt** |
-|---|---|---:|---:|
-| Query 1 column of 1 row group in a 67 MiB Parquet (`pyarrow`) | Footer + column range in 64 KiB seekable frames | **1.63 s / 202 KiB** | 4.30 s / 7.64 MiB |
-| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` 1-frame seek | Exact head/EOF `moov` + mid-file keyframe frames | **4.13 s / 893 KiB** | 5.01 s / 47.5 MiB |
-| Direct `sqlite3` `SELECT` on a 64 MiB cloud DB | Lazy COW on `O_RDWR` + 64 KiB frames | **1.3 MiB** | 32.1 MiB |
-| Time-travel `sqlite3` on a 78 MiB historical WAL backup (`/.backups/`) | Blank-machine RO mount + WAL-normalized backup copy | **8.06 s / 1.05 MiB** | Full DB restore |
-| Extract 1 file from a 64 MiB cloud ZIP | Tail EOCD + entry fetched in 64 KiB frames | **1.67 s / 1.1 MiB** | 5.51 s / 28.9 MiB |
-| 128 MiB sparse disk image (4 MiB data) + 8×4 KiB random writes | `SEEK_DATA`/`SEEK_HOLE` + FastCDC + sparse restore | **4.0 MiB** / **1.2 MiB** | 128.0 MiB / 128.0 MiB |
-| Live 32 MiB WAL SQLite DB + 20 KiB WAL append | Online `sqlite3_backup` (`integrity_check = ok`), skips `-wal`/`-shm` | **548 KiB** | 35.3 MiB (unsafe copy) |
-| 100K-file server backup (`--snapshot-only`) + 10-file incremental | Streaming SQLite baseline + V2 Merkle shards | **7.44 s** / **3.57 s** (`30.8 MiB` heap) | API storm |
-| 60-round backup churn (keep 7) + `hollow gc` defrag | Zero-decrypt repack + locality re-clustering + atomic snapshot rewrite | **38.7 MiB / 3 packs** (`1.00x`) | No pack defrag |
+| Workload | **Hollow** | **JuiceFS** | **rclone + crypt** | **Restic** |
+|---|---:|---:|---:|---:|
+| 64 MiB Parquet 1-col / 1-RG query (`duckdb`) | 2.46 s / **391 KiB** | 3.51 s / 28.0 MiB | 5.61 s / 20.7 MiB | **1.65 s** / 2.27 MiB |
+| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` | 5.01 s / **1.58 MiB** | 4.70 s / 20.7 MiB | 6.15 s / 66.8 MiB | **2.56 s** / 3.04 MiB |
+| Direct `sqlite3` `SELECT` on 64 MiB cloud DB | 2.44 s / **192 KiB** | 3.37 s / 20.0 MiB | 3.94 s / 47.0 MiB | **1.63 s** / 896 KiB |
+| Extract 1 file from 64 MiB cloud ZIP | 4.04 s / **2.88 MiB** | **1.71 s** / 8.13 MiB | 5.50 s / 39.5 MiB | 2.44 s / 3.84 MiB |
+| 128 MiB sparse image (4 MiB data) + 8×4 KiB delta | 4.01 / 1.07 MiB *(sparse restore)* | 4.00 MiB / **34 KiB** *(dense)* | 132 / 128 MiB *(dense)* | 4.00 / 3.76 MiB *(dense)* |
+| Live 32 MiB WAL SQLite DB + 20 KiB WAL append | **441 KiB** *(online `ok`)* | 32.2 MiB *(raw copy)* | 32.2 MiB *(raw copy)* | 33 KiB *(corrupt live)* |
+| Blank-machine RO `sqlite3` on WAL backup | **2.44 s / 254 KiB** | `disk I/O error` | — | Unsafe *(corrupt / drops WAL)* |
+| 100K-file backup + 10-file incr *(peak RSS)* | 47.9 / **9.5 s** (**93 / 38 MiB**) | Stalls (`39/100K` in 30 s) | Stalls (`288/100K` in 30 s) | **21.2** / 11.8 s (358 / 140 MiB) |
+| 60-round churn (keep 7) + GC / defrag *(40 MiB live)* | 142 s / **40.2 MiB** (**2 packs**) | No pack defrag (1,400 objs) | — | **49.9 s** / **40.1 MiB** (4 packs) |
+
+*Sparse restore checks actual allocated blocks on restore (`4.0 MiB` on Hollow vs `128.0 MiB` dense on JuiceFS/rclone/Restic; JuiceFS delta used in-place FUSE writes). Live WAL SQLite consistency was tested under a concurrent writer + `wal_checkpoint(PASSIVE)`: Hollow passed `PRAGMA integrity_check = ok` via online `sqlite3_backup` and normalized WAL headers for read-only `/.backups/` queries, whereas Restic's raw backup hit B-tree corruption and `?immutable=1` dropped uncommitted WAL rows. JuiceFS requires an external metadata DB and failed RO WAL queries with `disk I/O error`; rclone has no snapshots or pack defrag.*
 
 ### Deterministic Harsh-Cloud Benchmark
 
