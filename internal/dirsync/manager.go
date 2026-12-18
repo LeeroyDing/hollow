@@ -843,6 +843,12 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 	packs := m.eng.KnownPacks()
 	tombstonedAny := false
 	stateChanged := false
+	type crdtDelTask struct {
+		pk      hsync.PackRecord
+		canTomb bool
+		canHard bool
+	}
+	var crdtDelTasks []crdtDelTask
 	for _, pk := range packs {
 		canTomb, canHard, _ := m.eng.GCPackSafety(pk.PackID, backupPinned)
 		if canHard {
@@ -852,12 +858,9 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 				if canTomb {
 					m.eng.TombstonePack(pk.PackID)
 					tombstonedAny = true
+					stateChanged = true
 				}
-				if err := m.backend.Delete(ctx, pk.RemoteID); err != nil && !os.IsNotExist(err) {
-					return rep, fmt.Errorf("gc delete pack %s: %w", pk.PackID, err)
-				}
-				m.eng.MarkPackHardDeleted(pk.PackID)
-				stateChanged = true
+				crdtDelTasks = append(crdtDelTasks, crdtDelTask{pk: pk, canTomb: canTomb, canHard: true})
 			}
 			continue
 		}
@@ -867,11 +870,60 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 				m.eng.TombstonePack(pk.PackID)
 				tombstonedAny = true
 				stateChanged = true
-				_ = m.backend.Trash(ctx, pk.RemoteID)
+				crdtDelTasks = append(crdtDelTasks, crdtDelTask{pk: pk, canTomb: true, canHard: false})
 			}
 			continue
 		}
 		rep.SkippedUnsafe++
+	}
+	if len(crdtDelTasks) > 0 {
+		dctx, dcancel := context.WithCancel(ctx)
+		defer dcancel()
+		ch := make(chan crdtDelTask, len(crdtDelTasks))
+		for _, t := range crdtDelTasks {
+			ch <- t
+		}
+		close(ch)
+		var delMu sync.Mutex
+		var delErr error
+		var hardDone []string
+		workers := min(16, len(crdtDelTasks))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for t := range ch {
+					if dctx.Err() != nil {
+						return
+					}
+					if t.canHard {
+						if err := m.backend.Delete(dctx, t.pk.RemoteID); err != nil && !os.IsNotExist(err) {
+							delMu.Lock()
+							if delErr == nil {
+								delErr = fmt.Errorf("gc delete pack %s: %w", t.pk.PackID, err)
+								dcancel()
+							}
+							delMu.Unlock()
+							return
+						}
+						delMu.Lock()
+						hardDone = append(hardDone, t.pk.PackID)
+						delMu.Unlock()
+					} else {
+						_ = m.backend.Trash(dctx, t.pk.RemoteID)
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		for _, pid := range hardDone {
+			m.eng.MarkPackHardDeleted(pid)
+			stateChanged = true
+		}
+		if delErr != nil {
+			return rep, delErr
+		}
 	}
 
 	// Gear-1 for --snapshot-only packs.
@@ -882,6 +934,7 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 		}
 		crdtLive := m.eng.Project().LiveBlobs
 		nowNS := m.cfg.NowFn().UnixNano()
+		var deadSnapPacks []snapshotPackRow
 		for _, sp := range snapPacks {
 			if knownCRDT[sp.PackID] {
 				continue
@@ -905,12 +958,53 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 			rep.HardDeleted++
 			rep.ReclaimedBytes += sp.Size
 			if !dryRun {
-				if err := m.backend.Delete(ctx, sp.RemoteID); err != nil && !os.IsNotExist(err) {
-					return rep, fmt.Errorf("gc delete snapshot pack %s: %w", sp.PackID, err)
+				deadSnapPacks = append(deadSnapPacks, sp)
+			}
+		}
+		if len(deadSnapPacks) > 0 {
+			dctx, dcancel := context.WithCancel(ctx)
+			defer dcancel()
+			ch := make(chan snapshotPackRow, len(deadSnapPacks))
+			for _, sp := range deadSnapPacks {
+				ch <- sp
+			}
+			close(ch)
+			var delMu sync.Mutex
+			var delErr error
+			var deletedIDs []string
+			workers := min(16, len(deadSnapPacks))
+			var wg sync.WaitGroup
+			for w := 0; w < workers; w++ {
+				wg.Add(1)
+				go func() {
+					defer wg.Done()
+					for sp := range ch {
+						if dctx.Err() != nil {
+							return
+						}
+						if err := m.backend.Delete(dctx, sp.RemoteID); err != nil && !os.IsNotExist(err) {
+							delMu.Lock()
+							if delErr == nil {
+								delErr = fmt.Errorf("gc delete snapshot pack %s: %w", sp.PackID, err)
+								dcancel()
+							}
+							delMu.Unlock()
+							return
+						}
+						delMu.Lock()
+						deletedIDs = append(deletedIDs, sp.PackID)
+						delMu.Unlock()
+					}
+				}()
+			}
+			wg.Wait()
+			for _, pid := range deletedIDs {
+				if err := m.state.DeleteSnapshotPack(pid); err != nil {
+					return rep, fmt.Errorf("gc clean snapshot pack %s: %w", pid, err)
 				}
-				if err := m.state.DeleteSnapshotPack(sp.PackID); err != nil {
-					return rep, fmt.Errorf("gc clean snapshot pack %s: %w", sp.PackID, err)
-				}
+			}
+			if delErr != nil {
+				return rep, delErr
 			}
 		}
 	}

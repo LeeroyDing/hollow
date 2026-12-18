@@ -8,6 +8,7 @@ import (
 	"sort"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
@@ -838,26 +839,70 @@ func PruneUnreferencedBackupTrees(ctx context.Context, st ObjectStore, masterKey
 	if err != nil {
 		return 0, err
 	}
-	referenced := make(map[string]bool)
+	var liveSnaps []CloudObject
 	for _, o := range snapObjs {
-		if !strings.HasSuffix(o.Path, ".bsnap.enc") {
-			continue
+		if strings.HasSuffix(o.Path, ".bsnap.enc") {
+			liveSnaps = append(liveSnaps, o)
 		}
-		enc, gerr := st.GetObject(ctx, o.RemoteID)
-		if gerr != nil {
-			return 0, fmt.Errorf("read backup snapshot %s for tree pruning: %w", o.Path, gerr)
+	}
+
+	referenced := make(map[string]bool)
+	if len(liveSnaps) > 0 {
+		var refMu sync.Mutex
+		var readErr error
+		rctx, rcancel := context.WithCancel(ctx)
+		defer rcancel()
+		ch := make(chan CloudObject, len(liveSnaps))
+		for _, o := range liveSnaps {
+			ch <- o
 		}
-		snap, derr := DecodeBackupSnapshot(masterKey, enc)
-		if derr != nil {
-			return 0, fmt.Errorf("decode backup snapshot %s for tree pruning: %w", o.Path, derr)
+		close(ch)
+		workers := min(16, len(liveSnaps))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for o := range ch {
+					if rctx.Err() != nil {
+						return
+					}
+					enc, gerr := st.GetObject(rctx, o.RemoteID)
+					if gerr != nil {
+						refMu.Lock()
+						if readErr == nil {
+							readErr = fmt.Errorf("read backup snapshot %s for tree pruning: %w", o.Path, gerr)
+							rcancel()
+						}
+						refMu.Unlock()
+						return
+					}
+					snap, derr := DecodeBackupSnapshot(masterKey, enc)
+					if derr != nil {
+						refMu.Lock()
+						if readErr == nil {
+							readErr = fmt.Errorf("decode backup snapshot %s for tree pruning: %w", o.Path, derr)
+							rcancel()
+						}
+						refMu.Unlock()
+						return
+					}
+					refMu.Lock()
+					for _, sh := range snap.TreeShards {
+						referenced[BackupTreeShardObjectPath(sh)] = true
+					}
+					refMu.Unlock()
+				}
+			}()
 		}
-		for _, sh := range snap.TreeShards {
-			referenced[BackupTreeShardObjectPath(sh)] = true
+		wg.Wait()
+		if readErr != nil {
+			return 0, readErr
 		}
 	}
 
 	now := time.Now()
-	pruned := 0
+	var deadTrees []CloudObject
 	for _, o := range treeObjs {
 		if !strings.HasSuffix(o.Path, ".tree.enc") || referenced[o.Path] {
 			continue
@@ -865,11 +910,36 @@ func PruneUnreferencedBackupTrees(ctx context.Context, st ObjectStore, masterKey
 		if grace > 0 && !o.ModTime.IsZero() && now.Sub(o.ModTime) < grace {
 			continue
 		}
-		if derr := st.DeleteObject(ctx, o.RemoteID); derr == nil {
-			pruned++
-		}
+		deadTrees = append(deadTrees, o)
 	}
-	return pruned, nil
+	if len(deadTrees) == 0 {
+		return 0, nil
+	}
+
+	var pruned atomic.Int64
+	delCh := make(chan CloudObject, len(deadTrees))
+	for _, o := range deadTrees {
+		delCh <- o
+	}
+	close(delCh)
+	workers := min(16, len(deadTrees))
+	var delWG sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		delWG.Add(1)
+		go func() {
+			defer delWG.Done()
+			for o := range delCh {
+				if ctx.Err() != nil {
+					return
+				}
+				if derr := st.DeleteObject(ctx, o.RemoteID); derr == nil {
+					pruned.Add(1)
+				}
+			}
+		}()
+	}
+	delWG.Wait()
+	return int(pruned.Load()), nil
 }
 
 // LoadedBackupSnapshot bundles a decoded backup snapshot root with its cloud RemoteID

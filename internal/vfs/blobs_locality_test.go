@@ -493,6 +493,85 @@ func TestVFS_RemoteSQLiteAndZipNoFalseSequentialPrefetch(t *testing.T) {
 	}
 }
 
+// TestVFS_LinuxFUSE128KZipAndMP4SeekNoWholePackBlast verifies that Linux FUSE3's 128 KiB read
+// granularity does not false-trigger 16-32 MiB whole-pack sequential prefetch when extracting a
+// 1 MiB ZIP entry or decoding a ~1.2 MiB MP4 GOP after an EOF moov/EOCD seek, while still
+// escalating cleanly once sustained post-seek playback exceeds 4 MiB.
+func TestVFS_LinuxFUSE128KZipAndMP4SeekNoWholePackBlast(t *testing.T) {
+	ctx := context.Background()
+	pcfg := pack.DefaultConfig()
+	pcfg.ChunkSize = 4 * 1024 * 1024
+	pcfg.TargetPackSize = 16 * 1024 * 1024
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs, backend := newSlowTestFS(t, pcfg, 0)
+
+	const fileSize = 32 * 1024 * 1024
+	raw, _ := crypto.RandomBytes(fileSize)
+	n, err := fs.CreateFile(1, "media_or_zip.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, raw, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Simulate EOF moov/EOCD seek followed by 10 x 128 KiB (1.25 MiB) contiguous reads at mid-file.
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	whole0 := fs.Metrics.WholePackFetches.Load()
+	bytes0 := backend.Stats().GetBytes.Load()
+	gets0 := backend.Stats().GetRequests.Load()
+
+	// Head probe + EOF moov/EOCD.
+	for _, r := range []struct{ off, sz int64 }{
+		{0, 64 * 1024},
+		{fileSize - 64*1024, 64 * 1024},
+	} {
+		buf := make([]byte, r.sz)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, r.off); err != nil || !bytes.Equal(buf, raw[r.off:r.off+r.sz]) {
+			t.Fatalf("head/tail probe off=%d failed: %v", r.off, err)
+		}
+	}
+	// Mid-file 1.25 MiB burst in Linux FUSE3 128 KiB reads.
+	const midStart = 12 * 1024 * 1024
+	for i := int64(0); i < 10; i++ {
+		off := midStart + i*128*1024
+		buf := make([]byte, 128*1024)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, off); err != nil || !bytes.Equal(buf, raw[off:off+128*1024]) {
+			t.Fatalf("mid burst read off=%d failed: %v", off, err)
+		}
+	}
+	fs.WaitPrefetch()
+
+	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp != 0 {
+		t.Fatalf("1.25 MiB post-seek burst false-triggered %d whole-pack prefetches!", wp)
+	}
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 2500*1024 {
+		t.Fatalf("1.25 MiB post-seek burst downloaded %.2f MiB (expected <= 2.4 MiB)", float64(dl)/(1<<20))
+	}
+	if gets := backend.Stats().GetRequests.Load() - gets0; gets > 7 {
+		t.Fatalf("1.25 MiB post-seek burst took %d GETs (expected <= 7 with framed ramp)", gets)
+	}
+
+	// Continuing to stream past 4 MiB from midStart MUST escalate cleanly to whole-pack prefetch!
+	for i := int64(10); i < 48; i++ {
+		off := midStart + i*128*1024
+		buf := make([]byte, 128*1024)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, off); err != nil || !bytes.Equal(buf, raw[off:off+128*1024]) {
+			t.Fatalf("sustained stream read off=%d failed: %v", off, err)
+		}
+	}
+	fs.WaitPrefetch()
+	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp == 0 {
+		t.Fatalf("sustained >4 MiB post-seek stream failed to engage whole-pack prefetch")
+	}
+}
+
 // Regression test verifying VFS Packer omits >= 64 KiB all-zero chunks on sparse large files
 // and reads them back bit-exact after cache eviction.
 func TestVFS_PackerSparseLargeFileZeroHoleElision(t *testing.T) {

@@ -518,9 +518,24 @@ func (m *Manager) runGear2DefragLocked(
 	}
 
 	// 4. Atomically rewrite every live BackupSnapshot referencing any moved blob.
-	//    Share rewrittenShardMap across ALL snapshots so shared V2 shards are uploaded ONCE!
+	//    Phase 4a: Encode all unique dirty V2 shards and upload them concurrently (bounded workers).
+	//    Phase 4b: Replace all affected V1/V2 snapshot manifests concurrently ONLY AFTER every shard is durable.
 	rewrittenShardMap := make(map[string]string)
 	rewrittenFolders := make(map[string]bool)
+
+	type shardUpload struct {
+		newHash string
+		enc     []byte
+	}
+	var shardUploads []shardUpload
+	uploadedNewHash := make(map[string]bool)
+
+	type snapReplaceTask struct {
+		remoteID string
+		snap     hsync.BackupSnapshot
+		folderID string
+	}
+	var snapReplaces []snapReplaceTask
 
 	for _, ls := range loadedSnaps {
 		sn := ls.Snap
@@ -553,7 +568,6 @@ func (m *Manager) runGear2DefragLocked(
 					rewrittenShardMap[oldHash] = oldHash
 					continue
 				}
-				// Clone shard with updated BlobRecords and upload content-addressed new shard.
 				newBlobs := make(map[string]hsync.BlobRecord, len(sh.Blobs))
 				for h, br := range sh.Blobs {
 					if nb, moved := movedBlobs[h]; moved {
@@ -571,8 +585,9 @@ func (m *Manager) runGear2DefragLocked(
 					return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: encode rewritten shard %s: %w", oldHash, eerr)
 				}
 				if newHash != oldHash {
-					if _, perr := m.syncStore.PutObject(ctx, hsync.BackupTreeShardObjectPath(newHash), enc); perr != nil {
-						return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: upload rewritten shard %s: %w", newHash, perr)
+					if !uploadedNewHash[newHash] {
+						uploadedNewHash[newHash] = true
+						shardUploads = append(shardUploads, shardUpload{newHash: newHash, enc: enc})
 					}
 					snapChanged = true
 				}
@@ -582,13 +597,11 @@ func (m *Manager) runGear2DefragLocked(
 			if snapChanged {
 				cpSnap := *sn
 				cpSnap.TreeShards = newShardList
-				if _, rerr := hsync.ReplaceBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, ls.RemoteID, &cpSnap); rerr != nil {
-					return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: replace V2 snapshot %s: %w", sn.ID, rerr)
-				}
-				rep.RewrittenSnapshots++
-				if sn.FolderID != "" {
-					rewrittenFolders[sn.FolderID] = true
-				}
+				snapReplaces = append(snapReplaces, snapReplaceTask{
+					remoteID: ls.RemoteID,
+					snap:     cpSnap,
+					folderID: sn.FolderID,
+				})
 			}
 		} else {
 			snapChanged := false
@@ -609,11 +622,96 @@ func (m *Manager) runGear2DefragLocked(
 					}
 				}
 				cpSnap.Blobs = newBlobs
-				if _, rerr := hsync.ReplaceBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, ls.RemoteID, &cpSnap); rerr != nil {
-					return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: replace V1 snapshot %s: %w", sn.ID, rerr)
-				}
-				rep.RewrittenSnapshots++
+				snapReplaces = append(snapReplaces, snapReplaceTask{
+					remoteID: ls.RemoteID,
+					snap:     cpSnap,
+				})
 			}
+		}
+	}
+
+	// Phase 4a: Upload all rewritten V2 tree shards in parallel.
+	if len(shardUploads) > 0 {
+		uctx, ucancel := context.WithCancel(ctx)
+		defer ucancel()
+		ch := make(chan shardUpload, len(shardUploads))
+		for _, su := range shardUploads {
+			ch <- su
+		}
+		close(ch)
+		var upMu sync.Mutex
+		var upErr error
+		workers := min(16, len(shardUploads))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for su := range ch {
+					if uctx.Err() != nil {
+						return
+					}
+					if _, perr := m.syncStore.PutObject(uctx, hsync.BackupTreeShardObjectPath(su.newHash), su.enc); perr != nil {
+						upMu.Lock()
+						if upErr == nil {
+							upErr = fmt.Errorf("defrag: upload rewritten shard %s: %w", su.newHash, perr)
+							ucancel()
+						}
+						upMu.Unlock()
+						return
+					}
+				}
+			}()
+		}
+		wg.Wait()
+		if upErr != nil {
+			return crdtStateChanged, crdtTombstoned, upErr
+		}
+	}
+
+	// Phase 4b: Replace all affected snapshot manifests in parallel.
+	if len(snapReplaces) > 0 {
+		rctx, rcancel := context.WithCancel(ctx)
+		defer rcancel()
+		ch := make(chan snapReplaceTask, len(snapReplaces))
+		for _, sr := range snapReplaces {
+			ch <- sr
+		}
+		close(ch)
+		var rMu sync.Mutex
+		var rErr error
+		workers := min(8, len(snapReplaces))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for sr := range ch {
+					if rctx.Err() != nil {
+						return
+					}
+					sCopy := sr.snap
+					if _, rerr := hsync.ReplaceBackupSnapshot(rctx, m.syncStore, m.cfg.MasterKey, sr.remoteID, &sCopy); rerr != nil {
+						rMu.Lock()
+						if rErr == nil {
+							rErr = fmt.Errorf("defrag: replace snapshot %s: %w", sr.snap.ID, rerr)
+							rcancel()
+						}
+						rMu.Unlock()
+						return
+					}
+					rMu.Lock()
+					rep.RewrittenSnapshots++
+					if sr.folderID != "" {
+						rewrittenFolders[sr.folderID] = true
+					}
+					rMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		if rErr != nil {
+			return crdtStateChanged, crdtTombstoned, rErr
 		}
 	}
 
@@ -628,33 +726,77 @@ func (m *Manager) runGear2DefragLocked(
 		}
 	}
 
-	// 5. Remove superseded old packs (ONLY AFTER all new packs & snapshots are durably committed!).
+	// 5. Remove superseded old packs in parallel (ONLY AFTER all new packs & snapshots are durably committed!).
 	var deletedOldBytes int64
-	for _, oldP := range repackPacks {
-		if oldP.isCRDT {
-			m.eng.TombstonePack(oldP.packID)
-			crdtTombstoned = true
-			crdtStateChanged = true
-			if oldP.canHard {
-				if derr := m.backend.Delete(ctx, oldP.remoteID); derr != nil && !os.IsNotExist(derr) {
-					return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: delete old CRDT pack %s: %w", oldP.packID, derr)
+	if len(repackPacks) > 0 {
+		for _, oldP := range repackPacks {
+			if oldP.isCRDT {
+				m.eng.TombstonePack(oldP.packID)
+				crdtTombstoned = true
+				crdtStateChanged = true
+			}
+		}
+		dctx, dcancel := context.WithCancel(ctx)
+		defer dcancel()
+		ch := make(chan *defragPackInfo, len(repackPacks))
+		for _, oldP := range repackPacks {
+			ch <- oldP
+		}
+		close(ch)
+		var delMu sync.Mutex
+		var delErr error
+		var donePacks []*defragPackInfo
+		workers := min(16, len(repackPacks))
+		var wg sync.WaitGroup
+		for w := 0; w < workers; w++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for oldP := range ch {
+					if dctx.Err() != nil {
+						return
+					}
+					if oldP.isCRDT && !oldP.canHard {
+						_ = m.backend.Trash(dctx, oldP.remoteID)
+						delMu.Lock()
+						donePacks = append(donePacks, oldP)
+						delMu.Unlock()
+						continue
+					}
+					if derr := m.backend.Delete(dctx, oldP.remoteID); derr != nil && !os.IsNotExist(derr) {
+						delMu.Lock()
+						if delErr == nil {
+							delErr = fmt.Errorf("defrag: delete old pack %s: %w", oldP.packID, derr)
+							dcancel()
+						}
+						delMu.Unlock()
+						return
+					}
+					delMu.Lock()
+					donePacks = append(donePacks, oldP)
+					delMu.Unlock()
 				}
-				m.eng.MarkPackHardDeleted(oldP.packID)
+			}()
+		}
+		wg.Wait()
+		for _, oldP := range donePacks {
+			if oldP.isCRDT {
+				if oldP.canHard {
+					m.eng.MarkPackHardDeleted(oldP.packID)
+					rep.HardDeleted++
+					deletedOldBytes += oldP.size
+				} else {
+					rep.TombstonedPacks++
+				}
+			} else {
+				_, _ = m.state.db.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, oldP.packID)
+				_, _ = m.state.db.Exec(`DELETE FROM snapshot_blobs WHERE pack_id = ?`, oldP.packID)
 				rep.HardDeleted++
 				deletedOldBytes += oldP.size
-			} else {
-				_ = m.backend.Trash(ctx, oldP.remoteID)
-				rep.TombstonedPacks++
 			}
-		} else {
-			if derr := m.backend.Delete(ctx, oldP.remoteID); derr != nil && !os.IsNotExist(derr) {
-				return crdtStateChanged, crdtTombstoned, fmt.Errorf("defrag: delete old snapshot pack %s: %w", oldP.packID, derr)
-			}
-			// Remove old pack row only (snapshot_blobs already point at the new pack!).
-			_, _ = m.state.db.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, oldP.packID)
-			_, _ = m.state.db.Exec(`DELETE FROM snapshot_blobs WHERE pack_id = ?`, oldP.packID)
-			rep.HardDeleted++
-			deletedOldBytes += oldP.size
+		}
+		if delErr != nil {
+			return crdtStateChanged, crdtTombstoned, delErr
 		}
 	}
 
