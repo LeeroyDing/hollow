@@ -115,15 +115,15 @@ All 4 tools run offline on **Linux FUSE3** with client-side E2EE against the sam
 
 | Workload | **Hollow** | **JuiceFS** | **rclone + crypt** | **Restic** |
 |---|---:|---:|---:|---:|
-| 64 MiB Parquet 1-col / 1-RG query (`duckdb`) | 2.45 s / **2.19 MiB** | 3.51 s / 28.0 MiB | 5.61 s / 20.7 MiB | **1.65 s** / 2.27 MiB |
-| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` | 2.65 s / **2.35 MiB** | 4.70 s / 20.7 MiB | 6.15 s / 66.8 MiB | **2.56 s** / 3.04 MiB |
-| Direct `sqlite3` `SELECT` on 64 MiB cloud DB | **1.62 s** / 3.00 MiB | 3.37 s / 20.0 MiB | 3.94 s / 47.0 MiB | 1.63 s / **896 KiB** |
-| Extract 1 file from 64 MiB cloud ZIP | 2.44 s / **2.01 MiB** | **1.71 s** / 8.13 MiB | 5.50 s / 39.5 MiB | 2.44 s / 3.84 MiB |
+| 64 MiB Parquet 1-col / 1-RG query (`duckdb`) | 2.47 s / **327 KiB** | 3.51 s / 28.0 MiB | 5.61 s / 20.7 MiB | **1.65 s** / 2.27 MiB |
+| 60 MiB MP4 (`moov` at EOF): `ffprobe` + `ffmpeg -ss 30` | 3.35 s / **1.85 MiB** | 4.70 s / 20.7 MiB | 6.15 s / 66.8 MiB | **2.56 s** / 3.04 MiB |
+| Direct `sqlite3` `SELECT` on 64 MiB cloud DB | 2.43 s / **192 KiB** | 3.37 s / 20.0 MiB | 3.94 s / 47.0 MiB | **1.63 s** / 896 KiB |
+| Extract 1 file from 64 MiB cloud ZIP | 2.44 s / **1.38 MiB** | **1.71 s** / 8.13 MiB | 5.50 s / 39.5 MiB | 2.44 s / 3.84 MiB |
 | 128 MiB sparse image (4 MiB data) + 8×4 KiB delta | 4.01 / 1.07 MiB *(sparse restore)* | 4.00 MiB / **34 KiB** *(dense)* | 132 / 128 MiB *(dense)* | 4.00 / 3.76 MiB *(dense)* |
 | Live 32 MiB WAL SQLite DB + 20 KiB WAL append | **441 KiB** *(online `ok`)* | 32.2 MiB *(raw copy)* | 32.2 MiB *(raw copy)* | 33 KiB *(corrupt live)* |
-| Blank-machine RO `sqlite3` on WAL backup | **2.43 s / 397 KiB** | `disk I/O error` | — | Unsafe *(corrupt / drops WAL)* |
-| 100K-file backup + 10-file incr *(peak RSS)* | 24.3 / **8.8 s** (**287 / 67 MiB**) | Stalls (`39/100K` in 30 s) | Stalls (`288/100K` in 30 s) | **21.2** / 11.8 s (358 / 140 MiB) |
-| 60-round churn (keep 7) + GC / defrag *(40 MiB live)* | **42.6 s** / **40.1 MiB** (**2 packs**) | No pack defrag (1,400 objs) | — | 49.9 s / **40.1 MiB** (4 packs) |
+| Blank-machine RO `sqlite3` on WAL backup | **2.44 s / 344 KiB** | `disk I/O error` | — | Unsafe *(corrupt / drops WAL)* |
+| 100K-file backup + 10-file incr *(peak RSS)* | 26.2 / **8.6 s** (**228 / 36 MiB**) | Stalls (`39/100K` in 30 s) | Stalls (`288/100K` in 30 s) | **21.2** / 11.8 s (358 / 140 MiB) |
+| 60-round churn (keep 7) + GC / defrag *(40 MiB live)* | **42.5 s** / **40.1 MiB** (**2 packs**) | No pack defrag (1,400 objs) | — | 49.9 s / **40.1 MiB** (4 packs) |
 
 *Sparse restore checks actual allocated blocks on restore (`4.0 MiB` on Hollow vs `128.0 MiB` dense on JuiceFS/rclone/Restic; JuiceFS delta used in-place FUSE writes). Live WAL SQLite consistency was tested under a concurrent writer + `wal_checkpoint(PASSIVE)`: Hollow passed `PRAGMA integrity_check = ok` via online `sqlite3_backup` and normalized WAL headers for read-only `/.backups/` queries, whereas Restic's raw backup hit B-tree corruption and `?immutable=1` dropped uncommitted WAL rows. JuiceFS requires an external metadata DB and failed RO WAL queries with `disk I/O error`; rclone has no snapshots or pack defrag.*
 
@@ -133,14 +133,14 @@ All 4 tools run offline on **Linux FUSE3** with client-side E2EE enabled against
 
 | Workload (Cold Cache) | **Hollow** | **JuiceFS** | **rclone + crypt** | **Restic** |
 |---|---:|---:|---:|---:|
-| Upload 200 x 64 KiB | **6.11 s** | 10.56 s | 24.28 s | 12.02 s |
+| Upload 200 x 64 KiB | **5.61 s** | 10.56 s | 24.28 s | 12.02 s |
 | Cold `ls -la` (200 files) | **0.01 s** | **0.01 s** | 2.50 s | 0.95 s |
-| Cold serial read (30 thumbnails) | **1.92 s** | 24.22 s | 24.21 s | 24.20 s |
-| Cold 16-way concurrent (100 thumbnails) | **1.12 s** | 5.68 s | 7.27 s | 16.10 s |
-| Cold 4 KiB random read (32 ops @ 16-way) | **1.63 s** | 7.62 s | 12.42 s | 10.85 s |
-| Random-read wire traffic (32 x 4 KiB) | **4.8 MiB** | 84.0 MiB | 100.1 MiB | 53.3 MiB |
-| Cold sequential read (64 MiB) | 8.9 MB/s | **9.1 MB/s** | 7.5 MB/s | 1.7 MB/s |
-| Warm re-read (30 thumbnails) | **0.004 s** | 0.006 s | 0.042 s | 25.03 s |
+| Cold serial read (30 thumbnails) | **1.90 s** | 24.22 s | 24.21 s | 24.20 s |
+| Cold 16-way concurrent (100 thumbnails) | **1.10 s** | 5.68 s | 7.27 s | 16.10 s |
+| Cold 4 KiB random read (32 ops @ 16-way) | **1.62 s** | 7.62 s | 12.42 s | 10.85 s |
+| Random-read wire traffic (32 x 4 KiB) | **1.9 MiB** | 84.0 MiB | 100.1 MiB | 53.3 MiB |
+| Cold sequential read (64 MiB) | 8.7 MB/s | **9.1 MB/s** | 7.5 MB/s | 1.7 MB/s |
+| Warm re-read (30 thumbnails) | **0.005 s** | 0.006 s | 0.042 s | 25.03 s |
 | Foreground `rm -rf` (100 files) | **0.02 s** | **0.02 s** | 80.54 s | — |
 
 *Restic mount is read-only (`rm -rf` not applicable). JuiceFS used SQLite local metadata + S3 + RSA E2EE; rclone used S3 + crypt + `--vfs-cache-mode full --use-server-modtime`; Restic used REST Server v2.*
