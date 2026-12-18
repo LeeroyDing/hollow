@@ -649,13 +649,18 @@ func TestVFS_HighRTTEvidenceBasedForwardReadAheadAndCoalescing(t *testing.T) {
 	}
 
 	// 3. Multi-stream preservation: 64 KiB at head (384 KiB forward) -> EOF 4 KiB probe -> resume head
-	//    continues stream 0 cleanly with 0 extra GETs for [64K..320K).
+	//    continues stream 0 cleanly with 0 extra GETs for [64K..320K), while ONLY the requested 64 KiB
+	//    head frame (not the 320 KiB speculative read-ahead suffix!) is written to SSD Main.
 	_, _, _ = fs.Evict("/")
 	fs.ResetColdReadState()
 	getsMS0 := backend.Stats().GetRequests.Load()
+	ssdWr0 := fs.Cache().Stats().SSDWriteBytes
 	h0 := make([]byte, 64*1024)
 	if _, err := fs.ReadAt(ctx, n.Ino, h0, 0); err != nil || !bytes.Equal(h0, raw[:64*1024]) {
 		t.Fatalf("head0 read failed: %v", err)
+	}
+	if ssdDelta := fs.Cache().Stats().SSDWriteBytes - ssdWr0; ssdDelta > 64*1024 {
+		t.Fatalf("64 KiB head read wrote %d bytes to SSD (speculative read-ahead leaked past KindPrefetch!)", ssdDelta)
 	}
 	eof4k := make([]byte, 4096)
 	if _, err := fs.ReadAt(ctx, n.Ino, eof4k, fileSize-4096); err != nil || !bytes.Equal(eof4k, raw[fileSize-4096:]) {

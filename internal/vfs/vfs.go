@@ -2022,7 +2022,7 @@ func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen,
 		f.frameInFlight[b.Hash] = append(f.frameInFlight[b.Hash], act)
 		f.frameFetchMu.Unlock()
 
-		plain, ferr := f.execFrameFetch(ctx, b, sf, coff, clen, kind, act)
+		plain, ferr := f.execFrameFetch(ctx, b, sf, needEF, coff, clen, kind, act)
 		if ferr != nil {
 			return 0, ferr
 		}
@@ -2034,7 +2034,7 @@ func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen,
 	}
 }
 
-func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf uint64, coff, clen int64, kind cache.PutKind, act *activeFrameFetch) (plain []byte, err error) {
+func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf, needEF uint64, coff, clen int64, kind cache.PutKind, act *activeFrameFetch) (plain []byte, err error) {
 	defer func() {
 		act.plain = plain
 		act.err = err
@@ -2071,7 +2071,20 @@ func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf uint64, coff, c
 		return nil, err
 	}
 	f.Metrics.FrameFetches.Add(1)
-	_ = f.cache.PutFramesWithKind(b.Hash, sf, plain, kind)
+	// Admit strictly requested frames with the caller's tier (e.g. KindHeadTail / KindNormal),
+	// and keep speculative forward read-ahead suffix frames in DRAM-only KindPrefetch so
+	// read-ahead never inflates SSD write amplification or evicts hot SSD Main items.
+	reqFrames := 0
+	if needEF > sf {
+		reqFrames = int(needEF - sf)
+	}
+	reqBytes := min(len(plain), reqFrames*crypto.FramePlainSize)
+	if reqBytes > 0 {
+		_ = f.cache.PutFramesWithKind(b.Hash, sf, plain[:reqBytes], kind)
+	}
+	if reqBytes < len(plain) {
+		_ = f.cache.PutFramesWithKind(b.Hash, sf+uint64(reqFrames), plain[reqBytes:], cache.KindPrefetch)
+	}
 	return plain, nil
 }
 
