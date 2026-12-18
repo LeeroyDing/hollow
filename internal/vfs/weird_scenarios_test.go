@@ -1185,6 +1185,7 @@ func TestWeird_S3GDSFScanResistanceHeadTailAndRestart(t *testing.T) {
 			t.Logf("MISS on media tail %d (+%d GETs)", i, g1-g0)
 		}
 	}
+	fs.WaitPrefetch()
 	postScanGets := b.Stats().GetRequests.Load() - getsBeforePost
 	if postScanGets != 0 {
 		t.Fatalf("expected 0 cloud GETs on hot working set after 16 MiB movie + 6 MiB cold scan, got %d (stats=%+v)", postScanGets, fs.Cache().Stats())

@@ -1277,7 +1277,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		// container metadata (headers, indexes, footers) -> high-priority cache tier.
 		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
 
-		if isSequential && len(exts) > 1 {
+		if isSequential && idx+1 < len(exts) {
 			f.scheduleSequentialPrefetch(exts, idx)
 		}
 
@@ -1351,9 +1351,10 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 	}
 	st.streams = st.streams[:nAlive]
 
-	// 1. Match an active sequential stream (tolerating out-of-order FUSE kernel readahead).
+	// 1. Match an active sequential stream (tolerating out-of-order FUSE kernel readahead,
+	//    while treating a rewind to offset 0 as a fresh stream).
 	for _, sm := range st.streams {
-		if sm.inSeq && off >= sm.winEnd-2*1024*1024 && off <= sm.winEnd+8*1024*1024 {
+		if sm.inSeq && off > 0 && off >= sm.winEnd-2*1024*1024 && off <= sm.winEnd+8*1024*1024 {
 			if end > sm.winEnd {
 				sm.winEnd = end
 			}
