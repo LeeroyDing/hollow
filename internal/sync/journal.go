@@ -3,6 +3,7 @@ package hsync
 import (
 	"encoding/json"
 	"fmt"
+	"strings"
 
 	"github.com/wspl/hollow/internal/crypto"
 )
@@ -59,6 +60,36 @@ type JournalBatch struct {
 
 func JournalObjectPath(deviceID string, batchSeq uint64) string {
 	return fmt.Sprintf("%s%s/seq_%012d.jnl.enc", PrefixJournals, deviceID, batchSeq)
+}
+
+// ParseJournalObjectPath extracts (deviceID, batchSeq) from "journals/<dev>/seq_<seq>.jnl.enc".
+func ParseJournalObjectPath(objPath string) (deviceID string, batchSeq uint64, ok bool) {
+	if !strings.HasPrefix(objPath, PrefixJournals) || !strings.HasSuffix(objPath, ".jnl.enc") {
+		return "", 0, false
+	}
+	rest := strings.TrimPrefix(objPath, PrefixJournals)
+	slash := strings.LastIndexByte(rest, '/')
+	if slash <= 0 {
+		return "", 0, false
+	}
+	deviceID = rest[:slash]
+	base := strings.TrimSuffix(rest[slash+1:], ".jnl.enc")
+	if !strings.HasPrefix(base, "seq_") {
+		return "", 0, false
+	}
+	numStr := strings.TrimPrefix(base, "seq_")
+	if numStr == "" {
+		return "", 0, false
+	}
+	var seq uint64
+	for i := 0; i < len(numStr); i++ {
+		c := numStr[i]
+		if c < '0' || c > '9' {
+			return "", 0, false
+		}
+		seq = seq*10 + uint64(c-'0')
+	}
+	return deviceID, seq, true
 }
 
 func EncodeJournalBatch(masterKey [32]byte, b *JournalBatch) ([]byte, error) {
@@ -139,8 +170,9 @@ type Checkpoint struct {
 	Revs           map[string][]FileRevision `json:"revs"`
 	DroppedRevs    map[string][]OpID         `json:"dropped_revs,omitempty"`
 	Attrs          map[string]attrLWW        `json:"attrs,omitempty"`
-	PackTombstones []packTombstone           `json:"pack_tombstones,omitempty"`
-	Packs          []PackRecord              `json:"packs,omitempty"`
+	PackTombstones  []packTombstone           `json:"pack_tombstones,omitempty"`
+	Packs           []PackRecord              `json:"packs,omitempty"`
+	CoveredJournals map[string]uint64         `json:"covered_journals,omitempty"`
 }
 
 func CheckpointObjectPath(hlc HLC, deviceID string) string {

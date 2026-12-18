@@ -95,8 +95,9 @@ type Engine struct {
 	hardDeletedPacks map[string]bool         // packs physically deleted from cloud (excluded from re-GC)
 
 	// Remote observation state
-	appliedObjects map[string]bool // remote object paths already applied (idempotent)
-	devices        map[string]DeviceHeartbeat
+	appliedObjects  map[string]bool   // remote object paths already applied (idempotent)
+	coveredJournals map[string]uint64 // deviceID -> max contiguous BatchSeq absorbed via Checkpoint
+	devices         map[string]DeviceHeartbeat
 	changeToken    string
 	lastPullAt     time.Time
 	stableHLC      HLC
@@ -114,7 +115,8 @@ func NewEngine(cfg EngineConfig, st ObjectStore) *Engine {
 		blobLocs:         make(map[string][]BlobRecord),
 		hardDeletedPacks: make(map[string]bool),
 		appliedObjects:   make(map[string]bool),
-		devices:        make(map[string]DeviceHeartbeat),
+		coveredJournals:  make(map[string]uint64),
+		devices:          make(map[string]DeviceHeartbeat),
 	}
 }
 
@@ -467,8 +469,9 @@ type engineSnapshot struct {
 	HardDeletedPacks []string                  `json:"hard_deleted_packs,omitempty"`
 	PendingPacks   []PackRecord              `json:"pending_packs,omitempty"`
 	PendingOps     []Op                      `json:"pending_ops,omitempty"`
-	AppliedObjects []string                  `json:"applied_objs,omitempty"`
-	Devices        []DeviceHeartbeat         `json:"devices,omitempty"`
+	AppliedObjects  []string                  `json:"applied_objs,omitempty"`
+	CoveredJournals map[string]uint64         `json:"covered_journals,omitempty"`
+	Devices         []DeviceHeartbeat         `json:"devices,omitempty"`
 	ChangeToken    string                    `json:"change_token,omitempty"`
 	LastPullAtNS   int64                     `json:"last_pull_ns,omitempty"`
 	StableHLC      HLC                       `json:"stable_hlc,omitempty"`
@@ -560,9 +563,19 @@ func (e *Engine) MarshalSnapshot() ([]byte, error) {
 			return list
 		}(),
 		PendingPacks:     pendPacks,
-		PendingOps:     pendOps,
-		AppliedObjects: applied,
-		Devices:        devs,
+		PendingOps:       pendOps,
+		AppliedObjects:   applied,
+		CoveredJournals: func() map[string]uint64 {
+			if len(e.coveredJournals) == 0 {
+				return nil
+			}
+			cp := make(map[string]uint64, len(e.coveredJournals))
+			for k, v := range e.coveredJournals {
+				cp[k] = v
+			}
+			return cp
+		}(),
+		Devices:          devs,
 		ChangeToken:    e.changeToken,
 		LastPullAtNS:   lp,
 		StableHLC:      e.stableHLC,
@@ -636,6 +649,10 @@ func (e *Engine) UnmarshalSnapshot(raw []byte) error {
 	e.appliedObjects = make(map[string]bool, len(snap.AppliedObjects))
 	for _, p := range snap.AppliedObjects {
 		e.appliedObjects[p] = true
+	}
+	e.coveredJournals = make(map[string]uint64, len(snap.CoveredJournals))
+	for dev, seq := range snap.CoveredJournals {
+		e.coveredJournals[dev] = seq
 	}
 	e.devices = make(map[string]DeviceHeartbeat, len(snap.Devices))
 	for _, hb := range snap.Devices {
@@ -848,7 +865,19 @@ func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
 		e.mu.Unlock()
 	}
 
+	// Skip historical journals already absorbed into the latest Checkpoint (0 GETs!).
+	var liveJnls []CloudObject
+	e.mu.Lock()
 	for _, o := range jnlObjs {
+		if dev, seq, ok := ParseJournalObjectPath(o.Path); ok && seq > 0 && seq <= e.coveredJournals[dev] {
+			e.appliedObjects[o.Path] = true
+			continue
+		}
+		liveJnls = append(liveJnls, o)
+	}
+	e.mu.Unlock()
+
+	for _, o := range liveJnls {
 		enc, gerr := e.store.GetObject(ctx, o.RemoteID)
 		if gerr != nil {
 			return appliedOps, fmt.Errorf("get journal %s: %w", o.Path, gerr)
@@ -948,6 +977,11 @@ func (e *Engine) applyCheckpointLocked(cp *Checkpoint) int {
 		}
 	}
 	e.State.VV.Merge(cp.VV)
+	for dev, seq := range cp.CoveredJournals {
+		if seq > e.coveredJournals[dev] {
+			e.coveredJournals[dev] = seq
+		}
+	}
 	return applied
 }
 
@@ -1118,19 +1152,52 @@ func (e *Engine) WriteCheckpoint(ctx context.Context) (string, error) {
 	for _, pr := range e.packs {
 		packs = append(packs, pr)
 	}
+	// Compute per-device contiguous covered journal sequence numbers so future joiners
+	// skip pre-checkpoint journals with 0 GETs and GC can safely prune obsolete journals.
+	seenByDev := make(map[string]map[uint64]bool)
+	for p := range e.appliedObjects {
+		if dev, seq, ok := ParseJournalObjectPath(p); ok && seq > 0 {
+			m := seenByDev[dev]
+			if m == nil {
+				m = make(map[uint64]bool)
+				seenByDev[dev] = m
+			}
+			m[seq] = true
+		}
+	}
+	covered := make(map[string]uint64, len(e.coveredJournals)+len(seenByDev))
+	for dev, seq := range e.coveredJournals {
+		covered[dev] = seq
+	}
+	for dev, seqs := range seenByDev {
+		cur := covered[dev]
+		for seqs[cur+1] {
+			cur++
+		}
+		if cur > 0 {
+			covered[dev] = cur
+		}
+	}
+	for dev, seq := range covered {
+		if seq > e.coveredJournals[dev] {
+			e.coveredJournals[dev] = seq
+		}
+	}
+
 	hlc := e.clock.Tick()
 	cp := &Checkpoint{
-		Version:        WireFormatVersion,
-		DeviceID:       e.cfg.DeviceID,
-		HLC:            hlc,
-		StableHLC:      e.stableHLC,
-		VV:             e.State.VV.Clone(),
-		MoveOps:        moveOps,
-		Revs:           revs,
-		DroppedRevs:    dropped,
-		Attrs:          attrs,
-		PackTombstones: tombs,
-		Packs:          packs,
+		Version:         WireFormatVersion,
+		DeviceID:        e.cfg.DeviceID,
+		HLC:             hlc,
+		StableHLC:       e.stableHLC,
+		VV:              e.State.VV.Clone(),
+		MoveOps:         moveOps,
+		Revs:            revs,
+		DroppedRevs:     dropped,
+		Attrs:           attrs,
+		PackTombstones:  tombs,
+		Packs:           packs,
+		CoveredJournals: covered,
 	}
 	objPath := CheckpointObjectPath(hlc, e.cfg.DeviceID)
 	e.mu.Unlock()
@@ -1146,6 +1213,66 @@ func (e *Engine) WriteCheckpoint(ctx context.Context) (string, error) {
 	e.appliedObjects[objPath] = true
 	e.mu.Unlock()
 	return objPath, nil
+}
+
+// PruneObsoleteJournals deletes old per-device .jnl.enc files already absorbed into the newest
+// cloud Checkpoint (older than grace) and trims superseded checkpoints (always retaining the newest 2).
+func (e *Engine) PruneObsoleteJournals(ctx context.Context, grace time.Duration) (deletedJournals, deletedCheckpoints int, err error) {
+	cpObjs, err := e.store.ListObjects(ctx, PrefixCheckpoints)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune journals: list checkpoints: %w", err)
+	}
+	if len(cpObjs) == 0 {
+		return 0, 0, nil
+	}
+	sort.Slice(cpObjs, func(i, j int) bool { return cpObjs[i].Path < cpObjs[j].Path })
+	latest := cpObjs[len(cpObjs)-1]
+
+	now := e.cfg.NowFn()
+	if grace > 0 && !latest.ModTime.IsZero() && now.Sub(latest.ModTime) < grace {
+		return 0, 0, nil
+	}
+
+	enc, err := e.store.GetObject(ctx, latest.RemoteID)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune journals: read latest checkpoint: %w", err)
+	}
+	cp, err := DecodeCheckpoint(e.cfg.MasterKey, enc)
+	if err != nil {
+		return 0, 0, fmt.Errorf("prune journals: decode latest checkpoint: %w", err)
+	}
+
+	if len(cp.CoveredJournals) > 0 {
+		jnlObjs, jerr := e.store.ListObjects(ctx, PrefixJournals)
+		if jerr != nil {
+			return 0, 0, fmt.Errorf("prune journals: list journals: %w", jerr)
+		}
+		for _, o := range jnlObjs {
+			dev, seq, ok := ParseJournalObjectPath(o.Path)
+			if !ok || seq == 0 || seq > cp.CoveredJournals[dev] {
+				continue
+			}
+			if grace > 0 && !o.ModTime.IsZero() && now.Sub(o.ModTime) < grace {
+				continue
+			}
+			if derr := e.store.DeleteObject(ctx, o.RemoteID); derr == nil {
+				deletedJournals++
+			}
+		}
+	}
+
+	// Retain the newest 2 checkpoints; remove older superseded checkpoints past grace.
+	if len(cpObjs) > 2 {
+		for _, oldCP := range cpObjs[:len(cpObjs)-2] {
+			if grace > 0 && !oldCP.ModTime.IsZero() && now.Sub(oldCP.ModTime) < grace {
+				continue
+			}
+			if derr := e.store.DeleteObject(ctx, oldCP.RemoteID); derr == nil {
+				deletedCheckpoints++
+			}
+		}
+	}
+	return deletedJournals, deletedCheckpoints, nil
 }
 
 // ActiveDevices returns all devices seen within DeviceActiveTTL.

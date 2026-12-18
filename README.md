@@ -12,7 +12,7 @@ All devices share **one encrypted vault** with global BLAKE3 deduplication acros
 - **Zero-copy offload**: Atomically moves folders into staging on the same volume, leaves a symlink/NTFS Junction behind, and frees space pack-by-pack.
 - **Production server backups & time-travel mounts**: Automatic live SQLite online backup (`sqlite3_backup` + WAL folding), native sparse files + FastCDC (64–256 KiB), `--snapshot-only` low-RAM direct mode (`< 35 MiB` peak heap at 100K+ files), interrupt-safe `--pre-hook`/`--post-hook`, and instant read-only `/.backups/<snapshot-id>/` mounting from any blank machine with only the master key.
 - **Serverless CRDT sync**: Per-device encrypted journals with cycle-free moves, conflict copies, and multi-device safe GC.
-- **Adaptive locality & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache, per-directory prefetch locality detection, zero-bandwidth dead-pack GC, and `--auto-compact-tiny`.
+- **Adaptive locality & two-gear GC**: DRAM + SSD `S3-GDSF V3` cache, per-directory prefetch locality detection, zero-bandwidth dead-pack GC (Gear 1), zero-decrypt sparse/tiny pack defragmentation across Cloud and Backup snapshots (Gear 2), plus automatic checkpoint journal & Merkle shard pruning.
 
 ## Install
 

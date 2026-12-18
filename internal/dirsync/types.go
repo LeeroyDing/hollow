@@ -278,14 +278,36 @@ type SyncOptions struct {
 	PublishHeartbt  bool
 }
 
-// GCReport summarizes multi-device safe GC executed via dirsync.
+// GCOptions controls dirsync Gear-1 (dead-pack) and Gear-2 (zero-decrypt defragmentation) GC.
+type GCOptions struct {
+	DryRun           bool
+	AllowRepack      bool           // Gear-2: zero-decrypt repack of sparse & tiny packs + atomic snapshot rewrite
+	MinLiveRatio     float64        // repack sparse packs with 0 < liveRatio < MinLiveRatio (default 0.60)
+	MinPackSize      int64          // merge healthy tiny packs smaller than this size when >= 2 exist (default 4 MiB)
+	TargetPackSize   int64          // target repacked .hpk size (default cfg.TargetPackSize)
+	GracePeriod      *time.Duration // optional override for cfg.PackGrace (allows explicit 0s grace)
+	SkipJournalPrune bool           // skip pruning pre-checkpoint CRDT journals
+}
+
+// GCReport summarizes multi-device safe GC & zero-decrypt defragmentation executed via dirsync.
 type GCReport struct {
-	DryRun          bool  `json:"dry_run"`
-	PinnedByBackup  int   `json:"pinned_by_backup"`
-	TombstonedPacks int   `json:"tombstoned_packs"`
-	HardDeleted     int   `json:"hard_deleted_packs"`
-	SkippedUnsafe   int   `json:"skipped_unsafe"`
-	ReclaimedBytes  int64 `json:"reclaimed_bytes"`
+	DryRun             bool  `json:"dry_run"`
+	PinnedByBackup     int   `json:"pinned_by_backup"`
+	TombstonedPacks    int   `json:"tombstoned_packs"`
+	HardDeleted        int   `json:"hard_deleted_packs"`
+	SkippedUnsafe      int   `json:"skipped_unsafe"`
+	SparsePacks        int   `json:"sparse_packs,omitempty"`
+	TinyPacks          int   `json:"tiny_packs,omitempty"`
+	RepackedPacks      int   `json:"repacked_packs,omitempty"`
+	NewPacks           int   `json:"new_packs,omitempty"`
+	MovedBlobs         int   `json:"moved_blobs,omitempty"`
+	RewrittenSnapshots int   `json:"rewritten_snapshots,omitempty"`
+	PrunedTreeShards   int   `json:"pruned_tree_shards,omitempty"`
+	PrunedJournals     int   `json:"pruned_journals,omitempty"`
+	PrunedCheckpoints  int   `json:"pruned_checkpoints,omitempty"`
+	DownloadBytes      int64 `json:"download_bytes,omitempty"`
+	UploadBytes        int64 `json:"upload_bytes,omitempty"`
+	ReclaimedBytes     int64 `json:"reclaimed_bytes"`
 }
 
 // ConflictEntry describes one unresolved conflict in the vault.

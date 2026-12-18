@@ -345,7 +345,9 @@ func Open(dbPath string) (*Store, error) {
 	if err := os.MkdirAll(filepath.Dir(dbPath), 0o700); err != nil {
 		return nil, err
 	}
-	wdsn := fmt.Sprintf("file:%s?_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
+	// auto_vacuum(INCREMENTAL) MUST precede journal_mode(WAL) so SQLite activates it on brand-new DBs
+	// before page 1 is initialized (safe no-op on existing DBs).
+	wdsn := fmt.Sprintf("file:%s?_pragma=auto_vacuum(INCREMENTAL)&_pragma=journal_mode(WAL)&_pragma=synchronous(NORMAL)&_pragma=foreign_keys(ON)&_pragma=busy_timeout(10000)&_pragma=cache_size(-32000)", dbPath)
 	wdb, err := sql.Open("sqlite", wdsn)
 	if err != nil {
 		return nil, err
@@ -370,6 +372,20 @@ func Open(dbPath string) (*Store, error) {
 	}
 	rdb.SetMaxOpenConns(16)
 	return &Store{path: dbPath, wdb: wdb, rdb: rdb}, nil
+}
+
+// CompactDB returns freed pages (when auto_vacuum=INCREMENTAL) and truncates the WAL file.
+func (s *Store) CompactDB() {
+	if s == nil || s.wdb == nil {
+		return
+	}
+	_, _ = s.wdb.Exec(`PRAGMA incremental_vacuum`)
+	_, _ = s.wdb.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
+}
+
+// QueryRowForTest executes a single-column PRAGMA/query for unit tests.
+func (s *Store) QueryRowForTest(query string, dest any) error {
+	return s.wdb.QueryRow(query).Scan(dest)
 }
 
 func (s *Store) Close() error {

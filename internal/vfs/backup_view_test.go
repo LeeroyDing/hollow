@@ -432,3 +432,173 @@ func TestBackupTimeTravelBlankMachineAndThumbnailPrefetch(t *testing.T) {
 	_, err = fs.OpenWrite(ctx, spNode.Ino)
 	assertRO("OpenWrite snap file", err)
 }
+
+// TestVFSGCRespectsBackupSnapshotPinsOnRepackAndDead verifies P0:
+// Even with SyncEnabled=false, VFS Gear-1 (dead pack) and Gear-2 (sparse repack) must NEVER
+// relocate or delete any pack whose blobs are pinned by a cloud BackupSnapshot.
+func TestVFSGCRespectsBackupSnapshotPinsOnRepackAndDead(t *testing.T) {
+	ctx := context.Background()
+	tmp := t.TempDir()
+	key := [32]byte{0x91, 0x92, 0x93, 0x94}
+
+	mb, err := store.NewLocalDir(filepath.Join(tmp, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	m, err := meta.Open(filepath.Join(tmp, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	// P3 check: newly created meta.db must have auto_vacuum=2 (INCREMENTAL).
+	var autoVac int
+	if err := m.QueryRowForTest(`PRAGMA auto_vacuum`, &autoVac); err == nil && autoVac != 2 {
+		t.Fatalf("expected meta.db auto_vacuum=2 (INCREMENTAL), got %d", autoVac)
+	}
+
+	c, err := cache.New(filepath.Join(tmp, "stg"), filepath.Join(tmp, "cache"), 32<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pcfg := pack.DefaultConfig()
+	pcfg.TargetPackSize = 4 << 20
+	pcfg.Quiescence = 50 * time.Millisecond
+	pcfg.TinyQuiescence = 50 * time.Millisecond
+
+	fs := New(Config{SyncEnabled: false}, pcfg, key, m, c, mb)
+	fs.Start(ctx)
+	defer fs.Stop()
+
+	// Write 4 distinct 32 KiB files so they pack together into ONE VFS pack.
+	rng := rand.New(rand.NewSource(777))
+	files := make(map[string][]byte, 4)
+	for i := 0; i < 4; i++ {
+		name := fmt.Sprintf("f_%d.bin", i)
+		data := make([]byte, 32*1024)
+		rng.Read(data)
+		files[name] = data
+		nd, err := fs.CreateFile(1, name, 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := fs.WriteAt(ctx, nd.Ino, data, 0); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+
+	// Pin f_0.bin's blob inside a cloud BackupSnapshot (simulating shared-vault backup dedup).
+	n0, err := fs.Lookup(1, "f_0.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exts0, err := m.GetExtents(n0.Ino)
+	if err != nil || len(exts0) != 1 {
+		t.Fatalf("expected 1 extent for f_0.bin, got %d err=%v", len(exts0), err)
+	}
+	b0 := exts0[0].Blob
+	syncStore, err := hsync.NewBackendObjectStore(mb)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapID := "pin-20261218-040000-aabbcc"
+	snap := &hsync.BackupSnapshot{
+		Version:   hsync.BackupSnapshotVersionInline,
+		ID:        snapID,
+		FolderID:  "pin",
+		DeviceID:  "srv",
+		CreatedNS: time.Now().UnixNano(),
+		FileCount: 1,
+		Entries: []hsync.BackupEntry{{
+			RelPath:     "f_0.bin",
+			Kind:        meta.KindFile,
+			Mode:        0o644,
+			Size:        b0.RawLen,
+			ContentHash: b0.Hash,
+			Extents:     []hsync.ExtentRef{{FileOffset: 0, Length: b0.RawLen, BlobHash: b0.Hash}},
+		}},
+		Blobs: map[string]hsync.BlobRecord{
+			b0.Hash: {
+				Hash:       b0.Hash,
+				PackID:     b0.PackID,
+				RemoteID:   b0.RemoteID,
+				PackOffset: b0.PackOffset,
+				EncLen:     b0.EncLen,
+				RawLen:     b0.RawLen,
+				Flags:      b0.Flags,
+			},
+		},
+	}
+	if _, err := hsync.PutBackupSnapshot(ctx, syncStore, key, snap); err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Delete f_1, f_2, f_3 in VFS -> pack drops to 25% live (sparse!).
+	//    Run VFS Gear-2 GC (AllowRepack=true, Permanent=true): MUST NOT repack/delete the backup-pinned pack!
+	for i := 1; i <= 3; i++ {
+		if err := fs.Unlink(1, fmt.Sprintf("f_%d.bin", i)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rep1, err := fs.RunGC(ctx, GCOptions{
+		AllowRepack:  true,
+		MinLiveRatio: 0.60,
+		Permanent:    true,
+		SkipSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("VFS GC on sparse backup-pinned pack: %v", err)
+	}
+	if rep1.NewPacks != 0 || rep1.DeadPacks != 0 || rep1.SkippedGrace == 0 {
+		t.Fatalf("VFS Gear-2 should have skipped backup-pinned sparse pack, got %+v", rep1)
+	}
+	// Verify /.backups/<snapID>/f_0.bin still reads bit-exact!
+	fs.cache.EvictBlob(b0.Hash)
+	bn, err := fs.LookupPath("/.backups/" + snapID + "/f_0.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := make([]byte, bn.Size)
+	if _, err := fs.ReadAt(ctx, bn.Ino, got, 0); err != nil || !bytes.Equal(got, files["f_0.bin"]) {
+		t.Fatalf("backup file corrupted after sparse VFS GC! err=%v", err)
+	}
+
+	// 2. Delete f_0.bin in VFS too -> pack is now 0% live in VFS, STILL pinned by BackupSnapshot!
+	if err := fs.Unlink(1, "f_0.bin"); err != nil {
+		t.Fatal(err)
+	}
+	rep2, err := fs.RunGC(ctx, GCOptions{
+		AllowRepack:  true,
+		Permanent:    true,
+		SkipSnapshot: true,
+	})
+	if err != nil {
+		t.Fatalf("VFS GC on dead backup-pinned pack: %v", err)
+	}
+	if rep2.DeadPacks != 0 || rep2.SkippedGrace == 0 {
+		t.Fatalf("VFS Gear-1 deleted a backup-pinned pack! got %+v", rep2)
+	}
+	fs.cache.EvictBlob(b0.Hash)
+	if _, err := fs.ReadAt(ctx, bn.Ino, got, 0); err != nil || !bytes.Equal(got, files["f_0.bin"]) {
+		t.Fatalf("backup file corrupted after dead-pack VFS GC! err=%v", err)
+	}
+
+	// 3. Delete the BackupSnapshot -> now VFS GC cleanly reclaims the dead pack!
+	if err := hsync.DeleteBackupSnapshot(ctx, syncStore, snapID); err != nil {
+		t.Fatal(err)
+	}
+	rep3, err := fs.RunGC(ctx, GCOptions{
+		AllowRepack:  true,
+		Permanent:    true,
+		SkipSnapshot: true,
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if rep3.DeadPacks != 1 {
+		t.Fatalf("expected dead pack to be reclaimed after deleting BackupSnapshot, got %+v", rep3)
+	}
+}

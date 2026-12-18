@@ -59,6 +59,7 @@ func openStateDB(dbPath string) (*stateDB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	pragmas := []string{
+		"PRAGMA auto_vacuum=INCREMENTAL",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
 		"PRAGMA busy_timeout=10000",
@@ -150,6 +151,15 @@ CREATE TABLE IF NOT EXISTS snapshot_shards (
 		return nil, fmt.Errorf("init dirsync schema: %w", err)
 	}
 	return &stateDB{db: db}, nil
+}
+
+// CompactDB reclaims incremental freelist pages and truncates the SQLite WAL file.
+func (s *stateDB) CompactDB() {
+	if s == nil || s.db == nil {
+		return
+	}
+	_, _ = s.db.Exec(`PRAGMA incremental_vacuum`)
+	_, _ = s.db.Exec(`PRAGMA wal_checkpoint(TRUNCATE)`)
 }
 
 func (s *stateDB) Close() error {
@@ -392,6 +402,98 @@ func (s *stateDB) DeleteSnapshotPack(packID string) error {
 	if _, err := tx.Exec(`DELETE FROM snapshot_packs WHERE pack_id = ?`, packID); err != nil {
 		return err
 	}
+	return tx.Commit()
+}
+
+// CommitDefragNewPacks inserts newly compacted snapshot_packs and updates snapshot_blobs
+// to point to their new pack locations atomically BEFORE any old pack is deleted.
+func (s *stateDB) CommitDefragNewPacks(newPacks []hsync.PackRecord) error {
+	if len(newPacks) == 0 {
+		return nil
+	}
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	pkStmt, err := tx.Prepare(`INSERT OR REPLACE INTO snapshot_packs(pack_id, remote_id, size, created_ns) VALUES(?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer pkStmt.Close()
+	blStmt, err := tx.Prepare(`INSERT OR REPLACE INTO snapshot_blobs(hash, pack_id, remote_id, pack_offset, enc_len, raw_len, flags) VALUES(?,?,?,?,?,?,?)`)
+	if err != nil {
+		return err
+	}
+	defer blStmt.Close()
+
+	for _, pk := range newPacks {
+		if _, err := pkStmt.Exec(pk.PackID, pk.RemoteID, pk.Size, pk.CreatedNS); err != nil {
+			return err
+		}
+		for _, br := range pk.Blobs {
+			if _, err := blStmt.Exec(br.Hash, br.PackID, br.RemoteID, br.PackOffset, br.EncLen, br.RawLen, int(br.Flags)); err != nil {
+				return err
+			}
+		}
+	}
+	return tx.Commit()
+}
+
+// UpdateSnapshotShardsAfterDefrag updates cached shard hashes in snapshot_shards (and kvLastTreePfx)
+// when Gear-2 defrag rewrites a snapshot-only folder's V2 shards, keeping subsequent incremental runs O(changed shards).
+func (s *stateDB) UpdateSnapshotShardsAfterDefrag(folderID string, oldToNewShard map[string]string) error {
+	if len(oldToNewShard) == 0 {
+		return nil
+	}
+	rows, err := s.db.Query(`SELECT fanout, shard_idx, shard_hash FROM snapshot_shards WHERE folder_id = ? ORDER BY shard_idx`, folderID)
+	if err != nil {
+		return err
+	}
+	type rowItem struct {
+		fanout int
+		idx    int
+		hash   string
+	}
+	var items []rowItem
+	for rows.Next() {
+		var it rowItem
+		if err := rows.Scan(&it.fanout, &it.idx, &it.hash); err == nil {
+			items = append(items, it)
+		}
+	}
+	_ = rows.Close()
+	if len(items) == 0 {
+		return nil
+	}
+
+	changed := false
+	for i := range items {
+		if nh, ok := oldToNewShard[items[i].hash]; ok && nh != items[i].hash {
+			items[i].hash = nh
+			changed = true
+		}
+	}
+	if !changed {
+		return nil
+	}
+
+	tx, err := s.db.Begin()
+	if err != nil {
+		return err
+	}
+	defer func() { _ = tx.Rollback() }()
+	st, err := tx.Prepare(`UPDATE snapshot_shards SET shard_hash = ? WHERE folder_id = ? AND fanout = ? AND shard_idx = ?`)
+	if err != nil {
+		return err
+	}
+	for _, it := range items {
+		if _, err := st.Exec(it.hash, folderID, it.fanout, it.idx); err != nil {
+			_ = st.Close()
+			return err
+		}
+	}
+	_ = st.Close()
 	return tx.Commit()
 }
 

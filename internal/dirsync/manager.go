@@ -802,11 +802,27 @@ func (m *Manager) WriteCheckpoint(ctx context.Context) (string, error) {
 	return p, nil
 }
 
-// RunGC executes multi-device safe two-phase pack GC, respecting all active devices'
-// heartbeats AND pinning every blob referenced by any live BackupSnapshot in the vault.
+// RunGC executes multi-device safe Gear-1 dead-pack GC (0 bytes transferred), respecting
+// active device heartbeats and pinning every blob referenced by live BackupSnapshots.
 func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
+	return m.RunGCWithOptions(ctx, GCOptions{DryRun: dryRun, AllowRepack: false})
+}
+
+// RunGCWithOptions executes Gear-1 dead-pack GC plus optional Gear-2 zero-decrypt repack
+// (compacting sparse & tiny packs and atomically rewriting affected BackupSnapshots),
+// followed by orphan Merkle shard cleanup, obsolete CRDT journal pruning, and local SQLite compaction.
+func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
+
+	dryRun := opt.DryRun
+	grace := m.cfg.PackGrace
+	if opt.GracePeriod != nil {
+		grace = *opt.GracePeriod
+	}
+	if grace < 0 {
+		grace = 0
+	}
 
 	if !dryRun {
 		if _, err := m.eng.Pull(ctx); err != nil {
@@ -823,6 +839,7 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 		PinnedByBackup: len(backupPinned),
 	}
 
+	// Gear-1: Dead (0%-live) pack removal with 0 bytes downloaded/uploaded.
 	packs := m.eng.KnownPacks()
 	tombstonedAny := false
 	stateChanged := false
@@ -857,7 +874,7 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 		rep.SkippedUnsafe++
 	}
 
-	// Also evaluate packs uploaded by --snapshot-only folders against all live backup snapshots & CRDT state.
+	// Gear-1 for --snapshot-only packs.
 	if snapPacks, serr := m.state.ListSnapshotPacks(); serr == nil && len(snapPacks) > 0 {
 		knownCRDT := make(map[string]bool, len(packs))
 		for _, pk := range packs {
@@ -865,10 +882,6 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 		}
 		crdtLive := m.eng.Project().LiveBlobs
 		nowNS := m.cfg.NowFn().UnixNano()
-		grace := m.cfg.PackGrace
-		if grace < 0 {
-			grace = 0
-		}
 		for _, sp := range snapPacks {
 			if knownCRDT[sp.PackID] {
 				continue
@@ -902,23 +915,45 @@ func (m *Manager) RunGC(ctx context.Context, dryRun bool) (*GCReport, error) {
 		}
 	}
 
-	if !dryRun {
-		grace := m.cfg.PackGrace
-		if grace <= 0 {
-			grace = 24 * time.Hour
+	// Gear-2: Zero-decrypt defragmentation of sparse & tiny packs + atomic snapshot rewrite.
+	if opt.AllowRepack {
+		dChanged, dTomb, derr := m.runGear2DefragLocked(ctx, opt, grace, rep)
+		if derr != nil {
+			return rep, derr
 		}
-		_, _ = hsync.PruneUnreferencedBackupTrees(ctx, m.syncStore, m.cfg.MasterKey, grace)
+		if dChanged {
+			stateChanged = true
+		}
+		if dTomb {
+			tombstonedAny = true
+		}
+	}
+
+	if !dryRun {
+		if prunedTrees, perr := hsync.PruneUnreferencedBackupTrees(ctx, m.syncStore, m.cfg.MasterKey, grace); perr == nil {
+			rep.PrunedTreeShards = prunedTrees
+		}
+		if !opt.SkipJournalPrune {
+			if dj, dc, jerr := m.eng.PruneObsoleteJournals(ctx, grace); jerr == nil {
+				rep.PrunedJournals = dj
+				rep.PrunedCheckpoints = dc
+			}
+		}
 	}
 
 	if !dryRun && stateChanged {
-		if tombstonedAny {
+		if tombstonedAny || opt.AllowRepack {
 			if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
-				return rep, fmt.Errorf("gc push tombstones: %w", err)
+				return rep, fmt.Errorf("gc push updates: %w", err)
 			}
 		}
 		if raw, merr := m.eng.MarshalSnapshot(); merr == nil {
 			_ = m.state.SaveKV(kvEngineState, raw)
 		}
+	}
+
+	if !dryRun {
+		m.state.CompactDB()
 	}
 	return rep, nil
 }

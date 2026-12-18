@@ -106,15 +106,31 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	graceCutoff := nowNS - opt.GracePeriod.Nanoseconds()
 
 	var backupPinnedBlobs map[string]bool
-	if f.syncEng != nil {
-		if !opt.DryRun {
-			_, _ = f.SyncPull(ctx)
-		}
-		pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, f.syncEng.Store(), f.masterKey)
+	if f.syncEng != nil && !opt.DryRun {
+		_, _ = f.SyncPull(ctx)
+	}
+	if bStore := f.backupSyncStore(); bStore != nil {
+		pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, bStore, f.masterKey)
 		if berr != nil {
 			return nil, fmt.Errorf("gc: inspect backup snapshots: %w", berr)
 		}
 		backupPinnedBlobs = pinned
+	}
+	packHasBackupPin := func(info meta.PackGCInfo) bool {
+		if len(backupPinnedBlobs) == 0 {
+			return false
+		}
+		for _, b := range info.LiveBlobs {
+			if backupPinnedBlobs[b.Hash] {
+				return true
+			}
+		}
+		for _, b := range info.DeadBlobs {
+			if backupPinnedBlobs[b.Hash] {
+				return true
+			}
+		}
+		return false
 	}
 	packHardAllowed := make(map[string]bool)
 
@@ -138,6 +154,10 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			continue
 		}
 		if len(info.LiveBlobs) == 0 {
+			if packHasBackupPin(info) {
+				rep.SkippedGrace++
+				continue
+			}
 			if f.syncEng != nil {
 				canTomb, canHard, _ := f.syncEng.GCPackSafety(info.Pack.PackID, backupPinnedBlobs)
 				if !canTomb && !canHard {
@@ -150,6 +170,12 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			rep.DeadPacks++
 			rep.ReclaimableBytes += info.Pack.Size
 			rep.DeletedBlobs += len(info.DeadBlobs)
+		} else if packHasBackupPin(info) {
+			// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
+			// VFS Gear-2 must not relocate/delete packs pinned by backup snapshots
+			// (use dirsync/backup GC repack to rewrite backup manifests atomically).
+			rep.SkippedGrace++
+			continue
 		} else if info.LiveRatio < opt.MinLiveRatio {
 			sparsePacks = append(sparsePacks, info)
 			rep.SparsePacks++
@@ -606,6 +632,16 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	for _, h := range deletedBlobs {
 		f.cache.EvictBlob(h)
 	}
+
+	// Best-effort cleanup of obsolete pre-checkpoint CRDT journals & local SQLite freelist/WAL.
+	if f.syncEng != nil {
+		jGrace := opt.GracePeriod
+		if jGrace < 0 {
+			jGrace = 0
+		}
+		_, _, _ = f.syncEng.PruneObsoleteJournals(ctx, jGrace)
+	}
+	f.meta.CompactDB()
 
 	ulBytes := actualUpload.Load()
 	rep.NewPacks = len(newPacks)

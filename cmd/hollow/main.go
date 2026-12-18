@@ -933,8 +933,8 @@ func runGC(args []string) error {
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
 	target := fs.String("target", "auto", "gc target: auto | cloud | sync")
 	dryRun := fs.Bool("dry-run", false, "analyze reclaimable space without modifying cloud or DB")
-	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold (cloud mode)")
-	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist (cloud mode)")
+	minLive := fs.Float64("min-live", 0.60, "repack sparse packs whose live ratio is below this threshold")
+	minPackMB := fs.Int64("min-pack-mb", 4, "merge healthy tiny packs smaller than this size in MiB when >=2 exist")
 	deadOnly := fs.Bool("dead-only", false, "only remove 0%-live dead packs (0 bytes download/upload)")
 	scanOrphans := fs.Bool("scan-orphans", false, "also scan cloud packs/ for orphaned .hpk files left by crashes")
 	permanent := fs.Bool("permanent", false, "permanently delete old packs instead of moving to Drive Trash (30d safety)")
@@ -960,15 +960,22 @@ func runGC(args []string) error {
 			return err
 		}
 		defer mgr.Close()
-		rep, err := mgr.RunGC(ctx, *dryRun)
+		rep, err := mgr.RunGCWithOptions(ctx, dirsync.GCOptions{
+			DryRun:       *dryRun,
+			AllowRepack:  !*deadOnly,
+			MinLiveRatio: *minLive,
+			MinPackSize:  *minPackMB * 1024 * 1024,
+		})
 		if err != nil {
 			return err
 		}
 		if *asJSON {
 			return printJSON(rep)
 		}
-		fmt.Printf("gc dry_run=%v tombstoned=%d hard_deleted=%d skipped_unsafe=%d pinned_by_backup=%d reclaimed=%dB\n",
-			rep.DryRun, rep.TombstonedPacks, rep.HardDeleted, rep.SkippedUnsafe, rep.PinnedByBackup, rep.ReclaimedBytes)
+		fmt.Printf("gc dry_run=%v hard_deleted=%d tombstoned=%d repacked=%d new_packs=%d moved_blobs=%d rewritten_snaps=%d pruned_shards=%d pruned_journals=%d reclaimed=%.2fMiB\n",
+			rep.DryRun, rep.HardDeleted, rep.TombstonedPacks, rep.RepackedPacks, rep.NewPacks,
+			rep.MovedBlobs, rep.RewrittenSnapshots, rep.PrunedTreeShards, rep.PrunedJournals,
+			float64(rep.ReclaimedBytes)/(1<<20))
 		return nil
 	}
 

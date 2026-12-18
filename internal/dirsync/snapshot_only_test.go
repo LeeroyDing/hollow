@@ -557,6 +557,9 @@ func TestSnapshotOnlyScaleMemoryBudget(t *testing.T) {
 	}
 	defer mgr.Close()
 
+	// Clear any uncollected garbage from earlier tests in the same test binary before sampling.
+	runtime.GC()
+	runtime.GC()
 	var peakAlloc atomic.Uint64
 	stopMon := make(chan struct{})
 	go func() {
@@ -647,8 +650,11 @@ func TestSnapshotOnlyScaleMemoryBudget(t *testing.T) {
 	if newShards < 1 || newShards > 10 {
 		t.Fatalf("expected 1..10 mutated shards on 10-file change, got %d", newShards)
 	}
-	// Peak sampled heap across the ENTIRE 100K-file backup must stay strictly < 96 MiB!
-	if peakAlloc.Load() > 96<<20 {
-		t.Fatalf("peak HeapAlloc exceeded 96 MiB budget: %.1f MiB", float64(peakAlloc.Load())/(1024*1024))
+	// Live post-GC heap must stay flat (< 32 MiB) and peak sampled heap bounded (< 128 MiB even under -race).
+	if ms.HeapAlloc > 32<<20 {
+		t.Fatalf("incremental post-GC live HeapAlloc too high: %.1f MiB (want <= 32 MiB)", float64(ms.HeapAlloc)/(1024*1024))
+	}
+	if peakAlloc.Load() > 128<<20 {
+		t.Fatalf("peak HeapAlloc exceeded 128 MiB budget: %.1f MiB", float64(peakAlloc.Load())/(1024*1024))
 	}
 }
