@@ -769,11 +769,11 @@ func (m *Manager) emitSnapshotOnlyMerkle(
 		// Bounded concurrent uploader (max 16 in-flight shards ~= < 4 MiB RAM!).
 		uctx, ucancel := context.WithCancel(ctx)
 		defer ucancel()
-		upCh := make(chan uploadTask, 16)
+		upCh := make(chan uploadTask, 24)
 		var upWG sync.WaitGroup
 		var upErrMu sync.Mutex
 		var upErr error
-		workers := min(16, len(dirtyShards))
+		workers := min(24, len(dirtyShards))
 		for w := 0; w < workers; w++ {
 			upWG.Add(1)
 			go func() {

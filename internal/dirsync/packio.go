@@ -211,10 +211,10 @@ func (s enginePackSink) DeviceID() string {
 	return s.eng.DeviceID()
 }
 
-const packBatcherMaxInFlight = 3
+const packBatcherMaxInFlight = 2
 
 // packBatcher streams local files into deduplicated, encrypted TargetPackSize packs
-// with a bounded async upload pool (max 3 concurrent packs in flight) and registers
+// with a bounded async upload pool (max 2 concurrent packs in flight) and registers
 // every uploaded pack with its sink on the caller goroutine BEFORE metadata references its blobs.
 type readyPack struct {
 	seq uint64

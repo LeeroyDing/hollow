@@ -6,6 +6,7 @@ import (
 	"crypto/rand"
 	"fmt"
 	"path/filepath"
+	"sync"
 	"testing"
 	"time"
 
@@ -551,11 +552,11 @@ func TestVFS_LinuxFUSE128KZipAndMP4SeekNoWholePackBlast(t *testing.T) {
 	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp != 0 {
 		t.Fatalf("1.25 MiB post-seek burst false-triggered %d whole-pack prefetches!", wp)
 	}
-	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 4200*1024 {
-		t.Fatalf("1.25 MiB post-seek burst downloaded %.2f MiB (expected <= 4.1 MiB with 1 MiB aligned blocks)", float64(dl)/(1<<20))
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 2400*1024 {
+		t.Fatalf("1.25 MiB post-seek burst downloaded %.2f MiB (expected <= 2.35 MiB with forward read-ahead)", float64(dl)/(1<<20))
 	}
-	if gets := backend.Stats().GetRequests.Load() - gets0; gets > 7 {
-		t.Fatalf("1.25 MiB post-seek burst took %d GETs (expected <= 7 with framed ramp)", gets)
+	if gets := backend.Stats().GetRequests.Load() - gets0; gets > 5 {
+		t.Fatalf("1.25 MiB post-seek burst took %d GETs (expected <= 5 with two-stage forward read-ahead)", gets)
 	}
 
 	// Continuing to stream past 4 MiB from midStart MUST escalate cleanly to whole-pack prefetch!
@@ -572,13 +573,12 @@ func TestVFS_LinuxFUSE128KZipAndMP4SeekNoWholePackBlast(t *testing.T) {
 	}
 }
 
-// TestVFS_HighRTTAligned512KBlockCoalescingAndRandomDownshift verifies the generalized
-// BDP-aligned 512 KiB block fetch on high-RTT links:
-//   - Nearby reads anywhere in a 512 KiB aligned block (head, mid-file B-tree, or EOF footer)
-//     coalesce into 1 single cloud GET with zero extra round trips
-//   - Concurrent overlapping reads inside the same 512 KiB block deduplicate via singleflight
-//   - Uncorrelated tiny random reads with zero neighbor reuse auto-downshift to exact 64 KiB frames
-func TestVFS_HighRTTAligned512KBlockCoalescingAndRandomDownshift(t *testing.T) {
+// TestVFS_HighRTTEvidenceBasedForwardReadAheadAndCoalescing verifies:
+//   - Tiny 4 KiB point reads (including B-tree hops 176 KiB apart and random IOPS) NEVER over-fetch
+//     beyond exact 64 KiB AEAD frames (zero blind read amplification)
+//   - Multi-stream tracking preserves head stream locality across an interleaved EOF probe
+//   - Concurrent overlapping Range GETs on the same blob coalesce into 1 single cloud GET
+func TestVFS_HighRTTEvidenceBasedForwardReadAheadAndCoalescing(t *testing.T) {
 	ctx := context.Background()
 	pcfg := pack.DefaultConfig()
 	pcfg.ChunkSize = 4 * 1024 * 1024
@@ -604,69 +604,88 @@ func TestVFS_HighRTTAligned512KBlockCoalescingAndRandomDownshift(t *testing.T) {
 	_, _, _ = fs.Evict("/")
 	fs.ResetColdReadState()
 
-	// Calibrate backend RTT EWMA with one initial head read (35 ms >= 20 ms high-RTT threshold).
-	cal := make([]byte, 4096)
-	if _, err := fs.ReadAt(ctx, n.Ino, cal, 0); err != nil {
-		t.Fatalf("calibration read failed: %v", err)
+	// 1. Calibrate RTT EWMA (>= 20 ms) and test B-tree style 4 KiB hops 176 KiB apart:
+	//    Must fetch exact 64 KiB frames only (zero speculative 1 MiB bloat!).
+	bytes0 := backend.Stats().GetBytes.Load()
+	for _, off := range []int64{0, 4*1024*1024 + 128*1024, 4*1024*1024 + 304*1024} {
+		buf := make([]byte, 4096)
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, off); err != nil || !bytes.Equal(buf, raw[off:off+4096]) {
+			t.Fatalf("point read off=%d failed: %v", off, err)
+		}
 	}
-	gets0 := backend.Stats().GetRequests.Load()
-
-	// 1. Mid-file spatial locality (e.g. SQLite B-tree internal page at +128K -> leaf at +320K):
-	//    BOTH reside in aligned 512 KiB block [4 MiB, 4.5 MiB) -> 1 GET total!
-	p1 := make([]byte, 4096)
-	p2 := make([]byte, 4096)
-	off1 := int64(4*1024*1024 + 128*1024)
-	off2 := int64(4*1024*1024 + 320*1024)
-	if _, err := fs.ReadAt(ctx, n.Ino, p1, off1); err != nil || !bytes.Equal(p1, raw[off1:off1+4096]) {
-		t.Fatalf("read p1 failed: %v", err)
-	}
-	if _, err := fs.ReadAt(ctx, n.Ino, p2, off2); err != nil || !bytes.Equal(p2, raw[off2:off2+4096]) {
-		t.Fatalf("read p2 failed: %v", err)
-	}
-	if gets := backend.Stats().GetRequests.Load() - gets0; gets != 1 {
-		t.Fatalf("expected 1 coalesced 512 KiB block GET for nearby mid-file reads, got %d", gets)
+	if dl := backend.Stats().GetBytes.Load() - bytes0; dl > 210*1024 {
+		t.Fatalf("3 x 4 KiB point reads downloaded %d bytes (expected <= 210 KiB = 3 exact 64 KiB frames)", dl)
 	}
 
-	// 2. EOF probe (8B at EOF -> 128 KiB footer 200 KiB before EOF): BOTH in final 512 KiB block -> +1 GET!
-	gets1 := backend.Stats().GetRequests.Load()
-	tail8 := make([]byte, 8)
-	if _, err := fs.ReadAt(ctx, n.Ino, tail8, fileSize-8); err != nil || !bytes.Equal(tail8, raw[fileSize-8:]) {
-		t.Fatalf("EOF 8B read failed: %v", err)
+	// 2. Concurrent overlapping reads hitting the same blob frames must coalesce into 1 GET:
+	//    Reader A fetches [off, off+128K) (with 384K forward); Reader B concurrently reads 4 KiB inside it.
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	overlapOff := int64(8 * 1024 * 1024)
+	getsOv0 := backend.Stats().GetRequests.Load()
+	var wg sync.WaitGroup
+	var errA, errB error
+	bufA := make([]byte, 128*1024)
+	bufB := make([]byte, 4096)
+	wg.Add(2)
+	go func() {
+		defer wg.Done()
+		_, errA = fs.ReadAt(ctx, n.Ino, bufA, overlapOff)
+	}()
+	go func() {
+		defer wg.Done()
+		time.Sleep(5 * time.Millisecond) // let Reader A register in-flight range first
+		_, errB = fs.ReadAt(ctx, n.Ino, bufB, overlapOff+16*1024)
+	}()
+	wg.Wait()
+	if errA != nil || !bytes.Equal(bufA, raw[overlapOff:overlapOff+128*1024]) {
+		t.Fatalf("concurrent reader A failed: %v", errA)
 	}
-	footer := make([]byte, 128*1024)
-	footOff := int64(fileSize - 200*1024)
-	if _, err := fs.ReadAt(ctx, n.Ino, footer, footOff); err != nil || !bytes.Equal(footer, raw[footOff:footOff+int64(len(footer))]) {
-		t.Fatalf("EOF footer read failed: %v", err)
+	if errB != nil || !bytes.Equal(bufB, raw[overlapOff+16*1024:overlapOff+20*1024]) {
+		t.Fatalf("concurrent reader B failed: %v", errB)
 	}
-	if gets := backend.Stats().GetRequests.Load() - gets1; gets != 1 {
-		t.Fatalf("expected 1 coalesced 512 KiB block GET for EOF footer probe, got %d", gets)
+	if gets := backend.Stats().GetRequests.Load() - getsOv0; gets != 1 {
+		t.Fatalf("overlapping concurrent reads issued %d GETs (expected 1 coalesced GET)", gets)
 	}
 
-	// 3. Uncorrelated tiny 4 KiB random reads across distinct blocks on a fresh inode MUST downshift to 64 KiB!
-	n2, err := fs.CreateFile(1, "random_iops.bin", 0o644)
-	if err != nil {
-		t.Fatal(err)
+	// 3. Multi-stream preservation: 64 KiB at head (384 KiB forward) -> EOF 4 KiB probe -> resume head
+	//    continues stream 0 cleanly with 0 extra GETs for [64K..320K).
+	_, _, _ = fs.Evict("/")
+	fs.ResetColdReadState()
+	getsMS0 := backend.Stats().GetRequests.Load()
+	h0 := make([]byte, 64*1024)
+	if _, err := fs.ReadAt(ctx, n.Ino, h0, 0); err != nil || !bytes.Equal(h0, raw[:64*1024]) {
+		t.Fatalf("head0 read failed: %v", err)
 	}
-	if _, err := fs.WriteAt(ctx, n2.Ino, raw, 0); err != nil {
-		t.Fatal(err)
+	eof4k := make([]byte, 4096)
+	if _, err := fs.ReadAt(ctx, n.Ino, eof4k, fileSize-4096); err != nil || !bytes.Equal(eof4k, raw[fileSize-4096:]) {
+		t.Fatalf("eof read failed: %v", err)
 	}
-	fs.CloseFile(n2.Ino)
-	if err := fs.FlushAll(ctx); err != nil {
-		t.Fatal(err)
+	h1 := make([]byte, 128*1024)
+	h2 := make([]byte, 128*1024)
+	if _, err := fs.ReadAt(ctx, n.Ino, h1, 64*1024); err != nil || !bytes.Equal(h1, raw[64*1024:192*1024]) {
+		t.Fatalf("head1 read failed: %v", err)
 	}
+	if _, err := fs.ReadAt(ctx, n.Ino, h2, 192*1024); err != nil || !bytes.Equal(h2, raw[192*1024:320*1024]) {
+		t.Fatalf("head2 read failed: %v", err)
+	}
+	if gets := backend.Stats().GetRequests.Load() - getsMS0; gets != 2 {
+		t.Fatalf("head+EOF+head-resume took %d GETs (expected 2: head 384 KiB + EOF 64 KiB)", gets)
+	}
+
+	// 4. 12 uncorrelated 4 KiB random reads across distinct 1 MiB offsets download ONLY 12 x 64 KiB!
 	_, _, _ = fs.Evict("/")
 	fs.ResetColdReadState()
 	bytesR0 := backend.Stats().GetBytes.Load()
 	for i := int64(0); i < 12; i++ {
-		off := i * 1024 * 1024 // distinct 1 MiB-spaced 4 KiB reads (zero spatial reuse!)
+		off := i * 1024 * 1024
 		buf := make([]byte, 4096)
-		if _, err := fs.ReadAt(ctx, n2.Ino, buf, off); err != nil || !bytes.Equal(buf, raw[off:off+4096]) {
+		if _, err := fs.ReadAt(ctx, n.Ino, buf, off); err != nil || !bytes.Equal(buf, raw[off:off+4096]) {
 			t.Fatalf("rand4k read %d failed: %v", i, err)
 		}
 	}
-	// First 3 probe 1 MiB (3 MiB) + remaining 9 downshifted to 64 KiB (~0.56 MiB) = ~3.6 MiB (vs 12 MiB without downshift!)
-	if dl := backend.Stats().GetBytes.Load() - bytesR0; dl > 4200*1024 {
-		t.Fatalf("uncorrelated tiny random reads failed to downshift: downloaded %.2f MiB (want <= 4.1 MiB)", float64(dl)/(1<<20))
+	if dl := backend.Stats().GetBytes.Load() - bytesR0; dl > 820*1024 {
+		t.Fatalf("12 x 4 KiB random reads downloaded %.2f KiB (want <= 820 KiB = 12 exact 64 KiB frames)", float64(dl)/1024)
 	}
 }
 

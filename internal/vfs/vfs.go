@@ -111,27 +111,42 @@ type packHitRecord struct {
 }
 
 const (
-	// alignedBlockSize is the fixed 1 MiB (16 x 64 KiB AEAD frames) BDP-aligned spatial-locality
-	// fetch quantum used on high-RTT cloud links (>= 20 ms RTT). On a 100 Mbps / 800 ms RTT link,
-	// fetching 1 MiB takes ~80 ms (~10% of 1 RTT) while coalescing nearby reads (B-tree pages,
-	// column chunks, media headers/GOPs, archive entries, ELF/Git) and eliminating overlapping
-	// concurrent Range GETs via deterministic per-block singleflight. Uncorrelated tiny random
-	// reads automatically downshift to exact 64 KiB frames.
-	alignedBlockSize   = 1024 * 1024
-	highRTTThresholdNS = int64(20 * time.Millisecond)
+	// High-RTT forward read-ahead quanta (forward-only, never fetching backwards before offInBlob):
+	//   - Cold tiny/targeted reads (< 64 KiB, e.g. SQLite 4 KiB pages, random 4 KiB IOPS, Parquet
+	//     column probes) fetch exact 64 KiB AEAD frames with ZERO speculative read-ahead.
+	//   - Cold large OS/FUSE reads (>= 64 KiB) on high-RTT links fetch 384 KiB (6 x 64 KiB frames)
+	//     forward, covering the initial chunk + 2 Linux FUSE 128 KiB readahead windows in 1 RTT
+	//     while keeping worst-case amplification on isolated 128 KiB reads <= 3x.
+	//   - Proven contiguous forward streams (strict adjacency <= 64 KiB gap, >= 128 KiB read)
+	//     immediately ramp to 1 MiB (16 x 64 KiB frames) forward on high-RTT links.
+	firstLargeReadAhead = 384 * 1024
+	seqForwardBlockSize = 1024 * 1024
+	highRTTThresholdNS  = int64(20 * time.Millisecond)
+	maxStreamsPerInode  = 4
 )
 
+type seqStream struct {
+	winStart  int64
+	winEnd    int64
+	seqBytes  int64
+	readCount int
+	seeked    bool
+	inSeq     bool
+	updatedAt time.Time
+}
+
 type seqState struct {
-	winStart     int64
-	winEnd       int64
-	seqBytes     int64
-	readCount    int
-	seeked       bool
-	inSeq        bool
-	blockMisses  int
-	blockHits    int
-	inFlightTiny int
-	updatedAt    time.Time
+	streams   []*seqStream
+	updatedAt time.Time
+}
+
+type activeFrameFetch struct {
+	startFrame uint64
+	endFrame   uint64 // exclusive
+	fps        int64
+	plain      []byte
+	err        error
+	done       chan struct{}
 }
 
 type extCacheEntry struct {
@@ -258,6 +273,8 @@ type FS struct {
 	seqTrack        map[int64]*seqState
 	defaultHighRTT  bool         // true for remote cloud backends before first RTT sample
 	rttEWMANS       atomic.Int64 // measured backend GET RTT EWMA in ns (-1 = unsampled)
+	frameFetchMu    sync.Mutex
+	frameInFlight   map[string][]*activeFrameFetch
 
 	sf              sfGroup
 	stopCtx         context.Context
@@ -352,6 +369,7 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	f.packer.SetStagingCleanup(f.safeRemoveStaged)
 	_, f.defaultHighRTT = b.(*store.GDrive)
 	f.rttEWMANS.Store(-1)
+	f.frameInFlight = make(map[string][]*activeFrameFetch)
 	f.initSyncEngine()
 	return f
 }
@@ -382,48 +400,6 @@ func (f *FS) isHighRTT() bool {
 		return f.defaultHighRTT
 	}
 	return rtt >= highRTTThresholdNS
-}
-
-func (f *FS) recordFrameCacheHit(ino int64) {
-	f.seqMu.Lock()
-	if st, ok := f.seqTrack[ino]; ok {
-		st.blockHits++
-	}
-	f.seqMu.Unlock()
-}
-
-// acquireAlignedBlockMode decides whether a cold framed miss on ino should fetch a
-// deterministic 512 KiB aligned block (for high-RTT spatial locality) or exact 64 KiB
-// frames (on low-RTT local links or pure uncorrelated tiny random-IOPS storms).
-func (f *FS) acquireAlignedBlockMode(ino int64, reqLen int64) (useAligned bool, releaseTiny func()) {
-	if !f.isHighRTT() {
-		return false, nil
-	}
-	if reqLen >= crypto.FramePlainSize {
-		return true, nil
-	}
-	f.seqMu.Lock()
-	st, ok := f.seqTrack[ino]
-	if !ok {
-		st = &seqState{updatedAt: time.Now()}
-		f.seqTrack[ino] = st
-	}
-	// Concurrent tiny random-IOPS storm (>= 2 simultaneous tiny misses) or confirmed zero-locality
-	// random tiny access (>= 3 cold blocks with 0 frame reuse) auto-downshifts to exact 64 KiB frames.
-	if st.inFlightTiny >= 2 || (st.blockMisses >= 3 && st.blockHits == 0) {
-		f.seqMu.Unlock()
-		return false, nil
-	}
-	st.inFlightTiny++
-	st.blockMisses++
-	f.seqMu.Unlock()
-	return true, func() {
-		f.seqMu.Lock()
-		if cur, ok := f.seqTrack[ino]; ok && cur.inFlightTiny > 0 {
-			cur.inFlightTiny--
-		}
-		f.seqMu.Unlock()
-	}
 }
 
 type deferredStagingKey struct {
@@ -1269,8 +1245,9 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
 	// Track sequential access on multi-extent (large) files.
 	isSequential := false
+	var frameAhead int64
 	if len(exts) > 1 {
-		isSequential = f.recordSeqAccess(ino, off, int64(len(dest)))
+		isSequential, frameAhead = f.recordSeqAccess(ino, off, int64(len(dest)))
 	}
 
 	// Binary search first extent whose end > off.
@@ -1304,7 +1281,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			f.scheduleSequentialPrefetch(exts, idx)
 		}
 
-		n, err := f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
+		n, err := f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
@@ -1321,11 +1298,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 					ex = exts[idx]
 					offInBlob = curFileOff - ex.FileOffset
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
-					n, err = f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
+					n, err = f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
 				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, ino, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, isHeadTail)
+				n, err = f.readFromBlob(ctx, ino, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 			}
 		}
 		if err != nil {
@@ -1345,74 +1322,113 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 	return totalRead, nil
 }
 
-func (f *FS) recordSeqAccess(ino, off, length int64) bool {
+// recordSeqAccess tracks up to maxStreamsPerInode independent read streams per inode
+// (ZFS zfetch style) so interleaved header + footer + mid-file reads preserve each
+// stream's locality independently, while strictly separating random point reads from
+// contiguous forward streams.
+func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAhead int64) {
 	now := time.Now()
+	highRTT := f.isHighRTT()
+	end := off + length
+
 	f.seqMu.Lock()
 	defer f.seqMu.Unlock()
 
 	st, ok := f.seqTrack[ino]
 	if !ok || now.Sub(st.updatedAt) > 30*time.Second {
-		f.seqTrack[ino] = &seqState{
-			winStart:  off,
-			winEnd:    off + length,
-			seqBytes:  length,
-			readCount: 1,
-			seeked:    off > 256*1024,
-			inSeq:     false,
-			updatedAt: now,
-		}
-		return false
+		st = &seqState{updatedAt: now}
+		f.seqTrack[ino] = st
 	}
-	end := off + length
-	if st.inSeq {
-		if off >= st.winEnd-2*1024*1024 && off <= st.winEnd+8*1024*1024 {
-			if end > st.winEnd {
-				st.winEnd = end
-			}
-			st.updatedAt = now
-			return true
+	st.updatedAt = now
+
+	// Prune stale streams (>30s idle).
+	nAlive := 0
+	for _, sm := range st.streams {
+		if now.Sub(sm.updatedAt) <= 30*time.Second {
+			st.streams[nAlive] = sm
+			nAlive++
 		}
-		// True random jump away from sequential stream; preserve locality counters!
-		st.winStart = off
-		st.winEnd = end
-		st.seqBytes = length
-		st.readCount = 1
-		st.seeked = off > 256*1024
-		st.inSeq = false
-		st.updatedAt = now
-		return false
+	}
+	st.streams = st.streams[:nAlive]
+
+	// 1. Match an active sequential stream (tolerating out-of-order FUSE kernel readahead).
+	for _, sm := range st.streams {
+		if sm.inSeq && off >= sm.winEnd-2*1024*1024 && off <= sm.winEnd+8*1024*1024 {
+			if end > sm.winEnd {
+				sm.winEnd = end
+			}
+			sm.updatedAt = now
+			return true, 0
+		}
 	}
 
-	// Strictly forward progression:
-	// - Pure sequential streams from offset 0 (seeked == false) engage whole-pack lookahead at 512 KiB.
-	// - Post-seek forward runs (seeked == true) are already served smoothly by 512 KiB aligned blocks
-	//   and escalate to 16-64 MiB whole-pack lookahead once sustained reads reach 4 MiB.
-	if off >= st.winStart && off <= st.winEnd+512*1024 && end > st.winEnd {
-		st.winEnd = end
-		st.seqBytes += length
-		st.readCount++
-		st.updatedAt = now
-		span := st.winEnd - st.winStart
-		if !st.seeked {
-			if st.readCount >= 3 && st.seqBytes >= 512*1024 && span >= 512*1024 {
-				st.inSeq = true
+	// 2. Match strictly contiguous / near-adjacent forward progression (<= 64 KiB gap)
+	//    so random B-tree page hops or unrelated small reads never falsely trigger read-ahead.
+	var matched *seqStream
+	var bestDist int64 = 1<<62 - 1
+	for _, sm := range st.streams {
+		if !sm.inSeq && off >= sm.winStart && off <= sm.winEnd+crypto.FramePlainSize && end > sm.winEnd {
+			dist := off - sm.winEnd
+			if dist < 0 {
+				dist = -dist
 			}
-			return st.inSeq
+			if dist < bestDist {
+				bestDist = dist
+				matched = sm
+			}
 		}
-		if st.readCount >= 4 && st.seqBytes >= 4*1024*1024 && span >= 4*1024*1024 {
-			st.inSeq = true
-		}
-		return st.inSeq
 	}
-	// Non-contiguous jump; preserve spatial-locality counters across random accesses.
-	st.winStart = off
-	st.winEnd = end
-	st.seqBytes = length
-	st.readCount = 1
-	st.seeked = off > 256*1024
-	st.inSeq = false
-	st.updatedAt = now
-	return false
+	if matched != nil {
+		matched.winEnd = end
+		matched.seqBytes += length
+		matched.readCount++
+		matched.updatedAt = now
+		span := matched.winEnd - matched.winStart
+		if !matched.seeked {
+			if matched.readCount >= 3 && matched.seqBytes >= 512*1024 && span >= 512*1024 {
+				matched.inSeq = true
+				return true, 0
+			}
+		} else if matched.readCount >= 4 && matched.seqBytes >= 4*1024*1024 && span >= 4*1024*1024 {
+			matched.inSeq = true
+			return true, 0
+		}
+		if matched.seqBytes >= 2*crypto.FramePlainSize {
+			if highRTT {
+				return false, seqForwardBlockSize
+			}
+			return false, 256 * 1024
+		}
+		return false, 0
+	}
+
+	// 3. New cold stream at a fresh offset: allocate or evict the oldest tracked stream.
+	ns := &seqStream{
+		winStart:  off,
+		winEnd:    end,
+		seqBytes:  length,
+		readCount: 1,
+		seeked:    off > 256*1024,
+		inSeq:     false,
+		updatedAt: now,
+	}
+	if len(st.streams) < maxStreamsPerInode {
+		st.streams = append(st.streams, ns)
+	} else {
+		oldestIdx := 0
+		for i := 1; i < len(st.streams); i++ {
+			if st.streams[i].updatedAt.Before(st.streams[oldestIdx].updatedAt) {
+				oldestIdx = i
+			}
+		}
+		st.streams[oldestIdx] = ns
+	}
+	// Tiny/targeted cold reads (< 64 KiB) never over-fetch; large OS/FUSE reads (>= 64 KiB)
+	// on high-RTT links fetch a bounded 384 KiB forward window.
+	if highRTT && length >= crypto.FramePlainSize {
+		return false, firstLargeReadAhead
+	}
+	return false, 0
 }
 
 func (f *FS) isPackInFlight(packID string) bool {
@@ -1803,7 +1819,7 @@ func (f *FS) allowDirWholePackPrefetch(parentIno int64) bool {
 	return true
 }
 
-func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, isHeadTail bool) (int, error) {
+func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool) (int, error) {
 	// 1. Full blob cache hit (DRAM ring or local SSD).
 	if n, hit, err := f.cache.ReadBlob(b.Hash, offInBlob, dest); err == nil && hit {
 		f.Metrics.LocalHits.Add(1)
@@ -1848,29 +1864,22 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, b met
 		return copy(dest, raw[offInBlob:]), nil
 	}
 
-	// 3. Large-file cold random read on framed blob (not sequential):
-	//    Use RTT-aware BDP-aligned 512 KiB blocks with per-block singleflight on high-RTT clouds
-	//    (collapsing nearby reads into 1 RTT and eliminating overlapping concurrent Range GETs),
-	//    auto-downshifting to exact 64 KiB frames on low-RTT storage or pure uncorrelated tiny random IOPS.
+	// 3. Framed-blob local cache hit check (always checked BEFORE network fetches so pinned
+	//    Head/Tail frames in SSD Main or prefetched frames in RAM are never bypassed even if
+	//    a prior sequential stream touched this offset).
 	maxFrameRead := 1024 * 1024
-	if b.Flags == crypto.FlagFramedRaw && !isSequential && len(dest) <= maxFrameRead {
+	if b.Flags == crypto.FlagFramedRaw && len(dest) <= maxFrameRead {
 		if n, hit, err := f.cache.ReadFrames(b.Hash, offInBlob, dest); err == nil && hit {
 			f.Metrics.LocalHits.Add(1)
-			f.recordFrameCacheHit(ino)
 			return n, nil
 		}
-		kind := cache.KindNormal
-		if isHeadTail {
-			kind = cache.KindHeadTail
+		if !isSequential {
+			kind := cache.KindNormal
+			if isHeadTail {
+				kind = cache.KindHeadTail
+			}
+			return f.fetchFrames(ctx, b, offInBlob, dest, frameAhead, kind)
 		}
-		useAligned, releaseTiny := f.acquireAlignedBlockMode(ino, int64(len(dest)))
-		if releaseTiny != nil {
-			defer releaseTiny()
-		}
-		if useAligned {
-			return f.fetchAlignedBlocks(ctx, b, offInBlob, dest, kind)
-		}
-		return f.fetchFrames(ctx, b, offInBlob, dest, kind)
 	}
 
 	// 4. Sequential read on a multi-blob pack: fetch the whole pack in 1 HTTP GET ONLY if the pack
@@ -1939,18 +1948,7 @@ func (f *FS) RecordOpenAccess(ino int64) {
 	f.cache.TouchBlob(ent.exts[0].Blob.Hash)
 }
 
-func (f *FS) fetchFrames(ctx context.Context, b meta.Blob, offInBlob int64, dest []byte, kind cache.PutKind) (int, error) {
-	fetchLen := int64(len(dest))
-	if rem := b.RawLen - offInBlob; fetchLen > rem {
-		fetchLen = rem
-	}
-	return f.fetchFramesAt(ctx, b, offInBlob, fetchLen, offInBlob, dest, "", kind)
-}
-
-// fetchAlignedBlocks serves [offInBlob, offInBlob+len(dest)) by fetching the fixed 512 KiB
-// aligned block(s) covering the request, using deterministic per-block singleflight keys.
-// When a read spans 2+ aligned blocks, the blocks are fetched concurrently in a single RTT.
-func (f *FS) fetchAlignedBlocks(ctx context.Context, b meta.Blob, offInBlob int64, dest []byte, kind cache.PutKind) (int, error) {
+func (f *FS) fetchFrames(ctx context.Context, b meta.Blob, offInBlob int64, dest []byte, frameAhead int64, kind cache.PutKind) (int, error) {
 	if offInBlob >= b.RawLen || len(dest) == 0 {
 		return 0, io.EOF
 	}
@@ -1958,86 +1956,123 @@ func (f *FS) fetchAlignedBlocks(ctx context.Context, b meta.Blob, offInBlob int6
 	if rem := b.RawLen - offInBlob; want > rem {
 		want = rem
 	}
-	startBlk := offInBlob / alignedBlockSize
-	endBlk := (offInBlob + want - 1) / alignedBlockSize
-
-	if startBlk == endBlk {
-		blkOff := startBlk * alignedBlockSize
-		blkLen := min(int64(alignedBlockSize), b.RawLen-blkOff)
-		sfKey := fmt.Sprintf("blk1m:%s:%d", b.Hash, startBlk)
-		return f.fetchFramesAt(ctx, b, blkOff, blkLen, offInBlob, dest[:want], sfKey, kind)
+	fetchLen := want
+	if frameAhead > fetchLen {
+		fetchLen = frameAhead
 	}
-
-	numBlks := int(endBlk - startBlk + 1)
-	errs := make([]error, numBlks)
-	var wg sync.WaitGroup
-	for i := 0; i < numBlks; i++ {
-		blkIdx := startBlk + int64(i)
-		blkOff := blkIdx * alignedBlockSize
-		blkEnd := min(blkOff+alignedBlockSize, b.RawLen)
-		readStart := max(offInBlob, blkOff)
-		readEnd := min(offInBlob+want, blkEnd)
-		dstOff := int(readStart - offInBlob)
-		dstLen := int(readEnd - readStart)
-
-		// Fast path: block already cached in RAM/SSD.
-		if n, hit, err := f.cache.ReadFrames(b.Hash, readStart, dest[dstOff:dstOff+dstLen]); err == nil && hit && n == dstLen {
-			continue
-		}
-
-		wg.Add(1)
-		go func(slot int, bIdx, bOff, bLen, rOff int64, sub []byte) {
-			defer wg.Done()
-			sfKey := fmt.Sprintf("blk1m:%s:%d", b.Hash, bIdx)
-			_, errs[slot] = f.fetchFramesAt(ctx, b, bOff, bLen, rOff, sub, sfKey, kind)
-		}(i, blkIdx, blkOff, blkEnd-blkOff, readStart, dest[dstOff:dstOff+dstLen])
+	if rem := b.RawLen - offInBlob; fetchLen > rem {
+		fetchLen = rem
 	}
-	wg.Wait()
-	for _, err := range errs {
-		if err != nil {
-			return 0, err
-		}
-	}
-	return int(want), nil
+	return f.fetchFramesAt(ctx, b, offInBlob, fetchLen, offInBlob, dest[:want], kind)
 }
 
-func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen, readOff int64, dest []byte, sfKey string, kind cache.PutKind) (int, error) {
+func (f *FS) fetchFramesAt(ctx context.Context, b meta.Blob, fetchOff, fetchLen, readOff int64, dest []byte, kind cache.PutKind) (int, error) {
+	reqLen := int64(len(dest))
+	if rem := b.RawLen - readOff; reqLen > rem {
+		reqLen = rem
+	}
+	needSF := uint64(readOff / crypto.FramePlainSize)
+	needEF := uint64((readOff+reqLen-1)/crypto.FramePlainSize) + 1
+
 	sf, fps, coff, clen, err := crypto.FrameCipherRange(b.RawLen, fetchOff, fetchLen)
 	if err != nil {
 		return 0, err
 	}
-	key := sfKey
-	if key == "" {
-		key = fmt.Sprintf("frame:%s:%d:%d", b.Hash, sf, clen)
+	ef := uint64((fetchOff+fetchLen-1)/crypto.FramePlainSize) + 1
+
+	for {
+		f.frameFetchMu.Lock()
+		// Re-check cache under lock so we never miss a fetch that just completed.
+		if n, hit, cerr := f.cache.ReadFrames(b.Hash, readOff, dest); cerr == nil && hit {
+			f.frameFetchMu.Unlock()
+			f.Metrics.LocalHits.Add(1)
+			return n, nil
+		}
+		// Coalesce with any overlapping in-flight Range GET on this blob that already covers
+		// our required frames [needSF, needEF) — eliminates duplicate concurrent fetches without
+		// forcing speculative over-fetching.
+		var peer *activeFrameFetch
+		for _, act := range f.frameInFlight[b.Hash] {
+			if act.startFrame <= needSF && act.endFrame >= needEF {
+				peer = act
+				break
+			}
+		}
+		if peer != nil {
+			f.frameFetchMu.Unlock()
+			select {
+			case <-peer.done:
+				if peer.err == nil && len(peer.plain) > 0 {
+					sliceStart := int(readOff - peer.fps)
+					if sliceStart >= 0 && sliceStart < len(peer.plain) {
+						f.Metrics.LocalHits.Add(1)
+						return copy(dest, peer.plain[sliceStart:]), nil
+					}
+				}
+				if n, hit, cerr := f.cache.ReadFrames(b.Hash, readOff, dest); cerr == nil && hit {
+					f.Metrics.LocalHits.Add(1)
+					return n, nil
+				}
+				continue
+			case <-ctx.Done():
+				return 0, ctx.Err()
+			}
+		}
+		act := &activeFrameFetch{startFrame: sf, endFrame: ef, fps: fps, done: make(chan struct{})}
+		f.frameInFlight[b.Hash] = append(f.frameInFlight[b.Hash], act)
+		f.frameFetchMu.Unlock()
+
+		plain, ferr := f.execFrameFetch(ctx, b, sf, coff, clen, kind, act)
+		if ferr != nil {
+			return 0, ferr
+		}
+		sliceStart := int(readOff - fps)
+		if sliceStart < 0 || sliceStart >= len(plain) {
+			return 0, io.EOF
+		}
+		return copy(dest, plain[sliceStart:]), nil
 	}
-	val, err := f.sf.Do(ctx, key, func(callCtx context.Context) (any, error) {
-		t0 := time.Now()
-		enc, err := f.backend.GetRange(callCtx, b.RemoteID, b.PackOffset+coff, clen)
-		if err != nil {
-			return nil, err
+}
+
+func (f *FS) execFrameFetch(ctx context.Context, b meta.Blob, sf uint64, coff, clen int64, kind cache.PutKind, act *activeFrameFetch) (plain []byte, err error) {
+	defer func() {
+		act.plain = plain
+		act.err = err
+		f.frameFetchMu.Lock()
+		list := f.frameInFlight[b.Hash]
+		for i, item := range list {
+			if item == act {
+				list[i] = list[len(list)-1]
+				list = list[:len(list)-1]
+				break
+			}
 		}
-		f.recordBackendRTT(time.Since(t0))
-		h, err := crypto.ParseHashHex(b.Hash)
-		if err != nil {
-			return nil, err
+		if len(list) == 0 {
+			delete(f.frameInFlight, b.Hash)
+		} else {
+			f.frameInFlight[b.Hash] = list
 		}
-		plain, err := crypto.DecryptFrames(f.masterKey, h, sf, enc)
-		if err != nil {
-			return nil, err
-		}
-		f.Metrics.FrameFetches.Add(1)
-		_ = f.cache.PutFramesWithKind(b.Hash, sf, plain, kind)
-		return plain, nil
-	})
+		close(act.done)
+		f.frameFetchMu.Unlock()
+	}()
+
+	t0 := time.Now()
+	enc, err := f.backend.GetRange(ctx, b.RemoteID, b.PackOffset+coff, clen)
 	if err != nil {
-		return 0, err
+		return nil, err
 	}
-	plain := val.([]byte)
-	sliceStart := int(readOff - fps)
-	if sliceStart < 0 || sliceStart >= len(plain) {
-		return 0, io.EOF
+	f.recordBackendRTT(time.Since(t0))
+	h, err := crypto.ParseHashHex(b.Hash)
+	if err != nil {
+		return nil, err
 	}
-	return copy(dest, plain[sliceStart:]), nil
+	plain, err = crypto.DecryptFrames(f.masterKey, h, sf, enc)
+	if err != nil {
+		return nil, err
+	}
+	f.Metrics.FrameFetches.Add(1)
+	_ = f.cache.PutFramesWithKind(b.Hash, sf, plain, kind)
+	return plain, nil
 }
 
 func (f *FS) fetchFullBlob(ctx context.Context, b meta.Blob, kind cache.PutKind) ([]byte, error) {
