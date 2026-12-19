@@ -465,7 +465,7 @@ func (fh *fileHandle) Write(ctx context.Context, data []byte, off int64) (uint32
 		return 0, toErrno(err)
 	}
 	if wh != nil {
-		n, err := wh.WriteAt(data, off)
+		n, err := wh.WriteAtContext(ctx, data, off)
 		if err != nil {
 			return uint32(n), toErrno(err)
 		}

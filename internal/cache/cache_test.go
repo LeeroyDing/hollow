@@ -136,3 +136,58 @@ func TestPinnedNeverEvictedInS3GDSF(t *testing.T) {
 		t.Fatalf("pinned blob was evicted! hit=%v err=%v", hit, err)
 	}
 }
+
+func TestAutoMinFreeForTotalAndLowDiskNoSSDChurn(t *testing.T) {
+	const mib = int64(1024 * 1024)
+	const gib = int64(1024 * mib)
+
+	if got := autoMinFreeForTotal(256 * mib); got != 32*mib {
+		t.Fatalf("256 MiB volume floor=%d want %d", got, 32*mib)
+	}
+	if got, want := autoMinFreeForTotal(4*gib), (4*gib)/20; got != want {
+		t.Fatalf("4 GiB volume floor=%d want %d", got, want)
+	}
+	if got := autoMinFreeForTotal(96 * gib); got != 1*gib {
+		t.Fatalf("96 GiB volume floor=%d want %d", got, 1*gib)
+	}
+	if got := autoMinFreeForTotal(1024 * gib); got != 1*gib {
+		t.Fatalf("1 TiB volume floor=%d want %d", got, 1*gib)
+	}
+
+	dir := t.TempDir()
+	if got := AutoMinFreeBytes(dir); got <= 0 || got > 1*gib {
+		t.Fatalf("AutoMinFreeBytes(%s) = %d out of bounds (0, 1 GiB]", dir, got)
+	}
+
+	st, err := New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 16*mib)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st.SetRAMCap(4 * mib)
+	pinnedHash := "aa00000000000000000000000000000000000000000000000000000000000001"
+	st.SetPinChecker(func(h string) bool { return h == pinnedHash })
+	st.SetMinFreeBytes(100 << 40) // force low-disk emergency mode
+
+	// Unpinned blob under low-disk must NOT waste SSD writes, yet still mirror into DRAM!
+	unpinnedHash := "bb00000000000000000000000000000000000000000000000000000000000002"
+	unpinnedData := bytes.Repeat([]byte{0x5a}, 64*1024)
+	if err := st.PutBlobWithKind(unpinnedHash, unpinnedData, KindNormal); err != nil {
+		t.Fatal(err)
+	}
+	if wb := st.Stats().SSDWriteBytes; wb != 0 {
+		t.Fatalf("expected 0 SSD writes for unpinned blob under low-disk, got %d", wb)
+	}
+	buf := make([]byte, len(unpinnedData))
+	if n, hit, err := st.ReadBlob(unpinnedHash, 0, buf); err != nil || !hit || n != len(unpinnedData) || !bytes.Equal(buf, unpinnedData) {
+		t.Fatalf("expected DRAM mirror hit under low-disk: n=%d hit=%v err=%v", n, hit, err)
+	}
+
+	// Pinned blob MUST still be admitted to SSD even under low-disk!
+	pinData := bytes.Repeat([]byte{0x7c}, 64*1024)
+	if err := st.PutBlobWithKind(pinnedHash, pinData, KindNormal); err != nil {
+		t.Fatal(err)
+	}
+	if st.Stats().SSDBytes != int64(len(pinData)) {
+		t.Fatalf("expected pinned blob on SSD (%d), got %d", len(pinData), st.Stats().SSDBytes)
+	}
+}

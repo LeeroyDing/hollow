@@ -1347,6 +1347,177 @@ func (f *FS) ReadAt(ctx context.Context, ino int64, dest []byte, off int64) (int
 	return f.readExtents(ctx, ino, parentIno, snapView, exts, dest, off)
 }
 
+const (
+	// Small-chunk multi-extent files (e.g. FastCDC backup/dedup blobs <= 512 KiB per extent)
+	// benefit hugely from file-scoped contiguous range coalescing within the same pack:
+	// 1 Range GET instead of N serial RTTs, without fetching unrelated files from mixed packs.
+	fileRunMaxBlobRawBytes = 512 * 1024
+	fileRunMaxGapBytes     = 64 * 1024
+	fileRunMaxWindowBytes  = 4 * 1024 * 1024
+	fileRunNormalMaxFileSz = 8 * 1024 * 1024
+)
+
+func extentsEndSize(exts []meta.ExtentWithBlob) int64 {
+	if len(exts) == 0 {
+		return 0
+	}
+	last := exts[len(exts)-1]
+	return last.FileOffset + last.Length
+}
+
+// fileOwnsPackMajority reports whether this file's extents account for at least half of
+// packID's raw bytes. Prevents sequential streams of small/medium files packed inside 32 MiB
+// mixed packs from downloading 40 MiB of unrelated neighbors into the DRAM ring.
+func fileOwnsPackMajority(exts []meta.ExtentWithBlob, packID string, packRaw int64) bool {
+	if packRaw <= 0 {
+		return false
+	}
+	var owned int64
+	seen := make(map[string]struct{}, 16)
+	for i := range exts {
+		b := exts[i].Blob
+		if b.PackID != packID {
+			continue
+		}
+		if _, dup := seen[b.Hash]; dup {
+			continue
+		}
+		seen[b.Hash] = struct{}{}
+		owned += b.RawLen
+		if owned*2 >= packRaw {
+			return true
+		}
+	}
+	return owned*2 >= packRaw
+}
+
+// collectFilePackRun collects a compact contiguous run of THIS file's uncached small extents
+// inside the same pack starting at startIdx, up to rawBudget (always allowing extents strictly
+// overlapping reqEnd) while rejecting wide gaps (> fileRunMaxGapBytes).
+func (f *FS) collectFilePackRun(exts []meta.ExtentWithBlob, startIdx int, reqEnd int64, rawBudget int64) (run []meta.Blob, minOff, maxOff, totalRaw int64) {
+	first := exts[startIdx].Blob
+	if first.RawLen > fileRunMaxBlobRawBytes || first.EncLen <= 0 {
+		return nil, 0, 0, 0
+	}
+	packID := first.PackID
+	minOff = first.PackOffset
+	maxOff = first.PackOffset + first.EncLen
+	totalEnc := first.EncLen
+	totalRaw = first.RawLen
+	run = []meta.Blob{first}
+	seen := map[string]struct{}{first.Hash: {}}
+
+	for j := startIdx + 1; j < len(exts); j++ {
+		b := exts[j].Blob
+		if b.PackID != packID || b.RawLen > fileRunMaxBlobRawBytes || b.EncLen <= 0 {
+			break
+		}
+		if _, dup := seen[b.Hash]; dup {
+			continue
+		}
+		if f.cache.HasBlob(b.Hash) {
+			continue
+		}
+		neededNow := reqEnd > 0 && exts[j].FileOffset < reqEnd
+		if !neededNow && totalRaw+b.RawLen > rawBudget {
+			break
+		}
+		newMin := min(minOff, b.PackOffset)
+		newMax := max(maxOff, b.PackOffset+b.EncLen)
+		newEnc := totalEnc + b.EncLen
+		gap := (newMax - newMin) - newEnc
+		if gap > fileRunMaxGapBytes {
+			break
+		}
+		minOff = newMin
+		maxOff = newMax
+		totalEnc = newEnc
+		totalRaw += b.RawLen
+		seen[b.Hash] = struct{}{}
+		run = append(run, b)
+	}
+	return run, minOff, maxOff, totalRaw
+}
+
+func (f *FS) fetchFilePackRun(ctx context.Context, packID, remoteID string, blobs []meta.Blob, minOff, maxOff int64, kind cache.PutKind) (map[string][]byte, error) {
+	sfKey := fmt.Sprintf("filerun:%s:%d:%d", packID, minOff, maxOff)
+	val, err := f.sf.Do(ctx, sfKey, func(callCtx context.Context) (any, error) {
+		t0 := time.Now()
+		data, err := f.backend.GetRange(callCtx, remoteID, minOff, maxOff-minOff)
+		if err != nil {
+			return nil, err
+		}
+		f.recordBackendRTT(time.Since(t0))
+		f.Metrics.BlobFetches.Add(1)
+
+		out := make(map[string][]byte, len(blobs))
+		if len(blobs) < 4 {
+			for _, b := range blobs {
+				relOff := b.PackOffset - minOff
+				if relOff < 0 || relOff+b.EncLen > int64(len(data)) {
+					continue
+				}
+				h, err := crypto.ParseHashHex(b.Hash)
+				if err != nil {
+					continue
+				}
+				raw, err := crypto.DecryptBlob(f.masterKey, h, data[relOff:relOff+b.EncLen], b.RawLen, b.Flags)
+				if err != nil {
+					continue
+				}
+				_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+				out[b.Hash] = raw
+			}
+			return out, nil
+		}
+
+		workers := min(runtime.NumCPU(), len(blobs))
+		if workers < 1 {
+			workers = 1
+		}
+		ch := make(chan meta.Blob, len(blobs))
+		for _, b := range blobs {
+			ch <- b
+		}
+		close(ch)
+		var outMu sync.Mutex
+		var wg sync.WaitGroup
+		for i := 0; i < workers; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				for b := range ch {
+					relOff := b.PackOffset - minOff
+					if relOff < 0 || relOff+b.EncLen > int64(len(data)) {
+						continue
+					}
+					h, err := crypto.ParseHashHex(b.Hash)
+					if err != nil {
+						continue
+					}
+					raw, err := crypto.DecryptBlob(f.masterKey, h, data[relOff:relOff+b.EncLen], b.RawLen, b.Flags)
+					if err != nil {
+						continue
+					}
+					_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+					outMu.Lock()
+					out[b.Hash] = raw
+					outMu.Unlock()
+				}
+			}()
+		}
+		wg.Wait()
+		return out, nil
+	})
+	if err != nil {
+		return nil, err
+	}
+	if val == nil {
+		return nil, nil
+	}
+	return val.(map[string][]byte), nil
+}
+
 func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapView bool, exts []meta.ExtentWithBlob, dest []byte, off int64) (int, error) {
 	// Track sequential access on multi-extent (large) files.
 	isSequential := false
@@ -1354,6 +1525,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 	if len(exts) > 1 {
 		isSequential, frameAhead = f.recordSeqAccess(ino, off, int64(len(dest)))
 	}
+	fileSize := extentsEndSize(exts)
 
 	// Binary search first extent whose end > off.
 	idx := sort.Search(len(exts), func(i int) bool {
@@ -1382,11 +1554,86 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 		// container metadata (headers, indexes, footers) -> high-priority cache tier.
 		isHeadTail := len(exts) > 1 && ((idx == 0 && offInBlob < 128*1024) || (idx == len(exts)-1 && offInBlob+int64(want) >= ex.Length-128*1024))
 
+		// File-scoped contiguous range coalescing for small-chunk multi-extent files (e.g. FastCDC
+		// backup/dedup blobs): pull contiguous missing extents of THIS file inside the same pack in
+		// ONE Range GET instead of serial per-chunk RTTs or downloading unrelated mixed-pack files.
+		if len(exts) > 1 && ex.Blob.RawLen <= fileRunMaxBlobRawBytes {
+			if n, hit, cerr := f.cache.ReadBlob(ex.Blob.Hash, offInBlob, dest[totalRead:totalRead+want]); cerr == nil && hit {
+				f.Metrics.LocalHits.Add(1)
+				if isSequential && idx+1 < len(exts) {
+					f.scheduleSequentialPrefetch(exts, idx)
+				}
+				totalRead += n
+				if n < want {
+					break
+				}
+				idx++
+				continue
+			}
+			// If whole-pack sequential prefetch already owns (or is actively downloading) this pack,
+			// delegate directly to readFromBlob so we coalesce on the shared "pack:<packID>" flight
+			// instead of issuing a duplicate "filerun:" GET for the same bytes.
+			deferToWholePack := false
+			if isSequential {
+				if f.isPackInFlight(ex.Blob.PackID) {
+					deferToWholePack = true
+				} else if ramCap := f.cache.RAMCap(); ramCap > 0 {
+					if pBlobs, perr := f.getPackBlobs(ex.Blob.PackID); perr == nil && len(pBlobs) > 1 {
+						pRaw := packRawBytes(pBlobs)
+						if pRaw <= ramCap && fileOwnsPackMajority(exts, ex.Blob.PackID, pRaw) {
+							deferToWholePack = true
+						}
+					}
+				}
+			}
+			if !deferToWholePack {
+				budget := int64(len(dest) - totalRead)
+				maxWin := int64(fileRunMaxWindowBytes)
+				if ramCap := f.cache.RAMCap(); ramCap > 0 && ramCap/2 < maxWin {
+					maxWin = max(ramCap/2, int64(512*1024))
+				}
+				if len(dest) >= crypto.FramePlainSize {
+					if isSequential || (off == 0 && fileSize <= fileRunNormalMaxFileSz) {
+						if maxWin > budget {
+							budget = maxWin
+						}
+					} else if off == 0 && f.isHighRTT() {
+						if firstLargeReadAhead > budget {
+							budget = firstLargeReadAhead
+						}
+					}
+				}
+				run, minOff, maxOff, _ := f.collectFilePackRun(exts, idx, off+int64(len(dest)), budget)
+				if len(run) >= 2 {
+					putKind := cache.KindNormal
+					if isSequential && fileSize > fileRunNormalMaxFileSz {
+						putKind = cache.KindSeqStream
+					}
+					if fetched, ferr := f.fetchFilePackRun(ctx, ex.Blob.PackID, ex.Blob.RemoteID, run, minOff, maxOff, putKind); ferr == nil {
+						if raw, ok := fetched[ex.Blob.Hash]; ok {
+							if offInBlob >= int64(len(raw)) {
+								break
+							}
+							n := copy(dest[totalRead:totalRead+want], raw[offInBlob:])
+							totalRead += n
+							if n < want {
+								break
+							}
+							idx++
+							continue
+						}
+					} else if ctx.Err() != nil {
+						return totalRead, ctx.Err()
+					}
+				}
+			}
+		}
+
 		if isSequential && idx+1 < len(exts) {
 			f.scheduleSequentialPrefetch(exts, idx)
 		}
 
-		n, err := f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+		n, err := f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 		if err != nil && !snapView && ctx.Err() == nil {
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
@@ -1403,11 +1650,11 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 					ex = exts[idx]
 					offInBlob = curFileOff - ex.FileOffset
 					want = int(min(int64(len(dest)-totalRead), ex.Length-offInBlob))
-					n, err = f.readFromBlob(ctx, ino, parentIno, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+					n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, ex.Blob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 				}
 			} else if freshBlob, berr := f.meta.GetBlob(ex.Blob.Hash); berr == nil && freshBlob.RemoteID != ex.Blob.RemoteID {
 				// Unlinked-while-open ReadHandle whose blob was repacked before unlink!
-				n, err = f.readFromBlob(ctx, ino, parentIno, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
+				n, err = f.readFromBlob(ctx, ino, parentIno, exts, idx, *freshBlob, offInBlob, dest[totalRead:totalRead+want], len(exts) == 1, isSequential, frameAhead, isHeadTail)
 			}
 		}
 		if err != nil {
@@ -1617,9 +1864,10 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 		}
 		pRaw := packRawBytes(pBlobs)
 
-		// Case A: Whole pack fits comfortably within the DRAM lookahead budget -> ALWAYS prefetch as
-		// a whole pack (1 GET), never shattering it into per-chunk GETs when remaining budget is partial!
-		if len(pBlobs) > 1 && pRaw <= budget {
+		// Case A: Whole pack fits comfortably within the DRAM lookahead budget AND this file owns a
+		// majority of the pack -> ALWAYS prefetch as a whole pack (1 GET), never shattering pure
+		// movie/archive packs, while avoiding downloading unrelated files from mixed backup packs.
+		if len(pBlobs) > 1 && pRaw <= budget && fileOwnsPackMajority(exts, b.PackID, pRaw) {
 			if seen[b.PackID] {
 				continue
 			}
@@ -1653,7 +1901,48 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			continue
 		}
 
-		// Case B: Pack is bigger than DRAM lookahead budget (e.g. 16 MiB pack on 4 MiB RAM) or single-blob pack ->
+		// Case B1: Mixed-pack or oversized-pack small-chunk file (FastCDC) -> prefetch THIS file's
+		// contiguous extent run inside the pack in 1 Range GET without pulling unrelated neighbors.
+		if b.RawLen <= fileRunMaxBlobRawBytes {
+			remBudget := min(int64(fileRunMaxWindowBytes), budget-plannedBytes)
+			if remBudget >= b.RawLen {
+				run, minOff, maxOff, runRaw := f.collectFilePackRun(exts, i, 0, remBudget)
+				if len(run) >= 2 {
+					runKey := fmt.Sprintf("filerun:%s:%d:%d", b.PackID, minOff, maxOff)
+					if seen[runKey] || f.isPackInFlight(runKey) {
+						plannedBytes += runRaw
+						i += len(run) - 1
+						continue
+					}
+					seen[runKey] = true
+					if !f.tryClaimPackInFlight(runKey) {
+						plannedBytes += runRaw
+						i += len(run) - 1
+						continue
+					}
+					plannedBytes += runRaw
+					launched++
+					putKind := cache.KindSeqStream
+					if extentsEndSize(exts) <= fileRunNormalMaxFileSz {
+						putKind = cache.KindNormal
+					}
+					packID, remoteID, blobs, lo, hi, k := b.PackID, b.RemoteID, run, minOff, maxOff, runKey
+					if !f.launchPrefetch(func(baseCtx context.Context) {
+						defer f.releasePackInFlight(k)
+						ctx, cancel := context.WithTimeout(baseCtx, 2*time.Minute)
+						defer cancel()
+						_, _ = f.fetchFilePackRun(ctx, packID, remoteID, blobs, lo, hi, putKind)
+					}) {
+						f.releasePackInFlight(k)
+						return
+					}
+					i += len(run) - 1
+					continue
+				}
+			}
+		}
+
+		// Case B2: Pack is bigger than DRAM lookahead budget (e.g. 16 MiB pack on 4 MiB RAM) or single-blob pack ->
 		// prefetch ONLY individual upcoming chunk(s) that fit in budget (never evicting active chunk!).
 		if b.RawLen <= budget && plannedBytes+b.RawLen <= budget {
 			key := "blob:" + b.Hash
@@ -1977,7 +2266,7 @@ func (f *FS) allowDirWholePackPrefetch(parentIno int64) bool {
 	return true
 }
 
-func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool) (int, error) {
+func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts []meta.ExtentWithBlob, extIdx int, b meta.Blob, offInBlob int64, dest []byte, isSmallFile bool, isSequential bool, frameAhead int64, isHeadTail bool) (int, error) {
 	// 1. Full blob cache hit (DRAM ring or local SSD).
 	if n, hit, err := f.cache.ReadBlob(b.Hash, offInBlob, dest); err == nil && hit {
 		f.Metrics.LocalHits.Add(1)
@@ -2041,12 +2330,14 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, b met
 	}
 
 	// 4. Sequential read on a multi-blob pack: fetch the whole pack in 1 HTTP GET ONLY if the pack
-	//    fits in the DRAM Ring Buffer! If packSize > ramCap (tiny-RAM config), fall through to exact
-	//    single-chunk Range GETs (1.00x Read Amplification instead of self-evicting the pack in DRAM!).
+	//    fits in the DRAM Ring Buffer AND this file owns a majority of the pack!
+	//    Otherwise fall through to exact file-scoped Range GETs (1.00x Read Amplification instead of
+	//    self-evicting DRAM or downloading 40 MiB of unrelated files from a mixed pack!).
 	if isSequential {
 		if pBlobs, err := f.getPackBlobs(b.PackID); err == nil && len(pBlobs) > 1 {
 			ramCap := f.cache.RAMCap()
-			if ramCap > 0 && packRawBytes(pBlobs) <= ramCap {
+			pRaw := packRawBytes(pBlobs)
+			if ramCap > 0 && pRaw <= ramCap && fileOwnsPackMajority(exts, b.PackID, pRaw) {
 				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream, 0, ""); perr == nil {
 					if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
 						return n, nil
@@ -2607,9 +2898,48 @@ func (f *FS) stagingFreedChan() chan struct{} {
 	return ch
 }
 
+func (f *FS) openWriterCount() int {
+	f.writersMu.Lock()
+	n := len(f.writers) + len(f.openingWrites)
+	f.writersMu.Unlock()
+	return n
+}
+
+func (f *FS) skippedUploadCount() int {
+	f.jobsMu.Lock()
+	n := len(f.canceledInos)
+	f.jobsMu.Unlock()
+	return n
+}
+
+// hasDrainableDirtyFiles reports whether SQLite has at least one closed, non-skipped dirty file
+// that Packer can actually upload to reclaim staging space. Filtering out currently-open writers
+// prevents a self-deadlock where a single open writer waits forever for itself to upload!
+func (f *FS) hasDrainableDirtyFiles() bool {
+	limit := f.openWriterCount() + f.skippedUploadCount() + 16
+	if limit < 64 {
+		limit = 64
+	}
+	if limit > 16384 {
+		limit = 16384
+	}
+	ready, err := f.meta.ListDirtyReady(math.MaxInt64, limit)
+	if err != nil || len(ready) == 0 {
+		return false
+	}
+	for _, df := range ready {
+		if f.isOpenForWrite(df.Inode.Ino) || f.isInodeUploadSkipped(df.Inode.Ino) {
+			continue
+		}
+		return true
+	}
+	return false
+}
+
 // applyStagingBackpressure smoothly throttles writes when dirty staging approaches or exceeds
 // the configured stagingMaxBytes quota (or host low-disk floor). It NEVER deadlocks on a single
-// giant open file because it only waits when closed dirty files or active uploads can drain space.
+// giant open file or open writers under low-disk because it only waits when genuinely closed,
+// uploadable dirty files or active uploads can drain space.
 func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error {
 	if !f.started.Load() {
 		return nil
@@ -2620,8 +2950,10 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 	if (limit <= 0 || cur+incoming < limit/2) && !lowDisk {
 		return nil
 	}
-	// High watermark crossed: wake packer immediately ignoring quiescence!
-	f.packer.TriggerUrgent()
+	// High watermark crossed: wake packer immediately ignoring quiescence if drainable files exist!
+	if cur > 0 || f.hasDrainableDirtyFiles() {
+		f.packer.TriggerUrgent()
+	}
 	if (limit <= 0 || cur+incoming < limit) && !lowDisk {
 		return nil
 	}
@@ -2629,8 +2961,7 @@ func (f *FS) applyStagingBackpressure(ctx context.Context, incoming int64) error
 	// Hard cap crossed: verify exact on-disk staging usage and wait smoothly while closed files drain.
 	cur = f.cache.SyncStagingBytes()
 	for (limit > 0 && cur+incoming >= limit) || f.cache.IsLowDisk() {
-		ready, _ := f.meta.ListDirtyReady(math.MaxInt64, 1)
-		if len(ready) == 0 && f.packer.ActiveUploads() == 0 {
+		if !f.hasDrainableDirtyFiles() && f.packer.ActiveUploads() == 0 {
 			// Only currently-open writer(s) occupy staging -> never deadlock!
 			return nil
 		}

@@ -392,7 +392,7 @@ func runMount(args []string) error {
 	cacheMaxMB := fs.Int64("cache-max-mb", 20480, "max clean read cache size in MiB (SSD S3-GDSF tier)")
 	ramCacheMB := fs.Int64("ram-cache-mb", -1, "in-memory hot/sequential ring buffer in MiB (-1 = auto up to 192 MiB; 0 = disabled)")
 	stagingMaxMB := fs.Int64("staging-max-mb", -1, "soft backpressure quota for dirty write staging in MiB (-1 = auto max(2*cache, 512 MiB); 0 = unlimited)")
-	minFreeMB := fs.Int64("min-free-mb", 10240, "minimum free disk space floor in MiB before aggressively trimming clean cache")
+	minFreeMB := fs.Int64("min-free-mb", -1, "minimum free disk space floor in MiB before aggressively trimming clean cache (-1 = auto 5% of volume up to 1 GiB; 0 = disabled)")
 	mode := fs.String("mode", "auto", "mount driver: auto | fuse | nfs")
 	volName := fs.String("volname", "Hollow", "volume label in Finder / Explorer")
 	fuseBackend := fs.String("fuse-backend", "auto", "macOS FUSE backend: auto | fskit | kernel | smb | nfs")
@@ -464,8 +464,10 @@ func runMount(args []string) error {
 		autoStg := max(*cacheMaxMB*2, int64(512))
 		c.SetStagingMaxBytes(autoStg * 1024 * 1024)
 	}
-	if *minFreeMB > 0 {
+	if *minFreeMB >= 0 {
 		c.SetMinFreeBytes(*minFreeMB * 1024 * 1024)
+	} else {
+		c.SetMinFreeBytes(cache.AutoMinFreeBytes(cDir))
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()

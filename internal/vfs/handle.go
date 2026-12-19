@@ -124,6 +124,10 @@ func (f *FS) liveOpenSize(ino int64) (size int64, mtimeNS int64, ok bool) {
 }
 
 func (wh *WriteHandle) WriteAt(data []byte, off int64) (int, error) {
+	return wh.WriteAtContext(context.Background(), data, off)
+}
+
+func (wh *WriteHandle) WriteAtContext(ctx context.Context, data []byte, off int64) (int, error) {
 	wh.mu.Lock()
 	if wh.closed {
 		wh.mu.Unlock()
@@ -132,7 +136,7 @@ func (wh *WriteHandle) WriteAt(data []byte, off int64) (int, error) {
 	ow := wh.w
 	wh.mu.Unlock()
 
-	if err := wh.fs.applyStagingBackpressure(context.Background(), int64(len(data))); err != nil {
+	if err := wh.fs.applyStagingBackpressure(ctx, int64(len(data))); err != nil {
 		return 0, err
 	}
 

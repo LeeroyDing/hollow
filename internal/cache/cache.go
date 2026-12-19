@@ -306,6 +306,40 @@ func (s *Store) SyncStagingBytes() int64 {
 	return total
 }
 
+// AutoMinFreeBytes computes a sensible volume-aware emergency free-space floor for dir:
+// 5% of total volume capacity, capped at 1 GiB (1024 MiB), floored at 64 MiB on volumes >= 512 MiB
+// (or 1/8 of volume capacity on smaller volumes/tmpfs). This prevents OS ENOSPC without disabling
+// clean caching on small VPS disks, containers, tmpfs mounts, or nearly-full drives.
+func AutoMinFreeBytes(dir string) int64 {
+	_, total, err := diskSpaceBytes(dir)
+	if err != nil || total <= 0 {
+		return 1024 * 1024 * 1024
+	}
+	return autoMinFreeForTotal(total)
+}
+
+func autoMinFreeForTotal(total int64) int64 {
+	const (
+		oneGiB = int64(1024) * 1024 * 1024
+		minVol = int64(512) * 1024 * 1024
+		minFlr = int64(64) * 1024 * 1024
+	)
+	if total <= 0 {
+		return oneGiB
+	}
+	if total < minVol {
+		return max(total/8, int64(1))
+	}
+	floor := total / 20 // 5% of total volume capacity
+	if floor > oneGiB {
+		floor = oneGiB
+	}
+	if floor < minFlr {
+		floor = minFlr
+	}
+	return floor
+}
+
 // IsLowDisk reports whether the cache volume is currently below the configured minFreeBytes floor.
 func (s *Store) IsLowDisk() bool {
 	s.mu.Lock()
@@ -1023,6 +1057,17 @@ func (s *Store) putEntry(rel, hash string, data []byte, kind PutKind) error {
 		s.seqBypasses.Add(1)
 		return nil
 	}
+	// Low-disk emergency guard: skip writing unpinned blobs to SSD when the volume is already
+	// below minFreeBytes (avoids writing to disk only to immediately delete in evictSSDLocked),
+	// while still mirroring small blobs in DRAM so active hot reads remain fast.
+	if !pinned && s.needsFreeSpaceLocked() {
+		if sz <= ramMirrorMaxBytes && s.ramCap >= sz {
+			s.putDRAMLocked(rel, append([]byte(nil), data...))
+		}
+		s.evictSSDLocked()
+		s.mu.Unlock()
+		return nil
+	}
 	s.mu.Unlock()
 
 	// Write atomically to SSD cache directory.
@@ -1097,6 +1142,14 @@ func (s *Store) TouchBlob(hash string) {
 }
 
 func (s *Store) admitDRAMToSSD(rel string, data []byte, toMain bool) error {
+	s.mu.Lock()
+	pinned := s.isPinned != nil && s.isPinned(blobHashFromRel(rel))
+	if !pinned && s.needsFreeSpaceLocked() {
+		s.evictSSDLocked()
+		s.mu.Unlock()
+		return nil
+	}
+	s.mu.Unlock()
 	if err := s.writeFileAtomic(rel, data); err != nil {
 		return err
 	}
