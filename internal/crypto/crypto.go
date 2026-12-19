@@ -339,7 +339,8 @@ func EncryptSnapshot(masterKey [32]byte, raw []byte) ([]byte, error) {
 	return EncryptEnvelope(masterKey, snapshotAAD, raw)
 }
 
-// DecryptSnapshot decrypts and Zstd-decompresses a metadata snapshot produced by EncryptSnapshot.
+// DecryptSnapshot decrypts and Zstd-decompresses a metadata snapshot produced by EncryptSnapshot
+// or EncryptSnapshotStream (HLWS2).
 func DecryptSnapshot(masterKey [32]byte, enc []byte) ([]byte, error) {
-	return DecryptEnvelope(masterKey, snapshotAAD, enc)
+	return decryptSnapshotAny(masterKey, enc)
 }

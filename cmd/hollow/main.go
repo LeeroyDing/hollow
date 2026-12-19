@@ -403,6 +403,7 @@ func runMount(args []string) error {
 	compression := fs.String("compression", "fast", "small-blob compression mode: fast (zstd level 1, ~440 MiB/s) | default | off")
 	keepCache := fs.Bool("keep-cache", true, "retain uploaded files in clean cache until LRU/evict")
 	autoSnap := fs.Bool("auto-snapshot", true, "automatically back up encrypted metadata snapshot to cloud after uploads settle")
+	autoSnapInterval := fs.Duration("auto-snapshot-interval", 15*time.Minute, "minimum cooldown between automatic metadata snapshots when --auto-snapshot is enabled")
 	autoGC := fs.Duration("auto-gc", time.Hour, "Gear-1 automatic dead-pack GC interval (0 disables; 0 bandwidth, uses Trash)")
 	autoGCGrace := fs.Duration("auto-gc-grace", 24*time.Hour, "minimum pack age before automatic GC removes a 0%-live pack")
 	autoRepack := fs.Bool("auto-repack", false, "Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)")
@@ -487,6 +488,7 @@ func runMount(args []string) error {
 	}
 	vcfg := vfs.DefaultConfig()
 	vcfg.AutoSnapshot = *autoSnap
+	vcfg.AutoSnapshotMinInterval = *autoSnapInterval
 	vcfg.AutoGCInterval = *autoGC
 	vcfg.AutoGCGrace = *autoGCGrace
 	vcfg.AutoRepack = *autoRepack

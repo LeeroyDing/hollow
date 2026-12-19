@@ -16,6 +16,7 @@ import (
 	"sync"
 
 	"github.com/wspl/hollow/internal/crypto"
+	"github.com/wspl/hollow/internal/fswalk"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -292,7 +293,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	useSQLite := fc.UseSQLiteConsistent()
 	sqliteTmpDir := filepath.Join(m.cfg.DataDir, "dirsync", "tmp")
 
-	walkErr := filepath.WalkDir(fc.LocalDir, func(abs string, d fs.DirEntry, werr error) error {
+	walkErr := fswalk.WalkDirChunked(fc.LocalDir, fswalk.DefaultChunkSize, func(abs string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
 			return ctx.Err()
 		}

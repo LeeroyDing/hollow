@@ -539,13 +539,25 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 		t.Fatalf("ListPacks expected 4 packs across paginated shards, got %d err=%v", len(packs), err)
 	}
 
-	// 6. PutSnapshot + ListSnapshots
+	// 6. PutSnapshot (small multipart + large streaming resumable via non-seekable reader with retry) + ListSnapshots
 	snapData := []byte("encrypted-sqlite-snapshot")
 	if _, err := g.PutSnapshot(ctx, "meta_2026.snap", bytes.NewReader(snapData), int64(len(snapData))); err != nil {
-		t.Fatalf("PutSnapshot: %v", err)
+		t.Fatalf("PutSnapshot multipart: %v", err)
+	}
+	bigSnap := bytes.Repeat([]byte("HLWS2-STREAM-SNAP-"), 400) // 7200 B > 4096 multipartLimit -> 4 resumable chunks!
+	fake.mu.Lock()
+	fake.injectStatus = []int{503}
+	fake.mu.Unlock()
+	bigSnapID, err := g.PutSnapshot(ctx, "meta_2026_large.snap", io.NopCloser(bytes.NewReader(bigSnap)), int64(len(bigSnap)))
+	if err != nil {
+		t.Fatalf("PutSnapshot streaming resumable: %v", err)
+	}
+	gotBigSnap, err := g.GetRange(ctx, bigSnapID, 0, -1)
+	if err != nil || !bytes.Equal(gotBigSnap, bigSnap) {
+		t.Fatalf("GetRange streaming snapshot mismatch: got %d bytes err=%v", len(gotBigSnap), err)
 	}
 	snaps, err := g.ListSnapshots(ctx)
-	if err != nil || len(snaps) != 1 || snaps[0].Name != "meta_2026.snap" {
+	if err != nil || len(snaps) != 2 {
 		t.Fatalf("ListSnapshots unexpected: %+v err=%v", snaps, err)
 	}
 

@@ -473,11 +473,31 @@ func (g *GDrive) PutPack(ctx context.Context, packID string, data []byte) (strin
 }
 
 func (g *GDrive) PutSnapshot(ctx context.Context, name string, r io.Reader, size int64) (string, error) {
-	data, err := io.ReadAll(r)
-	if err != nil {
-		return "", err
+	if size < 0 {
+		data, err := io.ReadAll(r)
+		if err != nil {
+			return "", err
+		}
+		return g.uploadBytes(ctx, g.metaID, name, data)
 	}
-	return g.uploadBytes(ctx, g.metaID, name, data)
+	limit := g.multipartLimit
+	if limit <= 0 {
+		limit = 5 * 1024 * 1024
+	}
+	if size <= int64(limit) {
+		data := make([]byte, size)
+		if _, err := io.ReadFull(r, data); err != nil {
+			return "", err
+		}
+		return g.uploadMultipart(ctx, g.metaID, name, data)
+	}
+	// Stream large snapshots (>5 MiB) in bounded chunks (<=8 MiB RAM) instead of io.ReadAll.
+	const maxSnapChunk = 8 * 1024 * 1024
+	chunkSz := g.resumableChunk
+	if chunkSz <= 0 || chunkSz > maxSnapChunk {
+		chunkSz = maxSnapChunk
+	}
+	return g.uploadResumableReader(ctx, g.metaID, name, r, size, chunkSz)
 }
 
 func (g *GDrive) uploadBytes(ctx context.Context, parentID, filename string, data []byte) (string, error) {
@@ -548,6 +568,20 @@ func (g *GDrive) uploadMultipart(ctx context.Context, parentID, filename string,
 }
 
 func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string, data []byte) (string, error) {
+	chunkSz := g.resumableChunk
+	if chunkSz <= 0 {
+		chunkSz = resumableChunkBytes
+	}
+	return g.uploadResumableReader(ctx, parentID, filename, bytes.NewReader(data), int64(len(data)), chunkSz)
+}
+
+func (g *GDrive) uploadResumableReader(ctx context.Context, parentID, filename string, r io.Reader, total int64, chunkSz int) (string, error) {
+	if total <= 0 {
+		return g.uploadMultipart(ctx, parentID, filename, nil)
+	}
+	if chunkSz <= 0 {
+		chunkSz = resumableChunkBytes
+	}
 	metaBody, _ := json.Marshal(map[string]any{
 		"name":    filename,
 		"parents": []string{parentID},
@@ -559,7 +593,7 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 		}
 		req.Header.Set("Content-Type", "application/json; charset=UTF-8")
 		req.Header.Set("X-Upload-Content-Type", "application/octet-stream")
-		req.Header.Set("X-Upload-Content-Length", fmt.Sprintf("%d", len(data)))
+		req.Header.Set("X-Upload-Content-Length", fmt.Sprintf("%d", total))
 		return req, nil
 	})
 	if err != nil {
@@ -571,17 +605,21 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 		return "", errors.New("gdrive resumable init missing Location header")
 	}
 
-	chunkSz := g.resumableChunk
-	if chunkSz <= 0 {
-		chunkSz = resumableChunkBytes
+	bufSize := int64(chunkSz)
+	if bufSize > total {
+		bufSize = total
 	}
-	total := len(data)
-	for off := 0; off < total; {
-		end := off + chunkSz
-		if end > total {
-			end = total
+	buf := make([]byte, bufSize)
+	for off := int64(0); off < total; {
+		want := int64(len(buf))
+		if rem := total - off; want > rem {
+			want = rem
 		}
-		chunk := data[off:end]
+		if _, err := io.ReadFull(r, buf[:want]); err != nil {
+			return "", fmt.Errorf("resumable read chunk at %d: %w", off, err)
+		}
+		chunk := buf[:want]
+		end := off + want
 		cr := fmt.Sprintf("bytes %d-%d/%d", off, end-1, total)
 		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 			req, err := http.NewRequestWithContext(ctx, http.MethodPut, uploadURI, bytes.NewReader(chunk))
@@ -590,7 +628,7 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 			}
 			req.Header.Set("Content-Type", "application/octet-stream")
 			req.Header.Set("Content-Range", cr)
-			req.ContentLength = int64(len(chunk))
+			req.ContentLength = want
 			return req, nil
 		})
 		if err != nil {
@@ -612,7 +650,7 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 			return "", errors.New("gdrive resumable upload returned empty id")
 		}
 		g.stats.PutRequests.Add(1)
-		g.stats.PutBytes.Add(int64(total))
+		g.stats.PutBytes.Add(total)
 		return res.ID, nil
 	}
 	return "", errors.New("resumable upload loop exited without completion")

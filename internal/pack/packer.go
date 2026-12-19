@@ -485,8 +485,12 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	// large files can never starve small-file batching into 1-blob tiny packs!
 	// Also cap blobs per small pack (maxFilesPerSmallPack) so thousands of tiny/0-byte files whose
 	// combined size is < TargetPackSize never deadlock when len(smallCandidates) == smallQueryLimit.
+	p.mu.Lock()
+	inFlightCount := len(p.inFlight)
+	p.mu.Unlock()
+
 	const maxFilesPerSmallPack = 2000
-	smallQueryLimit := min(max(4000, slots*maxFilesPerSmallPack), 16000)
+	smallQueryLimit := min(max(4000, inFlightCount+slots*maxFilesPerSmallPack), max(16000, inFlightCount+4000))
 	smallCandidates, err := p.meta.ListDirtySmallReady(minCloseCutoff, p.cfg.ChunkSize, smallQueryLimit)
 	if err != nil {
 		log.Printf("packer: list dirty small error: %v", err)
@@ -560,7 +564,7 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 		if ignoreQuiescence {
 			largeCutoff = minCloseCutoff
 		}
-		largeQueryLimit := max(128, remSlots*64)
+		largeQueryLimit := max(128, inFlightCount+remSlots*64)
 		largeCandidates, lerr := p.meta.ListDirtyLargeReady(largeCutoff, p.cfg.ChunkSize, largeQueryLimit)
 		if lerr != nil {
 			log.Printf("packer: list dirty large error: %v", lerr)

@@ -9,13 +9,21 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"time"
 
+	"github.com/wspl/hollow/internal/fswalk"
 	"github.com/wspl/hollow/internal/ignore"
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/pack"
 )
+
+const offloadBatchSize = 4096
+
+// compactJobThreshold switches huge offload jobs (> 50k files) from per-inode maps
+// to O(batches) contiguous inode ranges + SQLite PK range aggregation.
+var compactJobThreshold = 50_000
 
 const (
 	PolicyUpload      = "upload"
@@ -84,14 +92,35 @@ type uploadJob struct {
 	startedAt   time.Time
 	finishedAt  *time.Time
 
-	initialSizes map[int64]int64 // initial inode -> initial byte size
-	initialInos  []int64
+	compact      bool
+	inoRanges    []meta.InoRange
+	initialFiles int
+	initialSizes map[int64]int64 // non-compact only: initial inode -> initial byte size
+	initialInos  []int64         // non-compact only
 	initialBytes int64
 
 	dedupedFiles int
 	dedupedBytes int64
-	dedupSeen    map[int64]bool
+	dedupSeen    map[int64]bool // non-compact only
 	canceledInos []int64
+}
+
+func appendInoRange(ranges []meta.InoRange, ino int64) []meta.InoRange {
+	if n := len(ranges); n > 0 && ranges[n-1].Max+1 == ino {
+		ranges[n-1].Max = ino
+		return ranges
+	}
+	return append(ranges, meta.InoRange{Min: ino, Max: ino})
+}
+
+func inoInRanges(ranges []meta.InoRange, ino int64) bool {
+	if len(ranges) == 0 {
+		return false
+	}
+	i := sort.Search(len(ranges), func(i int) bool {
+		return ranges[i].Max >= ino
+	})
+	return i < len(ranges) && ino >= ranges[i].Min && ino <= ranges[i].Max
 }
 
 func newJobID() string {
@@ -128,19 +157,32 @@ func normalizePolicy(p string) (string, error) {
 func (f *FS) onPackerFileSynced(events []pack.FileSyncEvent) {
 	f.jobsMu.Lock()
 	for _, ev := range events {
-		jid, ok := f.inoToJob[ev.Ino]
-		if !ok {
+		if jid, ok := f.inoToJob[ev.Ino]; ok {
+			j := f.jobs[jid]
+			if j == nil || j.dedupSeen[ev.Ino] {
+				continue
+			}
+			if ev.DedupedBytes > 0 {
+				j.dedupSeen[ev.Ino] = true
+				j.dedupedBytes += ev.DedupedBytes
+				if ev.FullyDeduped {
+					j.dedupedFiles++
+				}
+			}
 			continue
 		}
-		j := f.jobs[jid]
-		if j == nil || j.dedupSeen[ev.Ino] {
-			continue
-		}
-		if ev.DedupedBytes > 0 {
-			j.dedupSeen[ev.Ino] = true
-			j.dedupedBytes += ev.DedupedBytes
-			if ev.FullyDeduped {
-				j.dedupedFiles++
+		if ev.DedupedBytes > 0 && len(f.compactJobs) > 0 {
+			for _, j := range f.compactJobs {
+				if j.state != "running" {
+					continue
+				}
+				if inoInRanges(j.inoRanges, ev.Ino) {
+					j.dedupedBytes += ev.DedupedBytes
+					if ev.FullyDeduped {
+						j.dedupedFiles++
+					}
+					break
+				}
 			}
 		}
 	}
@@ -160,18 +202,12 @@ func (f *FS) isInodeUploadSkipped(ino int64) bool {
 	return skip
 }
 
-func (f *FS) registerOffloadJob(origPath, vaultPath string, rootIno int64, policy string, evictOnSync bool, tracked map[int64]int64) string {
+func (f *FS) registerOffloadJob(origPath, vaultPath string, rootIno int64, policy string, evictOnSync bool, tracked map[int64]int64, inoRanges []meta.InoRange, initialFiles int, initialBytes int64, compact bool) string {
 	id := newJobID()
-	inos := make([]int64, 0, len(tracked))
-	var totalBytes int64
-	for ino, sz := range tracked {
-		inos = append(inos, ino)
-		totalBytes += sz
-	}
 	now := time.Now()
 	state := "running"
 	var fin *time.Time
-	if len(inos) == 0 {
+	if initialFiles == 0 {
 		state = "completed"
 		t := now
 		fin = &t
@@ -186,16 +222,29 @@ func (f *FS) registerOffloadJob(origPath, vaultPath string, rootIno int64, polic
 		state:        state,
 		startedAt:    now,
 		finishedAt:   fin,
-		initialSizes: tracked,
-		initialInos:  inos,
-		initialBytes: totalBytes,
-		dedupSeen:    make(map[int64]bool),
+		compact:      compact,
+		inoRanges:    inoRanges,
+		initialFiles: initialFiles,
+		initialBytes: initialBytes,
+	}
+	if !compact {
+		inos := make([]int64, 0, len(tracked))
+		for ino := range tracked {
+			inos = append(inos, ino)
+		}
+		j.initialSizes = tracked
+		j.initialInos = inos
+		j.dedupSeen = make(map[int64]bool)
 	}
 	f.jobsMu.Lock()
 	f.jobs[id] = j
 	f.jobOrder = append(f.jobOrder, id)
-	for _, ino := range inos {
-		f.inoToJob[ino] = id
+	if compact {
+		f.compactJobs = append(f.compactJobs, j)
+	} else {
+		for _, ino := range j.initialInos {
+			f.inoToJob[ino] = id
+		}
 	}
 	f.jobsMu.Unlock()
 	return id
@@ -213,36 +262,58 @@ func (f *FS) buildJobStatus(j *uploadJob) JobStatus {
 		State:        j.state,
 		StartedAt:    j.startedAt,
 		FinishedAt:   j.finishedAt,
-		InitialFiles: len(j.initialInos),
+		InitialFiles: j.initialFiles,
 		InitialBytes: j.initialBytes,
 		DedupedFiles: j.dedupedFiles,
 		DedupedBytes: j.dedupedBytes,
 	}
+	compact := j.compact
 	inos := j.initialInos
 	sizes := j.initialSizes
+	ranges := j.inoRanges
 	f.jobsMu.Unlock()
 
-	liveMap, err := f.meta.GetInodeStates(inos)
-	if err == nil {
-		for _, ino := range inos {
-			initSz := sizes[ino]
-			n, exists := liveMap[ino]
-			if !exists {
-				// Deleted/unlinked mid-upload -> automatically skipped so progress never stalls at 99%!
-				st.SkippedFiles++
-				st.SkippedBytes += initSz
-				continue
+	if compact {
+		if cnts, err := f.meta.CountInodeRangesStates(ranges); err == nil {
+			st.SyncedFiles = cnts.SyncedFiles
+			st.SyncedBytes = cnts.SyncedBytes
+			st.RemainingFiles = cnts.DirtyFiles
+			st.RemainingBytes = cnts.DirtyBytes
+			st.SkippedFiles = cnts.OtherFiles
+			st.SkippedBytes = cnts.OtherBytes
+			// Unlinked/deleted files are absent from inodes; count them as skipped so progress reaches 100%.
+			present := cnts.SyncedFiles + cnts.DirtyFiles + cnts.OtherFiles
+			if missing := st.InitialFiles - present; missing > 0 {
+				st.SkippedFiles += missing
 			}
-			switch n.State {
-			case meta.StateCachedClean, meta.StateCloudOnly:
-				st.SyncedFiles++
-				st.SyncedBytes += n.Size
-			case meta.StateLocalDirty:
-				st.RemainingFiles++
-				st.RemainingBytes += n.Size
-			default:
-				st.SkippedFiles++
-				st.SkippedBytes += initSz
+			presentBytes := cnts.SyncedBytes + cnts.DirtyBytes + cnts.OtherBytes
+			if missingBytes := st.InitialBytes - presentBytes; missingBytes > 0 {
+				st.SkippedBytes += missingBytes
+			}
+		}
+	} else {
+		liveMap, err := f.meta.GetInodeStates(inos)
+		if err == nil {
+			for _, ino := range inos {
+				initSz := sizes[ino]
+				n, exists := liveMap[ino]
+				if !exists {
+					// Deleted/unlinked mid-upload -> automatically skipped so progress never stalls at 99%!
+					st.SkippedFiles++
+					st.SkippedBytes += initSz
+					continue
+				}
+				switch n.State {
+				case meta.StateCachedClean, meta.StateCloudOnly:
+					st.SyncedFiles++
+					st.SyncedBytes += n.Size
+				case meta.StateLocalDirty:
+					st.RemainingFiles++
+					st.RemainingBytes += n.Size
+				default:
+					st.SkippedFiles++
+					st.SkippedBytes += initSz
+				}
 			}
 		}
 	}
@@ -472,7 +543,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 
 	if opt.DryRun {
 		ignoredDirs := make(map[string]bool)
-		err = filepath.WalkDir(absSrc, func(p string, d os.DirEntry, werr error) error {
+		err = fswalk.WalkDirChunked(absSrc, fswalk.DefaultChunkSize, func(p string, d os.DirEntry, werr error) error {
 			if werr != nil || p == absSrc {
 				return werr
 			}
@@ -512,6 +583,7 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		if err != nil {
 			return nil, fmt.Errorf("dry-run scan %s: %w", absSrc, err)
 		}
+		sort.Strings(res.DroppedDirs)
 		return res, nil
 	}
 
@@ -544,10 +616,39 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 	ignoredDirs := make(map[string]bool)
 	dirInos := map[string]int64{".": rootDir.Ino}
 	trackedInos := make(map[int64]int64)
+	var inoRanges []meta.InoRange
+	compactJob := false
+	var pendingBatch []meta.OffloadNodeSpec
 	var postDropPaths []string
 	var postCleanSymlinks []string
 
-	err = filepath.WalkDir(stagedRoot, func(p string, d os.DirEntry, werr error) error {
+	flushBatch := func() error {
+		if len(pendingBatch) == 0 {
+			return nil
+		}
+		created, berr := f.meta.BatchCreateOffloadNodes(pendingBatch)
+		pendingBatch = pendingBatch[:0]
+		if berr != nil {
+			return berr
+		}
+		for _, cn := range created {
+			if cn.State != meta.StateLocalDirty {
+				continue
+			}
+			inoRanges = appendInoRange(inoRanges, cn.Ino)
+			if !compactJob {
+				if res.Files > compactJobThreshold {
+					compactJob = true
+					trackedInos = nil
+				} else {
+					trackedInos[cn.Ino] = cn.Size
+				}
+			}
+		}
+		return nil
+	}
+
+	err = fswalk.WalkDirChunked(stagedRoot, fswalk.DefaultChunkSize, func(p string, d os.DirEntry, werr error) error {
 		if werr != nil || p == stagedRoot {
 			return werr
 		}
@@ -592,10 +693,19 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 			if err != nil {
 				return err
 			}
-			if _, err := f.meta.Symlink(parentIno, name, target); err != nil {
-				return err
-			}
+			pendingBatch = append(pendingBatch, meta.OffloadNodeSpec{
+				ParentIno: parentIno,
+				Name:      name,
+				Kind:      meta.KindSymlink,
+				Mode:      0o777,
+				State:     meta.StateCachedClean,
+				Size:      int64(len(target)),
+				Target:    target,
+			})
 			postCleanSymlinks = append(postCleanSymlinks, p)
+			if len(pendingBatch) >= offloadBatchSize {
+				return flushBatch()
+			}
 			return nil
 		}
 		if d.IsDir() {
@@ -617,26 +727,38 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 				state = meta.StateLocalOnly
 				evictFlag = false
 			}
-			n, err := f.meta.CreateNodeEx(parentIno, name, meta.KindFile, uint32(info.Mode().Perm()),
-				state, info.Size(), info.ModTime().UnixNano(), "", stgRel, evictFlag)
-			if err != nil {
-				return err
-			}
+			pendingBatch = append(pendingBatch, meta.OffloadNodeSpec{
+				ParentIno:   parentIno,
+				Name:        name,
+				Kind:        meta.KindFile,
+				Mode:        uint32(info.Mode().Perm()),
+				State:       state,
+				Size:        info.Size(),
+				MtimeNS:     info.ModTime().UnixNano(),
+				LocalPath:   stgRel,
+				EvictOnSync: evictFlag,
+			})
 			if state == meta.StateLocalDirty {
 				res.Files++
 				res.Bytes += info.Size()
-				trackedInos[n.Ino] = info.Size()
 			} else {
 				res.LocalOnlyFiles++
 				res.LocalOnlyBytes += info.Size()
 			}
+			if len(pendingBatch) >= offloadBatchSize {
+				return flushBatch()
+			}
 		}
 		return nil
 	})
+	if err == nil {
+		err = flushBatch()
+	}
 	if err != nil {
 		rollback()
 		return nil, fmt.Errorf("index offloaded dir: %w", err)
 	}
+	sort.Strings(res.DroppedDirs)
 
 	mpBase := opt.MountPoint
 	if len(mpBase) == 2 && mpBase[1] == ':' {
@@ -661,14 +783,14 @@ func (f *FS) OffloadLocalDirWithOptions(opt OffloadOptions) (*OffloadResult, err
 		}
 		f.cache.PruneStagingParents(filepath.Dir(p))
 	}
-	if len(trackedInos) == 0 && res.LocalOnlyFiles == 0 {
+	if res.Files == 0 && res.LocalOnlyFiles == 0 {
 		removeAllForce(stagedRoot)
 	}
 
 	f.syncEnsureDirChain(vaultRelPath)
 	f.syncEnsureSubtreeStructure(rootDir.Ino)
 	_ = f.meta.AddOffloadEx(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload)
-	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos)
+	res.JobID = f.registerOffloadJob(absSrc, vaultRelPath, rootDir.Ino, policy, opt.EvictAfterUpload, trackedInos, inoRanges, res.Files, res.Bytes, compactJob)
 	f.packer.Notify()
 	return res, nil
 }

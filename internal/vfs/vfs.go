@@ -172,16 +172,24 @@ type dirLocalityState struct {
 
 const (
 	maxTrackedPrefetchBlobs = 32768
+	maxExtCacheEntries      = 32768
+	maxPackBlobsTotal       = 32768
+	maxSeqTrackEntries      = 4096
+	maxPackHitEntries       = 4096
+	maxDirLocalityEntries   = 8192
 	dirLocalityReprobeHits  = 64
 	dirLocalityReprobeAge   = 5 * time.Minute
 	dirLocalityStreakExit   = 6
 )
+
+var recoverStreamThreshold int64 = 16 * 1024 * 1024
 
 type Config struct {
 	PrefetchWorkers         int           // async sequential lookahead concurrency (default 4 packs = ~128 MiB in flight)
 	LookaheadPacks          int           // number of upcoming 32 MiB packs to prefetch sequentially (default 4)
 	PackHitWindow           time.Duration // window for 2nd cold read in a pack to trigger whole-pack fetch (default 30s)
 	AutoSnapshot            bool          // automatically upload encrypted metadata snapshot after upload batches settle
+	AutoSnapshotMinInterval time.Duration // minimum cooldown between automatic metadata snapshots (default 15m)
 	AutoGCInterval          time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
 	AutoGCGrace             time.Duration // minimum pack age before automatic GC touches it (default 24h)
 	AutoRepack              bool          // Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)
@@ -208,6 +216,7 @@ func DefaultConfig() Config {
 		LookaheadPacks:          4,
 		PackHitWindow:           30 * time.Second,
 		AutoSnapshot:            false, // enabled explicitly in hollow mount daemon
+		AutoSnapshotMinInterval: 15 * time.Minute,
 		AutoGCInterval:          0,
 		AutoGCGrace:             24 * time.Hour,
 		AutoRepack:              false,
@@ -257,9 +266,10 @@ type FS struct {
 	dirCacheMu sync.RWMutex
 	dirCache   map[string]int64
 
-	// Pack metadata cache: packID -> blobCount (avoids extra queries on hot cold-read path).
-	packInfoMu sync.RWMutex
-	packBlobs  map[string][]meta.Blob
+	// Pack metadata cache: packID -> blobs (bounded by total cached meta.Blob structs).
+	packInfoMu     sync.RWMutex
+	packBlobs      map[string][]meta.Blob
+	packBlobsCount int
 
 	// Adaptive cold-read trackers.
 	hitMu           sync.Mutex
@@ -294,6 +304,7 @@ type FS struct {
 	jobs         map[string]*uploadJob
 	jobOrder     []string
 	inoToJob     map[int64]string
+	compactJobs  []*uploadJob
 	canceledInos map[int64]bool
 
 	// Deferred staging removals for Windows sharing-violation retries (empty on Unix).
@@ -308,6 +319,7 @@ type FS struct {
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
 	lastCommitAt     time.Time
+	lastAutoSnapAt   time.Time
 	maintStop        chan struct{}
 	maintWG          sync.WaitGroup
 
@@ -654,9 +666,57 @@ func (f *FS) getCleanExtents(ino int64, size int64) ([]meta.ExtentWithBlob, int6
 	}
 	parentIno, _, _ := f.meta.LookupParentOf(ino)
 	f.extMu.Lock()
+	if _, exists := f.extCache[ino]; !exists && len(f.extCache) >= maxExtCacheEntries {
+		evict := maxExtCacheEntries / 4
+		for k := range f.extCache {
+			delete(f.extCache, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
 	f.extCache[ino] = extCacheEntry{parentIno: parentIno, size: size, exts: exts}
 	f.extMu.Unlock()
 	return exts, parentIno, nil
+}
+
+func (f *FS) putPackBlobsLocked(packID string, blobs []meta.Blob) {
+	if len(blobs) == 0 || len(blobs) > maxPackBlobsTotal {
+		return
+	}
+	if old, exists := f.packBlobs[packID]; exists {
+		f.packBlobsCount -= len(old)
+		delete(f.packBlobs, packID)
+	}
+	if f.packBlobsCount+len(blobs) > maxPackBlobsTotal {
+		target := maxPackBlobsTotal - maxPackBlobsTotal/4
+		if maxPackBlobsTotal-len(blobs) < target {
+			target = maxPackBlobsTotal - len(blobs)
+		}
+		for k, v := range f.packBlobs {
+			delete(f.packBlobs, k)
+			f.packBlobsCount -= len(v)
+			if f.packBlobsCount <= target {
+				break
+			}
+		}
+		if f.packBlobsCount < 0 {
+			f.packBlobsCount = 0
+		}
+	}
+	f.packBlobs[packID] = blobs
+	f.packBlobsCount += len(blobs)
+}
+
+func (f *FS) delPackBlobsLocked(packID string) {
+	if old, exists := f.packBlobs[packID]; exists {
+		f.packBlobsCount -= len(old)
+		if f.packBlobsCount < 0 {
+			f.packBlobsCount = 0
+		}
+		delete(f.packBlobs, packID)
+	}
 }
 
 func (f *FS) getPackBlobs(packID string) ([]meta.Blob, error) {
@@ -676,7 +736,7 @@ func (f *FS) getPackBlobs(packID string) ([]meta.Blob, error) {
 	}
 	if len(blobs) > 0 {
 		f.packInfoMu.Lock()
-		f.packBlobs[packID] = blobs
+		f.putPackBlobsLocked(packID, blobs)
 		f.packInfoMu.Unlock()
 	}
 	return blobs, nil
@@ -1286,7 +1346,7 @@ func (f *FS) readExtents(ctx context.Context, ino int64, parentIno int64, snapVi
 			// Live GC might have repacked & moved ex.Blob to a new pack while this read (or open ReadHandle) was active!
 			f.invalidateExtents([]int64{ino})
 			f.packInfoMu.Lock()
-			delete(f.packBlobs, ex.Blob.PackID)
+			f.delPackBlobsLocked(ex.Blob.PackID)
 			f.packInfoMu.Unlock()
 			if freshExts, gerr := f.meta.GetExtents(ino); gerr == nil && len(freshExts) > 0 {
 				fIdx := sort.Search(len(freshExts), func(i int) bool {
@@ -1336,6 +1396,23 @@ func (f *FS) recordSeqAccess(ino, off, length int64) (isSequential bool, frameAh
 
 	st, ok := f.seqTrack[ino]
 	if !ok || now.Sub(st.updatedAt) > 30*time.Second {
+		if !ok && len(f.seqTrack) >= maxSeqTrackEntries {
+			for k, v := range f.seqTrack {
+				if now.Sub(v.updatedAt) > 30*time.Second {
+					delete(f.seqTrack, k)
+				}
+			}
+			if len(f.seqTrack) >= maxSeqTrackEntries {
+				evict := maxSeqTrackEntries / 4
+				for k := range f.seqTrack {
+					delete(f.seqTrack, k)
+					evict--
+					if evict <= 0 {
+						break
+					}
+				}
+			}
+		}
 		st = &seqState{updatedAt: now}
 		f.seqTrack[ino] = st
 	}
@@ -1659,6 +1736,9 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob, target meta.
 	defer f.hitMu.Unlock()
 	rec, ok := f.packHits[packID]
 	if !ok || now.Sub(rec.lastHit) > f.cfg.PackHitWindow {
+		if !ok {
+			f.prunePackHitsLocked(now)
+		}
 		f.packHits[packID] = &packHitRecord{lastHit: now, hits: 1}
 		return false
 	}
@@ -1707,16 +1787,52 @@ func (f *FS) shouldFetchWholePack(packID string, blobs []meta.Blob, target meta.
 	return rec.hits >= 2
 }
 
+func (f *FS) prunePackHitsLocked(now time.Time) {
+	if len(f.packHits) < maxPackHitEntries {
+		return
+	}
+	for k, v := range f.packHits {
+		if now.Sub(v.lastHit) > f.cfg.PackHitWindow {
+			delete(f.packHits, k)
+		}
+	}
+	if len(f.packHits) >= maxPackHitEntries {
+		evict := maxPackHitEntries / 4
+		for k := range f.packHits {
+			delete(f.packHits, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
+}
+
+func (f *FS) ensureDirLocalityLocked(parentIno int64) *dirLocalityState {
+	if st, ok := f.dirLocality[parentIno]; ok {
+		return st
+	}
+	if len(f.dirLocality) >= maxDirLocalityEntries {
+		evict := maxDirLocalityEntries / 4
+		for k := range f.dirLocality {
+			delete(f.dirLocality, k)
+			evict--
+			if evict <= 0 {
+				break
+			}
+		}
+	}
+	st := &dirLocalityState{}
+	f.dirLocality[parentIno] = st
+	return st
+}
+
 func (f *FS) recordDirColdMiss(parentIno int64, packID string) {
 	if parentIno <= 0 {
 		return
 	}
 	f.dirLocMu.Lock()
-	st, ok := f.dirLocality[parentIno]
-	if !ok {
-		st = &dirLocalityState{}
-		f.dirLocality[parentIno] = st
-	}
+	st := f.ensureDirLocalityLocked(parentIno)
 	st.coldMissesSincePrefetch++
 	if st.lastMissPackID == packID {
 		st.samePackStreak++
@@ -1750,11 +1866,7 @@ func (f *FS) recordDirPackPrefetched(parentIno int64, fetched map[string][]byte,
 	}
 	f.dirLocMu.Lock()
 	defer f.dirLocMu.Unlock()
-	st, ok := f.dirLocality[parentIno]
-	if !ok {
-		st = &dirLocalityState{}
-		f.dirLocality[parentIno] = st
-	}
+	st := f.ensureDirLocalityLocked(parentIno)
 	if len(f.prefetchedByDir)+len(fetched) > maxTrackedPrefetchBlobs {
 		clear(f.prefetchedByDir)
 	}
@@ -2214,13 +2326,15 @@ func (f *FS) fetchPackPrefetch(ctx context.Context, parentIno int64, packID, rem
 		wg.Wait()
 
 		evBytes := f.cache.EvictedBytes()
+		now := time.Now()
 		f.hitMu.Lock()
 		rec, ok := f.packHits[packID]
 		if !ok {
+			f.prunePackHitsLocked(now)
 			rec = &packHitRecord{hits: 2}
 			f.packHits[packID] = rec
 		}
-		rec.lastHit = time.Now()
+		rec.lastHit = now
 		if rec.hits < 2 {
 			rec.hits = 2
 		}
@@ -2315,13 +2429,15 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 
 		if kind != cache.KindSeqStream {
 			evBytes := f.cache.EvictedBytes()
+			now := time.Now()
 			f.hitMu.Lock()
 			if rec, ok := f.packHits[packID]; ok {
 				rec.fetched = true
 				rec.fetchedEvictBytes = evBytes
 			} else {
+				f.prunePackHitsLocked(now)
 				f.packHits[packID] = &packHitRecord{
-					lastHit:           time.Now(),
+					lastHit:           now,
 					hits:              2,
 					fetched:           true,
 					fetchedEvictBytes: evBytes,
@@ -2733,8 +2849,8 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 	return len(nodes), nil
 }
 
-// SnapshotMeta takes an atomic online SQLite backup (VACUUM INTO), Zstd-compresses + AEAD-encrypts it,
-// and uploads it to the cloud backend's meta/ folder for disaster recovery.
+// SnapshotMeta takes an atomic online SQLite backup (VACUUM INTO), streams Zstd + HLWS2 framed
+// AEAD encryption directly to a temp file in O(1) RAM, and streams the upload to the backend.
 func (f *FS) SnapshotMeta(ctx context.Context) (name string, remoteID string, rawBytes int64, encBytes int64, err error) {
 	tmpFile, err := os.CreateTemp(f.cache.StagingDir(), ".tmp_snap_*.db")
 	if err != nil {
@@ -2747,20 +2863,87 @@ func (f *FS) SnapshotMeta(ctx context.Context) (name string, remoteID string, ra
 	if err := f.meta.BackupTo(tmpPath); err != nil {
 		return "", "", 0, 0, fmt.Errorf("sqlite backup: %w", err)
 	}
-	raw, err := os.ReadFile(tmpPath)
+	rawFile, err := os.Open(tmpPath)
 	if err != nil {
 		return "", "", 0, 0, err
 	}
-	enc, err := crypto.EncryptSnapshot(f.masterKey, raw)
+	if fi, serr := rawFile.Stat(); serr == nil {
+		rawBytes = fi.Size()
+	}
+
+	encFile, err := os.CreateTemp(f.cache.StagingDir(), ".tmp_snap_*.enc")
 	if err != nil {
+		_ = rawFile.Close()
 		return "", "", 0, 0, err
 	}
+	encPath := encFile.Name()
+	defer func() {
+		_ = encFile.Close()
+		_ = os.Remove(encPath)
+	}()
+
+	encErr := crypto.EncryptSnapshotStream(f.masterKey, rawFile, encFile)
+	_ = rawFile.Close()
+	// Free the uncompressed SQLite backup immediately before starting network upload.
+	_ = os.Remove(tmpPath)
+	if encErr != nil {
+		return "", "", 0, 0, encErr
+	}
+	if fi, serr := encFile.Stat(); serr != nil {
+		return "", "", 0, 0, serr
+	} else {
+		encBytes = fi.Size()
+	}
+	if _, err := encFile.Seek(0, io.SeekStart); err != nil {
+		return "", "", 0, 0, err
+	}
+
 	name = fmt.Sprintf("snap_%s.db.enc", time.Now().UTC().Format("20060102T150405.000Z"))
-	rid, err := f.backend.PutSnapshot(ctx, name, bytes.NewReader(enc), int64(len(enc)))
+	rid, err := f.backend.PutSnapshot(ctx, name, encFile, encBytes)
 	if err != nil {
 		return "", "", 0, 0, err
 	}
-	return name, rid, int64(len(raw)), int64(len(enc)), nil
+	f.snapDirtyMu.Lock()
+	f.lastAutoSnapAt = time.Now()
+	f.snapDirtyMu.Unlock()
+	return name, rid, rawBytes, encBytes, nil
+}
+
+type rangeChunkReader struct {
+	ctx      context.Context
+	backend  store.Backend
+	remoteID string
+	total    int64
+	chunkSz  int64
+	offset   int64
+	buf      []byte
+}
+
+func (r *rangeChunkReader) Read(p []byte) (int, error) {
+	if len(r.buf) > 0 {
+		n := copy(p, r.buf)
+		r.buf = r.buf[n:]
+		return n, nil
+	}
+	if r.offset >= r.total {
+		return 0, io.EOF
+	}
+	want := r.chunkSz
+	if rem := r.total - r.offset; want > rem {
+		want = rem
+	}
+	chunk, err := r.backend.GetRange(r.ctx, r.remoteID, r.offset, want)
+	if err != nil {
+		return 0, err
+	}
+	if len(chunk) == 0 {
+		return 0, io.ErrUnexpectedEOF
+	}
+	r.offset += int64(len(chunk))
+	r.buf = chunk
+	n := copy(p, r.buf)
+	r.buf = r.buf[n:]
+	return n, nil
 }
 
 // RecoverMetaDB downloads and decrypts the newest (or named) cloud metadata snapshot into destDBPath,
@@ -2790,20 +2973,42 @@ func RecoverMetaDB(ctx context.Context, masterKey [32]byte, backend store.Backen
 		return chosen, 0, fmt.Errorf("snapshot %q not found on backend", snapshotName)
 	}
 
-	enc, err := backend.GetRange(ctx, chosen.RemoteID, 0, -1)
-	if err != nil {
-		return chosen, 0, fmt.Errorf("download snapshot %s: %w", chosen.Name, err)
+	var src io.Reader
+	thresh := recoverStreamThreshold
+	if thresh <= 0 {
+		thresh = 16 * 1024 * 1024
 	}
-	raw, err := crypto.DecryptSnapshot(masterKey, enc)
-	if err != nil {
-		return chosen, 0, err
+	if chosen.Size > thresh {
+		src = &rangeChunkReader{
+			ctx:      ctx,
+			backend:  backend,
+			remoteID: chosen.RemoteID,
+			total:    chosen.Size,
+			chunkSz:  thresh,
+		}
+	} else {
+		enc, err := backend.GetRange(ctx, chosen.RemoteID, 0, -1)
+		if err != nil {
+			return chosen, 0, fmt.Errorf("download snapshot %s: %w", chosen.Name, err)
+		}
+		src = bytes.NewReader(enc)
 	}
+
 	if err := os.MkdirAll(filepath.Dir(destDBPath), 0o700); err != nil {
 		return chosen, 0, err
 	}
 	tmp := destDBPath + ".recover.tmp"
-	if err := os.WriteFile(tmp, raw, 0o600); err != nil {
+	outFile, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
+	if err != nil {
 		return chosen, 0, err
+	}
+	decErr := crypto.DecryptSnapshotStream(masterKey, src, outFile)
+	if cerr := outFile.Close(); decErr == nil {
+		decErr = cerr
+	}
+	if decErr != nil {
+		_ = os.Remove(tmp)
+		return chosen, 0, decErr
 	}
 	st, err := meta.Open(tmp)
 	if err != nil {

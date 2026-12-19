@@ -97,7 +97,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		opt.TargetPackSize = 32 * 1024 * 1024
 	}
 
-	infos, err := f.meta.AnalyzeGC()
+	summaries, err := f.meta.AnalyzeGCSummary()
 	if err != nil {
 		return nil, fmt.Errorf("analyze gc: %w", err)
 	}
@@ -116,28 +116,47 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		}
 		backupPinnedBlobs = pinned
 	}
-	packHasBackupPin := func(info meta.PackGCInfo) bool {
+
+	// Lazily load per-pack blob lists ONLY for packs needing backup-pin checks or actual GC work
+	// so healthy vaults with 1M+ blobs use O(packs) RAM (~250 KiB) instead of loading all blobs.
+	loadedInfo := make(map[string]meta.PackGCInfo)
+	loadPackInfo := func(packID string) (meta.PackGCInfo, error) {
+		if info, ok := loadedInfo[packID]; ok {
+			return info, nil
+		}
+		info, gerr := f.meta.GetPackGCInfo(packID)
+		if gerr != nil {
+			return info, gerr
+		}
+		loadedInfo[packID] = info
+		return info, nil
+	}
+	packHasBackupPin := func(packID string) (bool, error) {
 		if len(backupPinnedBlobs) == 0 {
-			return false
+			return false, nil
+		}
+		info, gerr := loadPackInfo(packID)
+		if gerr != nil {
+			return false, gerr
 		}
 		for _, b := range info.LiveBlobs {
 			if backupPinnedBlobs[b.Hash] {
-				return true
+				return true, nil
 			}
 		}
 		for _, b := range info.DeadBlobs {
 			if backupPinnedBlobs[b.Hash] {
-				return true
+				return true, nil
 			}
 		}
-		return false
+		return false, nil
 	}
 	packHardAllowed := make(map[string]bool)
 
 	rep := &GCReport{DryRun: opt.DryRun}
-	var deadPacks []meta.PackGCInfo
-	var sparsePacks []meta.PackGCInfo
-	var tinyCandidates []meta.PackGCInfo
+	var deadSums []meta.PackGCSummary
+	var sparseSums []meta.PackGCSummary
+	var tinyCandidates []meta.PackGCSummary
 	var tinyLiveBytes int64
 
 	tinyCutoff := opt.MinPackSize
@@ -145,54 +164,70 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		tinyCutoff = opt.TargetPackSize / 2
 	}
 
-	for _, info := range infos {
-		if opt.FilterPackIDs != nil && !opt.FilterPackIDs[info.Pack.PackID] {
+	for _, sum := range summaries {
+		if opt.FilterPackIDs != nil && !opt.FilterPackIDs[sum.Pack.PackID] {
 			continue
 		}
-		if opt.GracePeriod > 0 && info.Pack.CreatedNS > graceCutoff {
+		if opt.GracePeriod > 0 && sum.Pack.CreatedNS > graceCutoff {
 			rep.SkippedGrace++
 			continue
 		}
-		if len(info.LiveBlobs) == 0 {
-			if packHasBackupPin(info) {
+		if sum.LiveBlobCount == 0 {
+			pinned, perr := packHasBackupPin(sum.Pack.PackID)
+			if perr != nil {
+				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+			}
+			if pinned {
 				rep.SkippedGrace++
 				continue
 			}
 			if f.syncEng != nil {
-				canTomb, canHard, _ := f.syncEng.GCPackSafety(info.Pack.PackID, backupPinnedBlobs)
+				canTomb, canHard, _ := f.syncEng.GCPackSafety(sum.Pack.PackID, backupPinnedBlobs)
 				if !canTomb && !canHard {
 					rep.SkippedGrace++
 					continue
 				}
-				packHardAllowed[info.Pack.PackID] = canHard
+				packHardAllowed[sum.Pack.PackID] = canHard
 			}
-			deadPacks = append(deadPacks, info)
+			deadSums = append(deadSums, sum)
 			rep.DeadPacks++
-			rep.ReclaimableBytes += info.Pack.Size
-			rep.DeletedBlobs += len(info.DeadBlobs)
-		} else if packHasBackupPin(info) {
-			// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
-			// VFS Gear-2 must not relocate/delete packs pinned by backup snapshots
-			// (use dirsync/backup GC repack to rewrite backup manifests atomically).
-			rep.SkippedGrace++
-			continue
-		} else if info.LiveRatio < opt.MinLiveRatio {
-			sparsePacks = append(sparsePacks, info)
+			rep.ReclaimableBytes += sum.Pack.Size
+			rep.DeletedBlobs += sum.DeadBlobCount
+		} else if sum.LiveRatio < opt.MinLiveRatio {
+			pinned, perr := packHasBackupPin(sum.Pack.PackID)
+			if perr != nil {
+				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+			}
+			if pinned {
+				// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
+				// VFS Gear-2 must not relocate/delete packs pinned by backup snapshots.
+				rep.SkippedGrace++
+				continue
+			}
+			sparseSums = append(sparseSums, sum)
 			rep.SparsePacks++
 			if opt.AllowRepack && !opt.TinyOnlyRepack {
-				rep.ReclaimableBytes += info.DeadBytes
-				if len(info.LiveBlobs) >= 4 {
-					rep.DownloadBytes += info.Pack.Size
+				rep.ReclaimableBytes += sum.DeadBytes
+				if sum.LiveBlobCount >= 4 {
+					rep.DownloadBytes += sum.Pack.Size
 				} else {
-					rep.DownloadBytes += info.LiveBytes
+					rep.DownloadBytes += sum.LiveBytes
 				}
-				rep.UploadBytes += info.LiveBytes
-				rep.MovedBlobs += len(info.LiveBlobs)
-				rep.DeletedBlobs += len(info.DeadBlobs)
+				rep.UploadBytes += sum.LiveBytes
+				rep.MovedBlobs += sum.LiveBlobCount
+				rep.DeletedBlobs += sum.DeadBlobCount
 			}
-		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && info.Pack.Size < tinyCutoff {
-			tinyCandidates = append(tinyCandidates, info)
-			tinyLiveBytes += info.LiveBytes
+		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && sum.Pack.Size < tinyCutoff {
+			pinned, perr := packHasBackupPin(sum.Pack.PackID)
+			if perr != nil {
+				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+			}
+			if pinned {
+				rep.SkippedGrace++
+				continue
+			}
+			tinyCandidates = append(tinyCandidates, sum)
+			tinyLiveBytes += sum.LiveBytes
 		} else {
 			rep.HealthyPacks++
 		}
@@ -204,23 +239,23 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	if minTiny < 2 {
 		minTiny = 2
 	}
-	var tinyPacks []meta.PackGCInfo
+	var tinySums []meta.PackGCSummary
 	estMergedTiny := (tinyLiveBytes + opt.TargetPackSize - 1) / opt.TargetPackSize
 	if (len(tinyCandidates) >= minTiny && estMergedTiny < int64(len(tinyCandidates))) ||
-		(!opt.TinyOnlyRepack && len(tinyCandidates) >= 1 && len(sparsePacks) >= 1) {
-		tinyPacks = tinyCandidates
-		rep.TinyPacks = len(tinyPacks)
+		(!opt.TinyOnlyRepack && len(tinyCandidates) >= 1 && len(sparseSums) >= 1) {
+		tinySums = tinyCandidates
+		rep.TinyPacks = len(tinySums)
 		if opt.AllowRepack {
-			for _, tp := range tinyPacks {
+			for _, tp := range tinySums {
 				rep.ReclaimableBytes += tp.DeadBytes
-				if len(tp.LiveBlobs) >= 4 {
+				if tp.LiveBlobCount >= 4 {
 					rep.DownloadBytes += tp.Pack.Size
 				} else {
 					rep.DownloadBytes += tp.LiveBytes
 				}
 				rep.UploadBytes += tp.LiveBytes
-				rep.MovedBlobs += len(tp.LiveBlobs)
-				rep.DeletedBlobs += len(tp.DeadBlobs)
+				rep.MovedBlobs += tp.LiveBlobCount
+				rep.DeletedBlobs += tp.DeadBlobCount
 			}
 		}
 	} else {
@@ -232,9 +267,9 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		size     int64
 	}
 	if opt.ScanCloudOrphans && f.packer.ActiveUploads() == 0 {
-		knownRemote := make(map[string]bool, len(infos))
-		for _, info := range infos {
-			knownRemote[info.Pack.RemoteID] = true
+		knownRemote := make(map[string]bool, len(summaries))
+		for _, sum := range summaries {
+			knownRemote[sum.Pack.RemoteID] = true
 		}
 		if remotePacks, lerr := f.backend.ListPacks(ctx); lerr == nil {
 			for _, rp := range remotePacks {
@@ -260,14 +295,44 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		return rep, nil
 	}
 	if !opt.AllowRepack {
-		sparsePacks = nil
-		tinyPacks = nil
+		sparseSums = nil
+		tinySums = nil
 	} else if opt.TinyOnlyRepack {
-		sparsePacks = nil
+		sparseSums = nil
 	}
-	repackPacks := make([]meta.PackGCInfo, 0, len(sparsePacks)+len(tinyPacks))
-	repackPacks = append(repackPacks, sparsePacks...)
-	repackPacks = append(repackPacks, tinyPacks...)
+	repackSums := make([]meta.PackGCSummary, 0, len(sparseSums)+len(tinySums))
+	repackSums = append(repackSums, sparseSums...)
+	repackSums = append(repackSums, tinySums...)
+	if len(deadSums) == 0 && len(repackSums) == 0 && len(cloudOrphans) == 0 {
+		return rep, nil
+	}
+
+	deadPacks := make([]meta.PackGCInfo, 0, len(deadSums))
+	for _, ds := range deadSums {
+		info, gerr := loadPackInfo(ds.Pack.PackID)
+		if gerr != nil {
+			if errors.Is(gerr, meta.ErrNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("gc load dead pack %s: %w", ds.Pack.PackID, gerr)
+		}
+		if len(info.LiveBlobs) > 0 {
+			// A concurrent dedup revived a blob in this pack; skip deleting it.
+			continue
+		}
+		deadPacks = append(deadPacks, info)
+	}
+	repackPacks := make([]meta.PackGCInfo, 0, len(repackSums))
+	for _, rs := range repackSums {
+		info, gerr := loadPackInfo(rs.Pack.PackID)
+		if gerr != nil {
+			if errors.Is(gerr, meta.ErrNotFound) {
+				continue
+			}
+			return nil, fmt.Errorf("gc load repack pack %s: %w", rs.Pack.PackID, gerr)
+		}
+		repackPacks = append(repackPacks, info)
+	}
 	if len(deadPacks) == 0 && len(repackPacks) == 0 && len(cloudOrphans) == 0 {
 		return rep, nil
 	}
@@ -709,6 +774,7 @@ func (f *FS) invalidateAllCaches() {
 	f.extMu.Unlock()
 	f.packInfoMu.Lock()
 	f.packBlobs = make(map[string][]meta.Blob)
+	f.packBlobsCount = 0
 	f.packInfoMu.Unlock()
 	f.hitMu.Lock()
 	f.packHits = make(map[string]*packHitRecord)
@@ -964,10 +1030,13 @@ func (f *FS) startMaintenance(ctx context.Context) {
 			case <-f.maintStop:
 				return
 			case <-ticker.C:
-				// 1. Auto-snapshot: if new packs were committed >=30s ago and uploads are idle.
+				// 1. Auto-snapshot: if new packs were committed >=30s ago, uploads are idle,
+				//    and AutoSnapshotMinInterval cooldown has elapsed.
 				if f.cfg.AutoSnapshot && f.packer.ActiveUploads() == 0 {
 					f.snapDirtyMu.Lock()
-					need := f.metaDirtyForSnap && time.Since(f.lastCommitAt) >= 30*time.Second
+					minInt := f.cfg.AutoSnapshotMinInterval
+					cooldownOK := minInt <= 0 || f.lastAutoSnapAt.IsZero() || time.Since(f.lastAutoSnapAt) >= minInt
+					need := f.metaDirtyForSnap && time.Since(f.lastCommitAt) >= 30*time.Second && cooldownOK
 					if need {
 						f.metaDirtyForSnap = false
 					}

@@ -3,13 +3,16 @@ package meta
 import (
 	"crypto/rand"
 	"database/sql"
+	"encoding/binary"
 	"encoding/hex"
 	"errors"
 	"fmt"
 	"os"
 	"path"
 	"path/filepath"
+	"sort"
 	"strings"
+	"sync/atomic"
 	"time"
 
 	_ "modernc.org/sqlite"
@@ -17,9 +20,22 @@ import (
 
 const RootObjID = "00000000000000000000000000000001"
 
+var objIDSeq atomic.Uint32
+
+// newObjID generates a time-ordered 128-bit hex object ID (48-bit Unix ms + 16-bit sequence +
+// 64-bit CSPRNG). Right-edge monotonic insertion eliminates random B-tree page thrashing in
+// idx_inodes_obj at 1M+ rows while remaining globally unique across devices.
 func newObjID() string {
 	var b [16]byte
-	_, _ = rand.Read(b[:])
+	ms := uint64(time.Now().UnixMilli())
+	b[0] = byte(ms >> 40)
+	b[1] = byte(ms >> 32)
+	b[2] = byte(ms >> 24)
+	b[3] = byte(ms >> 16)
+	b[4] = byte(ms >> 8)
+	b[5] = byte(ms)
+	binary.BigEndian.PutUint16(b[6:8], uint16(objIDSeq.Add(1)))
+	_, _ = rand.Read(b[8:16])
 	return hex.EncodeToString(b[:])
 }
 
@@ -80,6 +96,54 @@ type PackGCInfo struct {
 	LiveBytes int64
 	DeadBytes int64
 	LiveRatio float64
+}
+
+// PackGCSummary holds per-pack live/dead aggregates computed directly in SQLite
+// in O(packs) RAM without materializing every blob row into Go heap.
+type PackGCSummary struct {
+	Pack          Pack
+	LiveBlobCount int
+	DeadBlobCount int
+	LiveBytes     int64
+	DeadBytes     int64
+	LiveRatio     float64
+}
+
+// OffloadNodeSpec describes a single file or symlink node to insert inside BatchCreateOffloadNodes.
+type OffloadNodeSpec struct {
+	ParentIno   int64
+	Name        string
+	Kind        InodeKind
+	Mode        uint32
+	State       InodeState
+	Size        int64
+	MtimeNS     int64
+	Target      string
+	LocalPath   string
+	EvictOnSync bool
+}
+
+// OffloadCreatedNode is returned by BatchCreateOffloadNodes for each inserted node.
+type OffloadCreatedNode struct {
+	Ino   int64
+	State InodeState
+	Size  int64
+}
+
+// InoRange represents an inclusive contiguous range [Min, Max] of inode numbers.
+type InoRange struct {
+	Min int64
+	Max int64
+}
+
+// InoRangeStateCounts aggregates file counts and bytes across a set of inode ranges by state.
+type InoRangeStateCounts struct {
+	SyncedFiles int
+	SyncedBytes int64
+	DirtyFiles  int
+	DirtyBytes  int64
+	OtherFiles  int
+	OtherBytes  int64
 }
 
 type BlobMove struct {
@@ -251,6 +315,7 @@ CREATE TABLE IF NOT EXISTS inodes (
 	conflict_kind TEXT NOT NULL DEFAULT ''
 );
 CREATE INDEX IF NOT EXISTS idx_inodes_obj ON inodes(obj_id, conflict_rev);
+CREATE INDEX IF NOT EXISTS idx_inodes_dirty_ino ON inodes(kind, ino) WHERE state = 0;
 
 CREATE TABLE IF NOT EXISTS sync_kv (
 	key   TEXT PRIMARY KEY,
@@ -583,6 +648,124 @@ func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode 
 		ClosedAtNS:  now,
 		ObjID:       objID,
 	}, nil
+}
+
+// BatchCreateOffloadNodes inserts a batch of file/symlink nodes in a single SQLite write
+// transaction using prepared statements. Dirty files are inserted contiguously first so their
+// assigned autoincrement inodes coalesce into a single exclusive [Min, Max] range per batch.
+func (s *Store) BatchCreateOffloadNodes(specs []OffloadNodeSpec) ([]OffloadCreatedNode, error) {
+	if len(specs) == 0 {
+		return nil, nil
+	}
+	now := time.Now().UnixNano()
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	// Partition dirty files first so dirty inodes within the transaction are strictly contiguous,
+	// and sort each partition by (ParentIno, Name) for sequential B-tree inserts into dents.
+	var dirtySpecs, otherSpecs []OffloadNodeSpec
+	for _, sp := range specs {
+		if sp.State == StateLocalDirty {
+			dirtySpecs = append(dirtySpecs, sp)
+		} else {
+			otherSpecs = append(otherSpecs, sp)
+		}
+	}
+	sortSpecs := func(s []OffloadNodeSpec) {
+		sort.Slice(s, func(i, j int) bool {
+			if s[i].ParentIno != s[j].ParentIno {
+				return s[i].ParentIno < s[j].ParentIno
+			}
+			return s[i].Name < s[j].Name
+		})
+	}
+	sortSpecs(dirtySpecs)
+	sortSpecs(otherSpecs)
+	ordered := make([]OffloadNodeSpec, 0, len(specs))
+	ordered = append(ordered, dirtySpecs...)
+	ordered = append(ordered, otherSpecs...)
+
+	verifiedParents := make(map[int64]bool)
+	for _, sp := range ordered {
+		if sp.Name == "" || sp.Name == "." || sp.Name == ".." || strings.ContainsRune(sp.Name, '/') {
+			return nil, fmt.Errorf("invalid name %q", sp.Name)
+		}
+		if verifiedParents[sp.ParentIno] {
+			continue
+		}
+		var pKind InodeKind
+		if err := tx.QueryRow(`SELECT kind FROM inodes WHERE ino = ?`, sp.ParentIno).Scan(&pKind); err != nil {
+			if errors.Is(err, sql.ErrNoRows) {
+				return nil, ErrNotFound
+			}
+			return nil, err
+		}
+		if pKind != KindDir {
+			return nil, ErrNotDir
+		}
+		verifiedParents[sp.ParentIno] = true
+	}
+
+	insIno, err := tx.Prepare(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, evict_on_sync, target, local_path, dirty_gen, closed_at_ns, obj_id)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`)
+	if err != nil {
+		return nil, err
+	}
+	defer insIno.Close()
+
+	insDent, err := tx.Prepare(`INSERT INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`)
+	if err != nil {
+		return nil, err
+	}
+	defer insDent.Close()
+
+	out := make([]OffloadCreatedNode, 0, len(ordered))
+	for _, sp := range ordered {
+		mtimeNS := sp.MtimeNS
+		if mtimeNS == 0 {
+			mtimeNS = now
+		}
+		dirtyGen := int64(0)
+		if sp.State == StateLocalDirty {
+			dirtyGen = 1
+		}
+		evictInt := 0
+		if sp.EvictOnSync {
+			evictInt = 1
+		}
+		objID := newObjID()
+		res, err := insIno.Exec(sp.Kind, sp.Mode, sp.Size, mtimeNS, now, sp.State, evictInt, sp.Target, sp.LocalPath, dirtyGen, now, objID)
+		if err != nil {
+			return nil, err
+		}
+		ino, err := res.LastInsertId()
+		if err != nil {
+			return nil, err
+		}
+		if _, err := insDent.Exec(sp.ParentIno, sp.Name, ino); err != nil {
+			return nil, err
+		}
+		out = append(out, OffloadCreatedNode{Ino: ino, State: sp.State, Size: sp.Size})
+	}
+
+	updParent, err := tx.Prepare(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`)
+	if err != nil {
+		return nil, err
+	}
+	defer updParent.Close()
+	for pIno := range verifiedParents {
+		if _, err := updParent.Exec(now, now, pIno); err != nil {
+			return nil, err
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 func (s *Store) CreateFile(parentIno int64, name string, mode uint32) (*Inode, error) {
@@ -936,14 +1119,20 @@ func (s *Store) ListDirtyReady(closedBeforeNS int64, limit int) ([]DirtyFile, er
 	if limit <= 0 {
 		limit = 4000
 	}
+	// Literal state = 0 allows SQLite's query planner to use partial index idx_inodes_dirty_ino;
+	// bounding candidates by ORDER BY ino LIMIT ? before joining dents/parent avoids 1M-row temp B-tree sorts.
 	rows, err := s.rdb.Query(`
 		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
-		FROM inodes i
+		FROM (
+			SELECT `+inodeCols+`
+			FROM inodes
+			WHERE kind = ? AND state = 0 AND closed_at_ns <= ?
+			ORDER BY ino
+			LIMIT ?
+		) i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
-		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ?
-		ORDER BY d.parent_ino, d.name
-		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, limit)
+		ORDER BY d.parent_ino, d.name`, KindFile, closedBeforeNS, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -958,12 +1147,16 @@ func (s *Store) ListDirtySmallReady(closedBeforeNS int64, maxSize int64, limit i
 	}
 	rows, err := s.rdb.Query(`
 		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
-		FROM inodes i
+		FROM (
+			SELECT `+inodeCols+`
+			FROM inodes
+			WHERE kind = ? AND state = 0 AND closed_at_ns <= ? AND size <= ?
+			ORDER BY ino
+			LIMIT ?
+		) i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
-		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ? AND i.size <= ?
-		ORDER BY d.parent_ino, d.name
-		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, maxSize, limit)
+		ORDER BY d.parent_ino, d.name`, KindFile, closedBeforeNS, maxSize, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -977,12 +1170,16 @@ func (s *Store) ListDirtyLargeReady(closedBeforeNS int64, minSize int64, limit i
 	}
 	rows, err := s.rdb.Query(`
 		SELECT d.parent_ino, p.mtime_ns, d.name, `+inodeColsI+`
-		FROM inodes i
+		FROM (
+			SELECT `+inodeCols+`
+			FROM inodes
+			WHERE kind = ? AND state = 0 AND closed_at_ns <= ? AND size > ?
+			ORDER BY ino
+			LIMIT ?
+		) i
 		JOIN dents d ON d.child_ino = i.ino
 		JOIN inodes p ON p.ino = d.parent_ino
-		WHERE i.kind = ? AND i.state = ? AND i.closed_at_ns <= ? AND i.size > ?
-		ORDER BY d.parent_ino, d.name
-		LIMIT ?`, KindFile, StateLocalDirty, closedBeforeNS, minSize, limit)
+		ORDER BY d.parent_ino, d.name`, KindFile, closedBeforeNS, minSize, limit)
 	if err != nil {
 		return nil, err
 	}
@@ -1228,13 +1425,82 @@ func (s *Store) GetInodeStates(inos []int64) (map[int64]Inode, error) {
 	return out, nil
 }
 
+// CountInodeRangesStates aggregates live file counts and bytes grouped by state across
+// inclusive inode ranges using direct INTEGER PRIMARY KEY range scans (O(1) RAM).
+func (s *Store) CountInodeRangesStates(ranges []InoRange) (InoRangeStateCounts, error) {
+	var out InoRangeStateCounts
+	if len(ranges) == 0 {
+		return out, nil
+	}
+	stmt, err := s.rdb.Prepare(`SELECT state, COUNT(*), COALESCE(SUM(size), 0) FROM inodes WHERE ino >= ? AND ino <= ? AND kind = ? GROUP BY state`)
+	if err != nil {
+		return out, err
+	}
+	defer stmt.Close()
+
+	for _, rg := range ranges {
+		rows, err := stmt.Query(rg.Min, rg.Max, KindFile)
+		if err != nil {
+			return out, err
+		}
+		for rows.Next() {
+			var state InodeState
+			var cnt int
+			var sumSz int64
+			if err := rows.Scan(&state, &cnt, &sumSz); err != nil {
+				rows.Close()
+				return out, err
+			}
+			switch state {
+			case StateCachedClean, StateCloudOnly:
+				out.SyncedFiles += cnt
+				out.SyncedBytes += sumSz
+			case StateLocalDirty:
+				out.DirtyFiles += cnt
+				out.DirtyBytes += sumSz
+			default:
+				out.OtherFiles += cnt
+				out.OtherBytes += sumSz
+			}
+		}
+		rerr := rows.Err()
+		rows.Close()
+		if rerr != nil {
+			return out, rerr
+		}
+	}
+	return out, nil
+}
+
 func (s *Store) Stats() (*VaultStats, error) {
 	var st VaultStats
-	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM inodes WHERE kind = ?`, KindFile).Scan(&st.TotalFiles)
-	_ = s.rdb.QueryRow(`SELECT COUNT(*) FROM inodes WHERE kind = ?`, KindDir).Scan(&st.TotalDirs)
-	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateLocalDirty).Scan(&st.DirtyFiles, &st.DirtyBytes)
-	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateCachedClean).Scan(&st.CachedFiles, &st.CachedBytes)
-	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateCloudOnly).Scan(&st.CloudFiles, &st.CloudBytes)
+	if rows, err := s.rdb.Query(`SELECT kind, state, COUNT(*), COALESCE(SUM(size), 0) FROM inodes GROUP BY kind, state`); err == nil {
+		for rows.Next() {
+			var kind InodeKind
+			var state InodeState
+			var cnt, sz int64
+			if err := rows.Scan(&kind, &state, &cnt, &sz); err == nil {
+				switch kind {
+				case KindFile:
+					st.TotalFiles += cnt
+					switch state {
+					case StateLocalDirty:
+						st.DirtyFiles += cnt
+						st.DirtyBytes += sz
+					case StateCachedClean:
+						st.CachedFiles += cnt
+						st.CachedBytes += sz
+					case StateCloudOnly:
+						st.CloudFiles += cnt
+						st.CloudBytes += sz
+					}
+				case KindDir:
+					st.TotalDirs += cnt
+				}
+			}
+		}
+		rows.Close()
+	}
 	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM packs`).Scan(&st.PackCount, &st.PackBytes)
 	_ = s.rdb.QueryRow(`SELECT COUNT(*), COALESCE(SUM(raw_len),0) FROM blobs`).Scan(&st.BlobCount, &st.BlobRawBytes)
 	return &st, nil
@@ -1292,7 +1558,8 @@ func (s *Store) ListPinnedBlobHashes() (map[string]bool, error) {
 
 // ListAllDirtyInodes returns all file inodes currently marked LOCAL_DIRTY (for startup crash recovery).
 func (s *Store) ListAllDirtyInodes() ([]Inode, error) {
-	rows, err := s.rdb.Query(`SELECT `+inodeCols+` FROM inodes WHERE kind = ? AND state = ?`, KindFile, StateLocalDirty)
+	// Literal state = 0 allows SQLite to use partial index idx_inodes_dirty_ino.
+	rows, err := s.rdb.Query(`SELECT `+inodeCols+` FROM inodes WHERE kind = ? AND state = 0`, KindFile)
 	if err != nil {
 		return nil, err
 	}
@@ -1714,6 +1981,115 @@ func (s *Store) AnalyzeGC() ([]PackGCInfo, error) {
 		}
 	}
 	return out, nil
+}
+
+// AnalyzeGCSummary computes per-pack live/dead counts and bytes directly in SQLite
+// in O(packs) RAM without loading all blob rows or live hash sets into Go memory.
+func (s *Store) AnalyzeGCSummary() ([]PackGCSummary, error) {
+	rows, err := s.rdb.Query(`
+		WITH blob_stats AS (
+			SELECT
+				b.pack_id,
+				SUM(b.is_live) AS live_cnt,
+				COUNT(*) - SUM(b.is_live) AS dead_cnt,
+				COALESCE(SUM(CASE WHEN b.is_live = 1 THEN b.enc_len ELSE 0 END), 0) AS live_bytes,
+				COALESCE(SUM(CASE WHEN b.is_live = 0 THEN b.enc_len ELSE 0 END), 0) AS dead_enc_bytes
+			FROM (
+				SELECT
+					pack_id,
+					enc_len,
+					(EXISTS (SELECT 1 FROM extents e WHERE e.blob_hash = blobs.hash)
+					 OR EXISTS (SELECT 1 FROM snap_extents se WHERE se.blob_hash = blobs.hash)) AS is_live
+				FROM blobs
+			) b
+			GROUP BY b.pack_id
+		)
+		SELECT
+			p.pack_id, p.remote_id, p.size, p.blob_count, p.created_ns,
+			COALESCE(bs.live_cnt, 0),
+			COALESCE(bs.dead_cnt, 0),
+			COALESCE(bs.live_bytes, 0),
+			COALESCE(bs.dead_enc_bytes, 0)
+		FROM packs p
+		LEFT JOIN blob_stats bs ON bs.pack_id = p.pack_id
+		ORDER BY p.created_ns`)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+
+	var out []PackGCSummary
+	for rows.Next() {
+		var s PackGCSummary
+		var deadEncBytes int64
+		if err := rows.Scan(
+			&s.Pack.PackID, &s.Pack.RemoteID, &s.Pack.Size, &s.Pack.BlobCount, &s.Pack.CreatedNS,
+			&s.LiveBlobCount, &s.DeadBlobCount, &s.LiveBytes, &deadEncBytes,
+		); err != nil {
+			return nil, err
+		}
+		if s.Pack.Size > 0 {
+			s.LiveRatio = float64(s.LiveBytes) / float64(s.Pack.Size)
+		}
+		s.DeadBytes = deadEncBytes
+		if s.Pack.Size > s.LiveBytes {
+			s.DeadBytes = s.Pack.Size - s.LiveBytes
+		}
+		out = append(out, s)
+	}
+	return out, rows.Err()
+}
+
+// GetPackGCInfo lazily loads live and dead blob descriptors for a single pack.
+func (s *Store) GetPackGCInfo(packID string) (PackGCInfo, error) {
+	var info PackGCInfo
+	err := s.rdb.QueryRow(`SELECT pack_id, remote_id, size, blob_count, created_ns FROM packs WHERE pack_id = ?`, packID).
+		Scan(&info.Pack.PackID, &info.Pack.RemoteID, &info.Pack.Size, &info.Pack.BlobCount, &info.Pack.CreatedNS)
+	if errors.Is(err, sql.ErrNoRows) {
+		return info, ErrNotFound
+	}
+	if err != nil {
+		return info, err
+	}
+
+	rows, err := s.rdb.Query(`
+		SELECT
+			hash, pack_id, pack_offset, enc_len, raw_len, flags,
+			(EXISTS (SELECT 1 FROM extents e WHERE e.blob_hash = blobs.hash)
+			 OR EXISTS (SELECT 1 FROM snap_extents se WHERE se.blob_hash = blobs.hash)) AS is_live
+		FROM blobs
+		WHERE pack_id = ?
+		ORDER BY pack_offset`, packID)
+	if err != nil {
+		return info, err
+	}
+	defer rows.Close()
+
+	for rows.Next() {
+		var b Blob
+		var isLive int
+		if err := rows.Scan(&b.Hash, &b.PackID, &b.PackOffset, &b.EncLen, &b.RawLen, &b.Flags, &isLive); err != nil {
+			return info, err
+		}
+		b.RemoteID = info.Pack.RemoteID
+		if isLive != 0 {
+			info.LiveBlobs = append(info.LiveBlobs, b)
+			info.LiveBytes += b.EncLen
+		} else {
+			info.DeadBlobs = append(info.DeadBlobs, b)
+			info.DeadBytes += b.EncLen
+		}
+	}
+	if err := rows.Err(); err != nil {
+		return info, err
+	}
+	if info.Pack.Size > 0 {
+		info.LiveRatio = float64(info.LiveBytes) / float64(info.Pack.Size)
+	}
+	if info.Pack.Size > info.LiveBytes {
+		info.DeadBytes = info.Pack.Size - info.LiveBytes
+	}
+	return info, nil
 }
 
 const sqlBatchSize = 400
