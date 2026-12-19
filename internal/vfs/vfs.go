@@ -1,7 +1,6 @@
 package vfs
 
 import (
-	"bytes"
 	"context"
 	"database/sql"
 	"errors"
@@ -188,9 +187,13 @@ type Config struct {
 	PrefetchWorkers         int           // async sequential lookahead concurrency (default 4 packs = ~128 MiB in flight)
 	LookaheadPacks          int           // number of upcoming 32 MiB packs to prefetch sequentially (default 4)
 	PackHitWindow           time.Duration // window for 2nd cold read in a pack to trigger whole-pack fetch (default 30s)
-	AutoSnapshot            bool          // automatically upload encrypted metadata snapshot after upload batches settle
-	AutoSnapshotMinInterval time.Duration // minimum cooldown between automatic metadata snapshots (default 15m)
-	AutoGCInterval          time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
+	AutoSnapshot                 bool          // automatically upload encrypted metadata deltas/snapshots after changes settle
+	AutoSnapshotMinInterval      time.Duration // minimum cooldown between automatic metadata delta uploads (default 5m)
+	AutoSnapshotCompactInterval  time.Duration // max age of a base snapshot before compacting deltas into a new base (default 24h)
+	AutoSnapshotCompactMaxDeltas int           // max delta segments before compacting to a new base snapshot (default 64)
+	AutoSnapshotCompactMaxBytes  int64         // max cumulative encrypted delta bytes before compacting (default 16 MiB)
+	AutoSnapshotKeepBases        int           // number of newest base snapshots retained on backend (default 2)
+	AutoGCInterval               time.Duration // Gear-1 automatic dead-pack GC interval (0 = disabled; 0 bandwidth!)
 	AutoGCGrace             time.Duration // minimum pack age before automatic GC touches it (default 24h)
 	AutoRepack              bool          // Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)
 	AutoCompactTiny         bool          // Gear-2 automatic tiny-pack (<4 MiB) compaction during AutoGC ticks
@@ -215,9 +218,13 @@ func DefaultConfig() Config {
 		PrefetchWorkers:         4,
 		LookaheadPacks:          4,
 		PackHitWindow:           30 * time.Second,
-		AutoSnapshot:            false, // enabled explicitly in hollow mount daemon
-		AutoSnapshotMinInterval: 15 * time.Minute,
-		AutoGCInterval:          0,
+		AutoSnapshot:                 false, // enabled explicitly in hollow mount daemon
+		AutoSnapshotMinInterval:      5 * time.Minute,
+		AutoSnapshotCompactInterval:  24 * time.Hour,
+		AutoSnapshotCompactMaxDeltas: defaultCompactMaxDeltas,
+		AutoSnapshotCompactMaxBytes:  defaultCompactMaxBytes,
+		AutoSnapshotKeepBases:        defaultKeepBases,
+		AutoGCInterval:               0,
 		AutoGCGrace:             24 * time.Hour,
 		AutoRepack:              false,
 		AutoCompactTiny:         false,
@@ -316,6 +323,8 @@ type FS struct {
 	syncEng    *hsync.Engine
 	backupView *backupViewState
 
+	snapOpMu         sync.Mutex
+	lastBaseID       string
 	snapDirtyMu      sync.Mutex
 	metaDirtyForSnap bool
 	lastCommitAt     time.Time
@@ -382,6 +391,9 @@ func New(cfg Config, packCfg pack.Config, masterKey [32]byte, m *meta.Store, c *
 	_, f.defaultHighRTT = b.(*store.GDrive)
 	f.rttEWMANS.Store(-1)
 	f.frameInFlight = make(map[string][]*activeFrameFetch)
+	if cfg.AutoSnapshot {
+		m.SetOplogEnabled(true)
+	}
 	f.initSyncEngine()
 	return f
 }
@@ -3249,194 +3261,6 @@ func (f *FS) Pin(ctx context.Context, relPath string, pinned bool, hydrate bool)
 	return len(nodes), nil
 }
 
-// SnapshotMeta takes an atomic online SQLite backup (VACUUM INTO), streams Zstd + HLWS2 framed
-// AEAD encryption directly to a temp file in O(1) RAM, and streams the upload to the backend.
-func (f *FS) SnapshotMeta(ctx context.Context) (name string, remoteID string, rawBytes int64, encBytes int64, err error) {
-	tmpFile, err := os.CreateTemp(f.cache.StagingDir(), ".tmp_snap_*.db")
-	if err != nil {
-		return "", "", 0, 0, err
-	}
-	tmpPath := tmpFile.Name()
-	_ = tmpFile.Close()
-	defer os.Remove(tmpPath)
-
-	if err := f.meta.BackupTo(tmpPath); err != nil {
-		return "", "", 0, 0, fmt.Errorf("sqlite backup: %w", err)
-	}
-	rawFile, err := os.Open(tmpPath)
-	if err != nil {
-		return "", "", 0, 0, err
-	}
-	if fi, serr := rawFile.Stat(); serr == nil {
-		rawBytes = fi.Size()
-	}
-
-	encFile, err := os.CreateTemp(f.cache.StagingDir(), ".tmp_snap_*.enc")
-	if err != nil {
-		_ = rawFile.Close()
-		return "", "", 0, 0, err
-	}
-	encPath := encFile.Name()
-	defer func() {
-		_ = encFile.Close()
-		_ = os.Remove(encPath)
-	}()
-
-	encErr := crypto.EncryptSnapshotStream(f.masterKey, rawFile, encFile)
-	_ = rawFile.Close()
-	// Free the uncompressed SQLite backup immediately before starting network upload.
-	_ = os.Remove(tmpPath)
-	if encErr != nil {
-		return "", "", 0, 0, encErr
-	}
-	if fi, serr := encFile.Stat(); serr != nil {
-		return "", "", 0, 0, serr
-	} else {
-		encBytes = fi.Size()
-	}
-	if _, err := encFile.Seek(0, io.SeekStart); err != nil {
-		return "", "", 0, 0, err
-	}
-
-	name = fmt.Sprintf("snap_%s.db.enc", time.Now().UTC().Format("20060102T150405.000Z"))
-	rid, err := f.backend.PutSnapshot(ctx, name, encFile, encBytes)
-	if err != nil {
-		return "", "", 0, 0, err
-	}
-	f.snapDirtyMu.Lock()
-	f.lastAutoSnapAt = time.Now()
-	f.snapDirtyMu.Unlock()
-	return name, rid, rawBytes, encBytes, nil
-}
-
-type rangeChunkReader struct {
-	ctx      context.Context
-	backend  store.Backend
-	remoteID string
-	total    int64
-	chunkSz  int64
-	offset   int64
-	buf      []byte
-}
-
-func (r *rangeChunkReader) Read(p []byte) (int, error) {
-	if len(r.buf) > 0 {
-		n := copy(p, r.buf)
-		r.buf = r.buf[n:]
-		return n, nil
-	}
-	if r.offset >= r.total {
-		return 0, io.EOF
-	}
-	want := r.chunkSz
-	if rem := r.total - r.offset; want > rem {
-		want = rem
-	}
-	chunk, err := r.backend.GetRange(r.ctx, r.remoteID, r.offset, want)
-	if err != nil {
-		return 0, err
-	}
-	if len(chunk) == 0 {
-		return 0, io.ErrUnexpectedEOF
-	}
-	r.offset += int64(len(chunk))
-	r.buf = chunk
-	n := copy(p, r.buf)
-	r.buf = r.buf[n:]
-	return n, nil
-}
-
-// RecoverMetaDB downloads and decrypts the newest (or named) cloud metadata snapshot into destDBPath,
-// verifies SQLite integrity, and marks all clean cached files as CLOUD_ONLY for a fresh machine.
-func RecoverMetaDB(ctx context.Context, masterKey [32]byte, backend store.Backend, destDBPath string, snapshotName string) (chosen store.SnapshotInfo, cloudFiles int64, err error) {
-	snaps, err := backend.ListSnapshots(ctx)
-	if err != nil {
-		return chosen, 0, fmt.Errorf("list snapshots: %w", err)
-	}
-	if len(snaps) == 0 {
-		return chosen, 0, errors.New("no metadata snapshots found on backend")
-	}
-	found := false
-	if snapshotName == "" {
-		chosen = snaps[0]
-		found = true
-	} else {
-		for _, s := range snaps {
-			if s.Name == snapshotName {
-				chosen = s
-				found = true
-				break
-			}
-		}
-	}
-	if !found {
-		return chosen, 0, fmt.Errorf("snapshot %q not found on backend", snapshotName)
-	}
-
-	var src io.Reader
-	thresh := recoverStreamThreshold
-	if thresh <= 0 {
-		thresh = 16 * 1024 * 1024
-	}
-	if chosen.Size > thresh {
-		src = &rangeChunkReader{
-			ctx:      ctx,
-			backend:  backend,
-			remoteID: chosen.RemoteID,
-			total:    chosen.Size,
-			chunkSz:  thresh,
-		}
-	} else {
-		enc, err := backend.GetRange(ctx, chosen.RemoteID, 0, -1)
-		if err != nil {
-			return chosen, 0, fmt.Errorf("download snapshot %s: %w", chosen.Name, err)
-		}
-		src = bytes.NewReader(enc)
-	}
-
-	if err := os.MkdirAll(filepath.Dir(destDBPath), 0o700); err != nil {
-		return chosen, 0, err
-	}
-	tmp := destDBPath + ".recover.tmp"
-	outFile, err := os.OpenFile(tmp, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return chosen, 0, err
-	}
-	decErr := crypto.DecryptSnapshotStream(masterKey, src, outFile)
-	if cerr := outFile.Close(); decErr == nil {
-		decErr = cerr
-	}
-	if decErr != nil {
-		_ = os.Remove(tmp)
-		return chosen, 0, decErr
-	}
-	st, err := meta.Open(tmp)
-	if err != nil {
-		_ = os.Remove(tmp)
-		return chosen, 0, fmt.Errorf("open recovered db: %w", err)
-	}
-	if err := st.IntegrityCheck(); err != nil {
-		_ = st.Close()
-		_ = os.Remove(tmp)
-		return chosen, 0, err
-	}
-	_, _ = st.ResetAllCachedToCloud()
-	stats, _ := st.Stats()
-	if stats != nil {
-		cloudFiles = stats.CloudFiles
-	}
-	_ = st.Close()
-	// Remove any WAL/SHM sidecars of tmp and atomically move into destDBPath.
-	_ = os.Remove(tmp + "-wal")
-	_ = os.Remove(tmp + "-shm")
-	_ = os.Remove(destDBPath + "-wal")
-	_ = os.Remove(destDBPath + "-shm")
-	if err := os.Rename(tmp, destDBPath); err != nil {
-		_ = os.Remove(tmp)
-		return chosen, 0, err
-	}
-	return chosen, cloudFiles, nil
-}
 
 // Evict removes clean local cache entries for relPath (skipping dirty and pinned files),
 // freeing local disk space while leaving metadata intact in SQLite.

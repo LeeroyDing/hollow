@@ -100,10 +100,15 @@ type PathReq struct {
 }
 
 type SnapshotResp struct {
+	Kind     string `json:"kind,omitempty"`
+	BaseID   string `json:"base_id,omitempty"`
 	Name     string `json:"name"`
 	RemoteID string `json:"remote_id"`
 	RawBytes int64  `json:"raw_bytes"`
 	EncBytes int64  `json:"enc_bytes"`
+	FromSeq  int64  `json:"from_seq,omitempty"`
+	ToSeq    int64  `json:"to_seq,omitempty"`
+	OpCount  int    `json:"op_count,omitempty"`
 }
 
 type EvictResp struct {
@@ -255,12 +260,31 @@ func (s *Server) handlePin(w http.ResponseWriter, r *http.Request) {
 }
 
 func (s *Server) handleSnapshot(w http.ResponseWriter, r *http.Request) {
-	name, rid, rawB, encB, err := s.hfs.SnapshotMeta(r.Context())
+	if r.URL.Query().Get("full") == "1" {
+		name, rid, rawB, encB, err := s.hfs.SnapshotMeta(r.Context())
+		if err != nil {
+			http.Error(w, err.Error(), 500)
+			return
+		}
+		writeJSON(w, SnapshotResp{Kind: "base", Name: name, RemoteID: rid, RawBytes: rawB, EncBytes: encB})
+		return
+	}
+	res, err := s.hfs.SnapshotMetaIncremental(r.Context())
 	if err != nil {
 		http.Error(w, err.Error(), 500)
 		return
 	}
-	writeJSON(w, SnapshotResp{Name: name, RemoteID: rid, RawBytes: rawB, EncBytes: encB})
+	writeJSON(w, SnapshotResp{
+		Kind:     res.Kind,
+		BaseID:   res.BaseID,
+		Name:     res.Name,
+		RemoteID: res.RemoteID,
+		RawBytes: res.RawBytes,
+		EncBytes: res.EncBytes,
+		FromSeq:  res.FromSeq,
+		ToSeq:    res.ToSeq,
+		OpCount:  res.OpCount,
+	})
 }
 
 func (s *Server) handleOffload(w http.ResponseWriter, r *http.Request) {
@@ -520,8 +544,15 @@ func (c *Client) Pin(p string, pinned bool, hydrate bool) (int, error) {
 	return out["updated"], err
 }
 func (c *Client) Snapshot() (*SnapshotResp, error) {
+	return c.SnapshotFull(false)
+}
+func (c *Client) SnapshotFull(full bool) (*SnapshotResp, error) {
 	var out SnapshotResp
-	return &out, c.call(http.MethodPost, "/snapshot", nil, &out)
+	path := "/snapshot"
+	if full {
+		path = "/snapshot?full=1"
+	}
+	return &out, c.call(http.MethodPost, path, nil, &out)
 }
 func (c *Client) Offload(req OffloadReq) (*vfs.OffloadResult, error) {
 	var out vfs.OffloadResult

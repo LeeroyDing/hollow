@@ -34,8 +34,22 @@ type SyncNodeSpec struct {
 
 // SaveSyncKV atomically persists an opaque sync state blob inside meta.db.
 func (s *Store) SaveSyncKV(key string, val []byte) error {
-	_, err := s.wdb.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val)
-	return err
+	if !s.oplogEnabled.Load() {
+		_, err := s.wdb.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`INSERT INTO sync_kv (key, value) VALUES (?, ?) ON CONFLICT(key) DO UPDATE SET value = excluded.value`, key, val); err != nil {
+		return err
+	}
+	if err := s.appendOplogTx(tx, opSaveSyncKV, opSaveSyncKVPayload{Key: key, Value: val}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 // LoadSyncKV reads a persisted sync state blob from meta.db (returns ErrNotFound if absent).
@@ -50,8 +64,28 @@ func (s *Store) LoadSyncKV(key string) ([]byte, error) {
 
 // SetHeadRev records the newly published CRDT revision OpID for ino and clears base_rev.
 func (s *Store) SetHeadRev(ino int64, headRev string) error {
-	_, err := s.wdb.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, headRev, ino)
-	return err
+	if !s.oplogEnabled.Load() {
+		_, err := s.wdb.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, headRev, ino)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	durable, err := s.isDurableInoTx(tx, ino)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inodes SET head_rev = ?, base_rev = '' WHERE ino = ?`, headRev, ino); err != nil {
+		return err
+	}
+	if durable {
+		if err := s.appendOplogTx(tx, opSetHeadRev, opSetHeadRevPayload{Ino: ino, HeadRev: headRev}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 // RmdirWithInfo removes an empty directory and returns its RemovedInode sync metadata.
@@ -89,6 +123,15 @@ func (s *Store) RmdirWithInfo(parentIno int64, name string) (RemovedInode, error
 	}
 	now := time.Now().UnixNano()
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	if err := s.appendOplogTx(tx, opRmdir, opRmdirPayload{
+		ParentIno:     parentIno,
+		Name:          name,
+		ChildIno:      rem.Ino,
+		ParentMtimeNS: now,
+		ParentCtimeNS: now,
+	}); err != nil {
+		return RemovedInode{}, err
+	}
 	return rem, tx.Commit()
 }
 
@@ -336,6 +379,8 @@ func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 			return err
 		}
 	}
-
+	if err := s.markForceBaseTx(tx); err != nil {
+		return err
+	}
 	return tx.Commit()
 }

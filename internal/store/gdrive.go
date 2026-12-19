@@ -752,35 +752,47 @@ func (g *GDrive) invalidateSyncListCache() {
 }
 
 func (g *GDrive) ListSnapshots(ctx context.Context) ([]SnapshotInfo, error) {
+	var out []SnapshotInfo
+	pageToken := ""
 	q := fmt.Sprintf("'%s' in parents and trashed=false", g.metaID)
-	u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=files(id,name,size,modifiedTime)&pageSize=50"
-	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
-		return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
-	})
-	if err != nil {
-		return nil, err
-	}
-	defer resp.Body.Close()
-	var listRes struct {
-		Files []struct {
-			ID           string `json:"id"`
-			Name         string `json:"name"`
-			Size         int64  `json:"size,string"`
-			ModifiedTime string `json:"modifiedTime"`
-		} `json:"files"`
-	}
-	if err := json.NewDecoder(resp.Body).Decode(&listRes); err != nil {
-		return nil, err
-	}
-	out := make([]SnapshotInfo, 0, len(listRes.Files))
-	for _, f := range listRes.Files {
-		mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
-		out = append(out, SnapshotInfo{
-			Name:     f.Name,
-			RemoteID: f.ID,
-			Size:     f.Size,
-			ModTime:  mt,
+	for {
+		u := g.filesAPI + "?q=" + url.QueryEscape(q) + "&orderBy=name+desc&fields=nextPageToken,files(id,name,size,modifiedTime)&pageSize=1000"
+		if pageToken != "" {
+			u += "&pageToken=" + url.QueryEscape(pageToken)
+		}
+		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
+			return http.NewRequestWithContext(ctx, http.MethodGet, u, nil)
 		})
+		if err != nil {
+			return nil, err
+		}
+		var listRes struct {
+			NextPageToken string `json:"nextPageToken"`
+			Files         []struct {
+				ID           string `json:"id"`
+				Name         string `json:"name"`
+				Size         int64  `json:"size,string"`
+				ModifiedTime string `json:"modifiedTime"`
+			} `json:"files"`
+		}
+		decErr := json.NewDecoder(resp.Body).Decode(&listRes)
+		_ = resp.Body.Close()
+		if decErr != nil {
+			return nil, decErr
+		}
+		for _, f := range listRes.Files {
+			mt, _ := time.Parse(time.RFC3339, f.ModifiedTime)
+			out = append(out, SnapshotInfo{
+				Name:     f.Name,
+				RemoteID: f.ID,
+				Size:     f.Size,
+				ModTime:  mt,
+			})
+		}
+		if listRes.NextPageToken == "" {
+			break
+		}
+		pageToken = listRes.NextPageToken
 	}
 	return out, nil
 }

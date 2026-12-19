@@ -306,6 +306,15 @@ func (s *Store) SyncStagingBytes() int64 {
 	return total
 }
 
+// AvailableBytes returns the currently available free bytes on the filesystem hosting dir (0 on error).
+func AvailableBytes(dir string) int64 {
+	avail, err := diskAvailableBytes(dir)
+	if err != nil || avail < 0 {
+		return 0
+	}
+	return avail
+}
+
 // AutoMinFreeBytes computes a sensible volume-aware emergency free-space floor for dir:
 // 5% of total volume capacity, capped at 1 GiB (1024 MiB), floored at 64 MiB on volumes >= 512 MiB
 // (or 1/8 of volume capacity on smaller volumes/tmpfs). This prevents OS ENOSPC without disabling

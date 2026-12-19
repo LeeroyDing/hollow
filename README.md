@@ -56,7 +56,7 @@ hollow cloud restore ~/Projects/old-project                                     
 hollow cloud snap create before-cleanup                                         # browse at <mount>/.snapshots/<name>/
 hollow cloud rm -r /offloads/proj/node_modules                                  # atomic subtree delete (bypasses FUSE)
 hollow cloud purge /offloads/old-secret                                         # scrub from live tree + snapshots + packs
-hollow cloud db backup                                                          # encrypted metadata backup (recover via: cloud db recover)
+hollow cloud db backup                                                          # encrypted incremental metadata delta (--full for base; recover: cloud db recover)
 ```
 
 ### Sync Mode (Native Folder, No FUSE)

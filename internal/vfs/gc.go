@@ -630,7 +630,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	// Stage 3b: MANDATORY cloud metadata snapshot BEFORE removing any old pack on cloud!
 	// If this fails, we keep old packs intact so disaster recovery can never see dangling pack IDs.
 	if !opt.SkipSnapshot && len(removedPackIDs) > 0 {
-		if _, _, _, _, err := f.SnapshotMeta(ctx); err != nil {
+		if _, err := f.SnapshotMetaIncremental(ctx); err != nil {
 			return nil, fmt.Errorf("gc aborted cloud pack deletion because metadata snapshot upload failed: %w", err)
 		}
 		rep.SnapshotUploaded = true
@@ -1030,25 +1030,35 @@ func (f *FS) startMaintenance(ctx context.Context) {
 			case <-f.maintStop:
 				return
 			case <-ticker.C:
-				// 1. Auto-snapshot: if new packs were committed >=30s ago, uploads are idle,
-				//    and AutoSnapshotMinInterval cooldown has elapsed.
+				// 1. Auto-snapshot: upload incremental HLWD1 metadata deltas (or compact to a fresh
+				//    HLWS2 base when compaction triggers) once active uploads settle and cooldown elapses.
 				if f.cfg.AutoSnapshot && f.packer.ActiveUploads() == 0 {
 					f.snapDirtyMu.Lock()
 					minInt := f.cfg.AutoSnapshotMinInterval
 					cooldownOK := minInt <= 0 || f.lastAutoSnapAt.IsZero() || time.Since(f.lastAutoSnapAt) >= minInt
-					need := f.metaDirtyForSnap && time.Since(f.lastCommitAt) >= 30*time.Second && cooldownOK
-					if need {
-						f.metaDirtyForSnap = false
-					}
+					settled := !f.metaDirtyForSnap || time.Since(f.lastCommitAt) >= 30*time.Second
+					wasDirty := f.metaDirtyForSnap
 					f.snapDirtyMu.Unlock()
-					if need {
-						if name, _, _, encB, err := f.SnapshotMeta(ctx); err != nil {
-							log.Printf("auto-snapshot warning: %v", err)
+
+					if cooldownOK && settled && (wasDirty || f.NeedsAutoSnapshot()) {
+						if wasDirty {
 							f.snapDirtyMu.Lock()
-							f.metaDirtyForSnap = true
+							f.metaDirtyForSnap = false
 							f.snapDirtyMu.Unlock()
-						} else {
-							log.Printf("auto-snapshot uploaded %s (%.1f KiB)", name, float64(encB)/1024)
+						}
+						if res, err := f.SnapshotMetaIncremental(ctx); err != nil {
+							log.Printf("auto-snapshot warning: %v", err)
+							if wasDirty {
+								f.snapDirtyMu.Lock()
+								f.metaDirtyForSnap = true
+								f.snapDirtyMu.Unlock()
+							}
+						} else if res.Kind == "base" {
+							log.Printf("auto-snapshot compacted base %s (raw %.1f MiB -> enc %.1f MiB, seq=%d)",
+								res.Name, float64(res.RawBytes)/(1<<20), float64(res.EncBytes)/(1<<20), res.ToSeq)
+						} else if res.Kind == "delta" {
+							log.Printf("auto-snapshot uploaded delta %s (%d ops, seq=%d..%d, %.1f KiB)",
+								res.Name, res.OpCount, res.FromSeq, res.ToSeq, float64(res.EncBytes)/1024)
 						}
 					}
 				}

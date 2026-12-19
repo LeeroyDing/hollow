@@ -297,9 +297,12 @@ type VaultStats struct {
 }
 
 type Store struct {
-	path string
-	wdb  *sql.DB
-	rdb  *sql.DB
+	path              string
+	wdb               *sql.DB
+	rdb               *sql.DB
+	oplogEnabled      atomic.Bool
+	baseMaxIno        atomic.Int64
+	pendingBaseMaxIno atomic.Int64
 }
 
 const schemaSQL = `
@@ -419,6 +422,16 @@ CREATE TABLE IF NOT EXISTS snap_extents (
 	PRIMARY KEY (snap_id, ino, file_offset)
 );
 CREATE INDEX IF NOT EXISTS idx_snap_extents_blob ON snap_extents(blob_hash);
+
+CREATE TABLE IF NOT EXISTS meta_oplog (
+	seq     INTEGER PRIMARY KEY AUTOINCREMENT,
+	op      TEXT NOT NULL,
+	payload TEXT NOT NULL
+);
+
+CREATE TABLE IF NOT EXISTS meta_oplog_cloud_inos (
+	ino INTEGER PRIMARY KEY
+);
 `
 
 func Open(dbPath string) (*Store, error) {
@@ -451,7 +464,9 @@ func Open(dbPath string) (*Store, error) {
 		return nil, err
 	}
 	rdb.SetMaxOpenConns(16)
-	return &Store{path: dbPath, wdb: wdb, rdb: rdb}, nil
+	st := &Store{path: dbPath, wdb: wdb, rdb: rdb}
+	st.initOplogState()
+	return st, nil
 }
 
 // CompactDB returns freed pages (when auto_vacuum=INCREMENTAL) and truncates the WAL file.
@@ -487,8 +502,22 @@ func (s *Store) GetKV(key string) (string, error) {
 }
 
 func (s *Store) SetKV(key, value string) error {
-	_, err := s.wdb.Exec(`INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
-	return err
+	if !s.oplogEnabled.Load() || isSnapInternalKV(key) {
+		_, err := s.wdb.Exec(`INSERT INTO kv(key, value) VALUES(?, ?) ON CONFLICT(key) DO UPDATE SET value=excluded.value`, key, value)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if err := setKVTx(tx, key, value); err != nil {
+		return err
+	}
+	if err := s.appendOplogTx(tx, opSetKV, opSetKVPayload{Key: key, Value: value}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 type rowScanner interface {
@@ -680,10 +709,7 @@ func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode 
 	if _, err := tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno); err != nil {
 		return nil, err
 	}
-	if err := tx.Commit(); err != nil {
-		return nil, err
-	}
-	return &Inode{
+	node := Inode{
 		Ino:         ino,
 		Kind:        kind,
 		Mode:        mode,
@@ -697,7 +723,22 @@ func (s *Store) CreateNodeEx(parentIno int64, name string, kind InodeKind, mode 
 		DirtyGen:    dirtyGen,
 		ClosedAtNS:  now,
 		ObjID:       objID,
-	}, nil
+	}
+	if s.oplogEnabled.Load() && !(kind == KindFile && (state == StateLocalDirty || state == StateLocalOnly)) {
+		if err := s.appendOplogTx(tx, opCreateNode, opCreateNodePayload{
+			Inode:         toOplogInode(node),
+			ParentIno:     parentIno,
+			Name:          name,
+			ParentMtimeNS: now,
+			ParentCtimeNS: now,
+		}); err != nil {
+			return nil, err
+		}
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &node, nil
 }
 
 // BatchCreateOffloadNodes inserts a batch of file/symlink nodes in a single SQLite write
@@ -772,6 +813,10 @@ func (s *Store) BatchCreateOffloadNodes(specs []OffloadNodeSpec) ([]OffloadCreat
 	}
 	defer insDent.Close()
 
+	oplogOn := s.oplogEnabled.Load()
+	var durableItems []opBatchNodeItem
+	durableParents := make(map[int64]bool)
+
 	out := make([]OffloadCreatedNode, 0, len(ordered))
 	for _, sp := range ordered {
 		mtimeNS := sp.MtimeNS
@@ -798,6 +843,28 @@ func (s *Store) BatchCreateOffloadNodes(specs []OffloadNodeSpec) ([]OffloadCreat
 		if _, err := insDent.Exec(sp.ParentIno, sp.Name, ino); err != nil {
 			return nil, err
 		}
+		if oplogOn && !(sp.Kind == KindFile && (sp.State == StateLocalDirty || sp.State == StateLocalOnly)) {
+			durableItems = append(durableItems, opBatchNodeItem{
+				Inode: toOplogInode(Inode{
+					Ino:         ino,
+					Kind:        sp.Kind,
+					Mode:        sp.Mode,
+					Size:        sp.Size,
+					MtimeNS:     mtimeNS,
+					CtimeNS:     now,
+					State:       sp.State,
+					EvictOnSync: sp.EvictOnSync,
+					Target:      sp.Target,
+					LocalPath:   sp.LocalPath,
+					DirtyGen:    dirtyGen,
+					ClosedAtNS:  now,
+					ObjID:       objID,
+				}),
+				ParentIno: sp.ParentIno,
+				Name:      sp.Name,
+			})
+			durableParents[sp.ParentIno] = true
+		}
 		out = append(out, OffloadCreatedNode{Ino: ino, State: sp.State, Size: sp.Size})
 	}
 
@@ -808,6 +875,20 @@ func (s *Store) BatchCreateOffloadNodes(specs []OffloadNodeSpec) ([]OffloadCreat
 	defer updParent.Close()
 	for pIno := range verifiedParents {
 		if _, err := updParent.Exec(now, now, pIno); err != nil {
+			return nil, err
+		}
+	}
+
+	if len(durableItems) > 0 {
+		parentTimes := make([]opInodeTime, 0, len(durableParents))
+		for pIno := range durableParents {
+			parentTimes = append(parentTimes, opInodeTime{Ino: pIno, MtimeNS: now, CtimeNS: now})
+		}
+		sort.Slice(parentTimes, func(i, j int) bool { return parentTimes[i].Ino < parentTimes[j].Ino })
+		if err := s.appendOplogTx(tx, opBatchCreateNodes, opBatchCreateNodesPayload{
+			Nodes:       durableItems,
+			ParentTimes: parentTimes,
+		}); err != nil {
 			return nil, err
 		}
 	}
@@ -978,6 +1059,9 @@ func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []Import
 		}
 	}
 
+	if err := s.markForceBaseTx(tx); err != nil {
+		return 0, 0, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, 0, err
 	}
@@ -1014,6 +1098,9 @@ func (s *Store) FinalizeImportedPacks(knownSizes map[string]int64) error {
 			}
 		}
 		_ = upd.Close()
+	}
+	if err := s.markForceBaseTx(tx); err != nil {
+		return err
 	}
 	return tx.Commit()
 }
@@ -1107,20 +1194,52 @@ func (s *Store) MarkClosed(ino int64) error {
 }
 
 func (s *Store) SetAttr(ino int64, mode *uint32, mtimeNS *int64) error {
+	if mode == nil && mtimeNS == nil {
+		return nil
+	}
 	now := time.Now().UnixNano()
-	if mode != nil && mtimeNS != nil {
-		_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mode, *mtimeNS, now, ino)
-		return err
-	}
-	if mode != nil {
-		_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, ctime_ns = ? WHERE ino = ?`, *mode, now, ino)
-		return err
-	}
-	if mtimeNS != nil {
+	if !s.oplogEnabled.Load() {
+		if mode != nil && mtimeNS != nil {
+			_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mode, *mtimeNS, now, ino)
+			return err
+		}
+		if mode != nil {
+			_, err := s.wdb.Exec(`UPDATE inodes SET mode = ?, ctime_ns = ? WHERE ino = ?`, *mode, now, ino)
+			return err
+		}
 		_, err := s.wdb.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mtimeNS, now, ino)
 		return err
 	}
-	return nil
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	durable, err := s.isDurableInoTx(tx, ino)
+	if err != nil {
+		return err
+	}
+	if mode != nil && mtimeNS != nil {
+		_, err = tx.Exec(`UPDATE inodes SET mode = ?, mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mode, *mtimeNS, now, ino)
+	} else if mode != nil {
+		_, err = tx.Exec(`UPDATE inodes SET mode = ?, ctime_ns = ? WHERE ino = ?`, *mode, now, ino)
+	} else {
+		_, err = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, *mtimeNS, now, ino)
+	}
+	if err != nil {
+		return err
+	}
+	if durable {
+		if err := s.appendOplogTx(tx, opSetAttr, opSetAttrPayload{
+			Ino:     ino,
+			Mode:    mode,
+			MtimeNS: mtimeNS,
+			CtimeNS: now,
+		}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SetState(ino int64, state InodeState) error {
@@ -1145,8 +1264,28 @@ func (s *Store) SetPinned(ino int64, pinned bool) error {
 	if pinned {
 		p = 1
 	}
-	_, err := s.wdb.Exec(`UPDATE inodes SET pinned = ? WHERE ino = ?`, p, ino)
-	return err
+	if !s.oplogEnabled.Load() {
+		_, err := s.wdb.Exec(`UPDATE inodes SET pinned = ? WHERE ino = ?`, p, ino)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	durable, err := s.isDurableInoTx(tx, ino)
+	if err != nil {
+		return err
+	}
+	if _, err := tx.Exec(`UPDATE inodes SET pinned = ? WHERE ino = ?`, p, ino); err != nil {
+		return err
+	}
+	if durable {
+		if err := s.appendOplogTx(tx, opSetPinned, opSetPinnedPayload{Ino: ino, Pinned: pinned}); err != nil {
+			return err
+		}
+	}
+	return tx.Commit()
 }
 
 func (s *Store) Unlink(parentIno int64, name string) (int64, error) {
@@ -1206,6 +1345,18 @@ func (s *Store) Link(parentIno int64, name string, targetIno int64) (*Inode, err
 	if node.Nlink < 1 {
 		node.Nlink = 1
 	}
+	if s.oplogEnabled.Load() && s.isDurableNodeTx(tx, node.Ino, node.Kind, node.State) {
+		if err := s.appendOplogTx(tx, opLink, opLinkPayload{
+			ParentIno:     parentIno,
+			Name:          name,
+			ChildIno:      targetIno,
+			ChildCtimeNS:  now,
+			ParentMtimeNS: now,
+			ParentCtimeNS: now,
+		}); err != nil {
+			return nil, err
+		}
+	}
 	if err := tx.Commit(); err != nil {
 		return nil, err
 	}
@@ -1231,6 +1382,8 @@ func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, erro
 	if kind == KindDir {
 		return RemovedInode{}, ErrIsDir
 	}
+	// Check durability BEFORE deleting the inode (which cascades extents).
+	durable := s.oplogEnabled.Load() && s.isDurableNodeTx(tx, rem.Ino, kind, rem.State)
 	if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name); err != nil {
 		return RemovedInode{}, err
 	}
@@ -1246,8 +1399,24 @@ func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, erro
 		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, rem.Ino); err != nil {
 			return RemovedInode{}, err
 		}
+		if durable {
+			_, _ = tx.Exec(`DELETE FROM meta_oplog_cloud_inos WHERE ino = ?`, rem.Ino)
+		}
 	}
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	if durable {
+		if err := s.appendOplogTx(tx, opUnlink, opUnlinkPayload{
+			ParentIno:     parentIno,
+			Name:          name,
+			ChildIno:      rem.Ino,
+			DeleteInode:   !rem.StillLinked,
+			ChildCtimeNS:  now,
+			ParentMtimeNS: now,
+			ParentCtimeNS: now,
+		}); err != nil {
+			return RemovedInode{}, err
+		}
+	}
 	return rem, tx.Commit()
 }
 
@@ -1285,6 +1454,15 @@ func (s *Store) Rmdir(parentIno int64, name string) error {
 	}
 	now := time.Now().UnixNano()
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	if err := s.appendOplogTx(tx, opRmdir, opRmdirPayload{
+		ParentIno:     parentIno,
+		Name:          name,
+		ChildIno:      child,
+		ParentMtimeNS: now,
+		ParentCtimeNS: now,
+	}); err != nil {
+		return err
+	}
 	return tx.Commit()
 }
 
@@ -1305,17 +1483,22 @@ func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int
 	defer tx.Rollback()
 	var child int64
 	var kind InodeKind
-	err = tx.QueryRow(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
-		oldParent, oldName).Scan(&child, &kind)
+	var srcState InodeState
+	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
+		oldParent, oldName).Scan(&child, &kind, &srcState)
 	if errors.Is(err, sql.ErrNoRows) {
 		return RemovedInode{}, ErrNotFound
 	}
 	if err != nil {
 		return RemovedInode{}, err
 	}
+	oplogOn := s.oplogEnabled.Load()
+	srcDurable := oplogOn && s.isDurableNodeTx(tx, child, kind, srcState)
+
 	// Check destination
 	var dst RemovedInode
 	var dstKind InodeKind
+	var dstDurable bool
 	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path, i.obj_id, i.merged_objs, i.conflict_rev, i.conflict_kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
 		newParent, newName).Scan(&dst.Ino, &dstKind, &dst.State, &dst.LocalPath, &dst.ObjID, &dst.MergedObjs, &dst.ConflictRev, &dst.ConflictKind)
 	if err == nil {
@@ -1332,6 +1515,8 @@ func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int
 				return RemovedInode{}, ErrNotEmpty
 			}
 		}
+		// Check destination durability BEFORE deleting dst.Ino (which cascades extents).
+		dstDurable = oplogOn && s.isDurableNodeTx(tx, dst.Ino, dstKind, dst.State)
 		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, newParent, newName); err != nil {
 			return RemovedInode{}, err
 		}
@@ -1345,6 +1530,9 @@ func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int
 			if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dst.Ino); err != nil {
 				return RemovedInode{}, err
 			}
+			if dstDurable {
+				_, _ = tx.Exec(`DELETE FROM meta_oplog_cloud_inos WHERE ino = ?`, dst.Ino)
+			}
 		}
 		replaced = dst
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -1357,6 +1545,37 @@ func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int
 	}
 	now := time.Now().UnixNano()
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino IN (?, ?)`, now, now, oldParent, newParent)
+	if srcDurable {
+		repIno := int64(0)
+		delRep := false
+		if dstDurable {
+			repIno = dst.Ino
+			delRep = !dst.StillLinked
+		}
+		if err := s.appendOplogTx(tx, opRename, opRenamePayload{
+			OldParent:      oldParent,
+			OldName:        oldName,
+			NewParent:      newParent,
+			NewName:        newName,
+			ChildIno:       child,
+			ReplacedIno:    repIno,
+			DeleteReplaced: delRep,
+			NowNS:          now,
+		}); err != nil {
+			return RemovedInode{}, err
+		}
+	} else if dstDurable {
+		if err := s.appendOplogTx(tx, opUnlink, opUnlinkPayload{
+			ParentIno:     newParent,
+			Name:          newName,
+			ChildIno:      dst.Ino,
+			DeleteInode:   !dst.StillLinked,
+			ParentMtimeNS: now,
+			ParentCtimeNS: now,
+		}); err != nil {
+			return RemovedInode{}, err
+		}
+	}
 	return replaced, tx.Commit()
 }
 
@@ -1547,7 +1766,11 @@ func (s *Store) CommitPack(pack *Pack, blobs []Blob, files []FileExtentCommit) (
 		}
 	}
 
+	oplogOn := s.oplogEnabled.Load()
 	var committed []int64
+	var committedOplog []opCommittedFile
+	parentInos := make(map[int64]bool)
+
 	for _, f := range files {
 		var curGen int64
 		err := tx.QueryRow(`SELECT dirty_gen FROM inodes WHERE ino = ?`, f.Ino).Scan(&curGen)
@@ -1574,6 +1797,61 @@ func (s *Store) CommitPack(pack *Pack, blobs []Blob, files []FileExtentCommit) (
 			return nil, err
 		}
 		committed = append(committed, f.Ino)
+		if oplogOn {
+			if len(f.Extents) == 0 {
+				_, _ = tx.Exec(`INSERT OR IGNORE INTO meta_oplog_cloud_inos (ino) VALUES (?)`, f.Ino)
+			} else {
+				_, _ = tx.Exec(`DELETE FROM meta_oplog_cloud_inos WHERE ino = ?`, f.Ino)
+			}
+			node, serr := scanInode(tx.QueryRow(`SELECT `+inodeCols+` FROM inodes WHERE ino = ?`, f.Ino))
+			if serr != nil {
+				return nil, serr
+			}
+			drows, derr := tx.Query(`SELECT parent_ino, name FROM dents WHERE child_ino = ? ORDER BY parent_ino, name`, f.Ino)
+			if derr != nil {
+				return nil, derr
+			}
+			var dents []opDentRef
+			for drows.Next() {
+				var dr opDentRef
+				if err := drows.Scan(&dr.ParentIno, &dr.Name); err != nil {
+					drows.Close()
+					return nil, err
+				}
+				dents = append(dents, dr)
+				parentInos[dr.ParentIno] = true
+			}
+			drows.Close()
+			committedOplog = append(committedOplog, opCommittedFile{
+				Inode:   toOplogInode(node),
+				Dents:   dents,
+				Extents: f.Extents,
+			})
+		}
+	}
+	if oplogOn && ((pack != nil && pack.PackID != "") || len(blobs) > 0 || len(committedOplog) > 0) {
+		var parentTimes []opInodeTime
+		if len(parentInos) > 0 {
+			pList := make([]int64, 0, len(parentInos))
+			for p := range parentInos {
+				pList = append(pList, p)
+			}
+			sort.Slice(pList, func(i, j int) bool { return pList[i] < pList[j] })
+			for _, p := range pList {
+				var mt, ct int64
+				if err := tx.QueryRow(`SELECT mtime_ns, ctime_ns FROM inodes WHERE ino = ?`, p).Scan(&mt, &ct); err == nil {
+					parentTimes = append(parentTimes, opInodeTime{Ino: p, MtimeNS: mt, CtimeNS: ct})
+				}
+			}
+		}
+		if err := s.appendOplogTx(tx, opCommitPack, opCommitPackPayload{
+			Pack:        pack,
+			Blobs:       blobs,
+			Files:       committedOplog,
+			ParentTimes: parentTimes,
+		}); err != nil {
+			return nil, err
+		}
 	}
 	return committed, tx.Commit()
 }
@@ -1614,14 +1892,54 @@ func (s *Store) AddOffloadEx(origPath, vaultPath string, rootIno int64, policy s
 	if policy == "" {
 		policy = "upload"
 	}
-	_, err := s.wdb.Exec(`INSERT INTO offloads (orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns) VALUES (?, ?, ?, ?, ?, ?)`,
-		origPath, vaultPath, rootIno, policy, ev, time.Now().UnixNano())
-	return err
+	now := time.Now().UnixNano()
+	if !s.oplogEnabled.Load() {
+		_, err := s.wdb.Exec(`INSERT INTO offloads (orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns) VALUES (?, ?, ?, ?, ?, ?)`,
+			origPath, vaultPath, rootIno, policy, ev, now)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`INSERT INTO offloads (orig_path, vault_path, root_ino, policy, evict_on_sync, created_ns) VALUES (?, ?, ?, ?, ?, ?)`,
+		origPath, vaultPath, rootIno, policy, ev, now)
+	if err != nil {
+		return err
+	}
+	id, _ := res.LastInsertId()
+	if err := s.appendOplogTx(tx, opAddOffload, opAddOffloadPayload{
+		ID:          id,
+		OrigPath:    origPath,
+		VaultPath:   vaultPath,
+		RootIno:     rootIno,
+		Policy:      policy,
+		EvictOnSync: evictOnSync,
+		CreatedNS:   now,
+	}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) RemoveOffload(origPath string) error {
-	_, err := s.wdb.Exec(`DELETE FROM offloads WHERE orig_path = ?`, origPath)
-	return err
+	if !s.oplogEnabled.Load() {
+		_, err := s.wdb.Exec(`DELETE FROM offloads WHERE orig_path = ?`, origPath)
+		return err
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(`DELETE FROM offloads WHERE orig_path = ?`, origPath); err != nil {
+		return err
+	}
+	if err := s.appendOplogTx(tx, opRemoveOffload, opRemoveOffloadPayload{OrigPath: origPath}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) ListOffloads() ([]OffloadRecord, error) {
@@ -1954,6 +2272,35 @@ func (s *Store) CreateSnapshot(name, note string) (*SnapshotRecord, error) {
 		JOIN snap_inodes si ON si.snap_id = ? AND si.ino = e.ino`, snapID, snapID); err != nil {
 		return nil, err
 	}
+	if s.oplogEnabled.Load() {
+		var excludeInos []int64
+		erows, eerr := tx.Query(`
+			SELECT i.ino FROM inodes i
+			WHERE i.kind = ? AND i.state = ?
+			  AND (i.ino <= ? OR EXISTS (SELECT 1 FROM extents e WHERE e.ino = i.ino) OR EXISTS (SELECT 1 FROM meta_oplog_cloud_inos c WHERE c.ino = i.ino))`,
+			KindFile, StateLocalDirty, s.effectiveBaseMaxIno())
+		if eerr != nil {
+			return nil, eerr
+		}
+		for erows.Next() {
+			var id int64
+			if err := erows.Scan(&id); err != nil {
+				erows.Close()
+				return nil, err
+			}
+			excludeInos = append(excludeInos, id)
+		}
+		erows.Close()
+		if err := s.appendOplogTx(tx, opCreateSnapshot, opCreateSnapshotPayload{
+			SnapID:      snapID,
+			Name:        name,
+			CreatedNS:   now.UnixNano(),
+			Note:        note,
+			ExcludeInos: excludeInos,
+		}); err != nil {
+			return nil, err
+		}
+	}
 	var fileCnt, totalSz int64
 	_ = tx.QueryRow(`SELECT COUNT(*), COALESCE(SUM(size),0) FROM snap_inodes WHERE snap_id = ? AND kind = ?`, snapID, KindFile).Scan(&fileCnt, &totalSz)
 	if err := tx.Commit(); err != nil {
@@ -2005,7 +2352,23 @@ func (s *Store) GetSnapshotByName(name string) (*SnapshotRecord, error) {
 }
 
 func (s *Store) DeleteSnapshot(name string) error {
-	res, err := s.wdb.Exec(`DELETE FROM snapshots WHERE name = ?`, name)
+	if !s.oplogEnabled.Load() {
+		res, err := s.wdb.Exec(`DELETE FROM snapshots WHERE name = ?`, name)
+		if err != nil {
+			return err
+		}
+		n, _ := res.RowsAffected()
+		if n == 0 {
+			return ErrNotFound
+		}
+		return nil
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	res, err := tx.Exec(`DELETE FROM snapshots WHERE name = ?`, name)
 	if err != nil {
 		return err
 	}
@@ -2013,7 +2376,10 @@ func (s *Store) DeleteSnapshot(name string) error {
 	if n == 0 {
 		return ErrNotFound
 	}
-	return nil
+	if err := s.appendOplogTx(tx, opDeleteSnapshot, opDeleteSnapshotPayload{Name: name}); err != nil {
+		return err
+	}
+	return tx.Commit()
 }
 
 func (s *Store) SnapGetInode(snapID, origIno int64) (*Inode, error) {
@@ -2239,6 +2605,9 @@ func (s *Store) PurgePath(relPath string) (removedNodes int, affectedPacks map[s
 		removedNodes += len(sinos)
 	}
 
+	if err := s.markForceBaseTx(tx); err != nil {
+		return 0, nil, err
+	}
 	if err := tx.Commit(); err != nil {
 		return 0, nil, err
 	}
@@ -2627,6 +2996,16 @@ func (s *Store) CommitGCProtected(newPacks []Pack, moves []BlobMove, deadBlobHas
 			return nil, nil, rerr
 		}
 	}
+	if s.oplogEnabled.Load() && (len(newPacks) > 0 || len(moves) > 0 || len(deletedBlobs) > 0 || len(removedPackIDs) > 0) {
+		if err := s.appendOplogTx(tx, opCommitGC, opCommitGCPayload{
+			NewPacks:     newPacks,
+			Moves:        moves,
+			DeletedBlobs: deletedBlobs,
+			RemovedPacks: removedPackIDs,
+		}); err != nil {
+			return nil, nil, err
+		}
+	}
 	return removedPackIDs, deletedBlobs, tx.Commit()
 }
 
@@ -2762,9 +3141,30 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 			refs = append(refs, r)
 		}
 	}
+	now := time.Now().UnixNano()
 	if parentIno > 0 {
-		now := time.Now().UnixNano()
 		_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	}
+	if s.oplogEnabled.Load() {
+		for start := 0; start < len(inos); start += sqlBatchSize {
+			end := min(start+sqlBatchSize, len(inos))
+			var removed []any
+			for _, id := range inos[start:end] {
+				if !stillLinked[id] {
+					removed = append(removed, id)
+				}
+			}
+			if len(removed) > 0 {
+				_, _ = tx.Exec(`DELETE FROM meta_oplog_cloud_inos WHERE ino IN (`+placeholders(len(removed))+`)`, removed...)
+			}
+		}
+		if err := s.appendOplogTx(tx, opDeleteSubtree, opDeleteSubtreePayload{
+			RootIno:   rootIno,
+			ParentIno: parentIno,
+			NowNS:     now,
+		}); err != nil {
+			return nil, 0, err
+		}
 	}
 	if err := tx.Commit(); err != nil {
 		return nil, 0, err

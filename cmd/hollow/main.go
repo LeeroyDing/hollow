@@ -405,8 +405,9 @@ func runMount(args []string) error {
 	tinyBatchKB := fs.Int64("tiny-batch-kb", 1024, "tail batch threshold in KiB below which --tiny-quiescence applies")
 	compression := fs.String("compression", "fast", "small-blob compression mode: fast (zstd level 1, ~440 MiB/s) | default | off")
 	keepCache := fs.Bool("keep-cache", true, "retain uploaded files in clean cache until LRU/evict")
-	autoSnap := fs.Bool("auto-snapshot", true, "automatically back up encrypted metadata snapshot to cloud after uploads settle")
-	autoSnapInterval := fs.Duration("auto-snapshot-interval", 15*time.Minute, "minimum cooldown between automatic metadata snapshots when --auto-snapshot is enabled")
+	autoSnap := fs.Bool("auto-snapshot", true, "automatically back up encrypted metadata deltas/snapshots to cloud after changes settle")
+	autoSnapInterval := fs.Duration("auto-snapshot-interval", 5*time.Minute, "minimum cooldown between automatic incremental metadata delta uploads when --auto-snapshot is enabled")
+	autoSnapCompactInterval := fs.Duration("auto-snapshot-compact-interval", 24*time.Hour, "maximum age of a base metadata snapshot before compacting deltas into a new base")
 	autoGC := fs.Duration("auto-gc", time.Hour, "Gear-1 automatic dead-pack GC interval (0 disables; 0 bandwidth, uses Trash)")
 	autoGCGrace := fs.Duration("auto-gc-grace", 24*time.Hour, "minimum pack age before automatic GC removes a 0%-live pack")
 	autoRepack := fs.Bool("auto-repack", false, "Gear-2 automatic sparse-pack compaction (false by default to protect home bandwidth)")
@@ -494,6 +495,7 @@ func runMount(args []string) error {
 	vcfg := vfs.DefaultConfig()
 	vcfg.AutoSnapshot = *autoSnap
 	vcfg.AutoSnapshotMinInterval = *autoSnapInterval
+	vcfg.AutoSnapshotCompactInterval = *autoSnapCompactInterval
 	vcfg.AutoGCInterval = *autoGC
 	vcfg.AutoGCGrace = *autoGCGrace
 	vcfg.AutoRepack = *autoRepack
@@ -700,14 +702,24 @@ func runPin(args []string, pinned bool) error {
 func runSnapshot(args []string) error {
 	fs := flag.NewFlagSet("snapshot", flag.ExitOnError)
 	dataDir := fs.String("data-dir", defaultDataDir(), "vault directory")
+	full := fs.Bool("full", false, "force a full compacted base snapshot instead of an incremental delta")
 	_ = fs.Parse(args)
 	t0 := time.Now()
-	res, err := control.NewClient(sockPath(*dataDir)).Snapshot()
+	res, err := control.NewClient(sockPath(*dataDir)).SnapshotFull(*full)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("uploaded snapshot %s (raw %.1f KiB -> enc %.1f KiB, id=%s) in %.2fs\n",
-		res.Name, float64(res.RawBytes)/1024, float64(res.EncBytes)/1024, res.RemoteID, time.Since(t0).Seconds())
+	switch res.Kind {
+	case "noop":
+		fmt.Printf("metadata snapshot already up to date (base=%s, seq=%d) in %.2fs\n",
+			res.BaseID, res.ToSeq, time.Since(t0).Seconds())
+	case "delta":
+		fmt.Printf("uploaded delta snapshot %s (%d ops, seq=%d..%d, raw %.1f KiB -> enc %.1f KiB, id=%s) in %.2fs\n",
+			res.Name, res.OpCount, res.FromSeq, res.ToSeq, float64(res.RawBytes)/1024, float64(res.EncBytes)/1024, res.RemoteID, time.Since(t0).Seconds())
+	default:
+		fmt.Printf("uploaded base snapshot %s (raw %.1f KiB -> enc %.1f KiB, id=%s) in %.2fs\n",
+			res.Name, float64(res.RawBytes)/1024, float64(res.EncBytes)/1024, res.RemoteID, time.Since(t0).Seconds())
+	}
 	return nil
 }
 
@@ -762,19 +774,24 @@ func runRecover(args []string) error {
 		}
 	}
 
-	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	ctx, cancel := context.WithTimeout(context.Background(), 15*time.Minute)
 	defer cancel()
 	be, err := openBackend(ctx, cfg)
 	if err != nil {
 		return err
 	}
 	t0 := time.Now()
-	snap, cloudFiles, err := vfs.RecoverMetaDB(ctx, masterKey, be, filepath.Join(*dataDir, "meta.db"), *snapName)
+	rep, err := vfs.RecoverMetaDBWithReport(ctx, masterKey, be, filepath.Join(*dataDir, "meta.db"), *snapName)
 	if err != nil {
 		return err
 	}
-	fmt.Printf("recovered %s (%d cloud files ready) into %s in %.2fs\n",
-		snap.Name, cloudFiles, *dataDir, time.Since(t0).Seconds())
+	if rep.DeltasApplied > 0 {
+		fmt.Printf("recovered %s (+%d deltas, %d ops -> seq=%d, %d cloud files ready) into %s in %.2fs\n",
+			rep.BaseSnapshot.Name, rep.DeltasApplied, rep.OpsApplied, rep.FinalSeq, rep.CloudFiles, *dataDir, time.Since(t0).Seconds())
+	} else {
+		fmt.Printf("recovered %s (%d cloud files ready) into %s in %.2fs\n",
+			rep.BaseSnapshot.Name, rep.CloudFiles, *dataDir, time.Since(t0).Seconds())
+	}
 	return nil
 }
 

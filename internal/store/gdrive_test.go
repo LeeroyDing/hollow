@@ -595,4 +595,16 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 	if err != nil || reset || nextTok == "" || len(changed) != 1 || changed[0].Name != "journals/winlab-1/seq_000000000001.jnl.enc" {
 		t.Fatalf("PollSyncChanges unexpected: next=%q reset=%v changed=%+v err=%v", nextTok, reset, changed, err)
 	}
+
+	// 9. ListSnapshots multi-page pagination (fakeDriveServer pageLim == 2)
+	for i := 1; i <= 5; i++ {
+		name := fmt.Sprintf("snap_20261219T000000.000Z_d_%020d_%020d.delta.enc", i, i)
+		if _, err := g.PutSnapshot(ctx, name, bytes.NewReader([]byte("delta")), 5); err != nil {
+			t.Fatalf("PutSnapshot(%s): %v", name, err)
+		}
+	}
+	allSnaps, err := g.ListSnapshots(ctx)
+	if err != nil || len(allSnaps) < 5 {
+		t.Fatalf("ListSnapshots paginated expected >=5 snapshots, got %d err=%v", len(allSnaps), err)
+	}
 }
