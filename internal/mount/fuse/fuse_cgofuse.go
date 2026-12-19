@@ -596,7 +596,15 @@ func (f *cgoFS) Flush(p string, fh uint64) int {
 }
 
 func (f *cgoFS) Fsync(p string, datasync bool, fh uint64) int {
-	return f.Flush(p, fh)
+	if h := f.getHandle(fh); h != nil {
+		h.mu.Lock()
+		wh := h.wh
+		h.mu.Unlock()
+		if wh != nil {
+			return cgoErr(wh.Sync())
+		}
+	}
+	return 0
 }
 
 func (f *cgoFS) Release(p string, fh uint64) int {

@@ -928,6 +928,51 @@ func (f *FS) ReadDir(parent int64) ([]meta.DirEntry, error) {
 	return entries, nil
 }
 
+// ReadDirPage returns up to limit directory entries strictly after afterName (cursor-paginated),
+// keeping Readdir RAM at O(limit) even on flat directories with 1M+ entries.
+func (f *FS) ReadDirPage(parent int64, afterName string, limit int) ([]meta.DirEntry, bool, error) {
+	if limit <= 0 {
+		limit = 2048
+	}
+	if isSnapIno(parent) || isBackupIno(parent) {
+		all, err := f.ReadDir(parent)
+		if err != nil {
+			return nil, false, err
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].Name < all[j].Name })
+		start := 0
+		if afterName != "" {
+			start = sort.Search(len(all), func(i int) bool { return all[i].Name > afterName })
+		}
+		if start >= len(all) {
+			return nil, false, nil
+		}
+		end := start + limit
+		hasMore := end < len(all)
+		if end > len(all) {
+			end = len(all)
+		}
+		return all[start:end], hasMore, nil
+	}
+
+	entries, err := f.meta.ListDirPage(parent, afterName, limit)
+	if err != nil {
+		return nil, false, err
+	}
+	hasMore := len(entries) == limit
+	if parent == 1 && !hasMore {
+		if snaps, serr := f.meta.ListSnapshots(); serr == nil && len(snaps) > 0 {
+			snode, _ := f.snapGetAttr(snapRootIno)
+			entries = append(entries, meta.DirEntry{Name: ".snapshots", Inode: *snode})
+		}
+		if f.backupHasCachedSnapshots() {
+			bnode, _ := f.backupGetAttr(backupRootIno)
+			entries = append(entries, meta.DirEntry{Name: ".backups", Inode: *bnode})
+		}
+	}
+	return entries, hasMore, nil
+}
+
 func (f *FS) Mkdir(parent int64, name string, mode uint32) (*meta.Inode, error) {
 	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return nil, meta.ErrReadOnly

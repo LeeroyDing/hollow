@@ -76,7 +76,10 @@ var (
 	_ fs.NodeReadlinker = (*node)(nil)
 	_ fs.NodeSetattrer  = (*node)(nil)
 	_ fs.NodeStatfser   = (*node)(nil)
+	_ fs.NodeFsyncer    = (*node)(nil)
 )
+
+const readdirPageSize = 2048
 
 func toErrno(err error) syscall.Errno {
 	if err == nil {
@@ -160,20 +163,94 @@ func (n *node) Lookup(ctx context.Context, name string, out *fuse.EntryOut) (*fs
 	return n.newChild(ctx, m), 0
 }
 
-func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
-	entries, err := n.hfs.ReadDir(n.ino)
+type pagedDirStream struct {
+	hfs       *vfs.FS
+	parentIno int64
+	afterName string
+	buf       []meta.DirEntry
+	idx       int
+	done      bool
+	fetchErr  error
+}
+
+func newPagedDirStream(hfs *vfs.FS, parentIno int64) (*pagedDirStream, syscall.Errno) {
+	page, hasMore, err := hfs.ReadDirPage(parentIno, "", readdirPageSize)
 	if err != nil {
 		return nil, toErrno(err)
 	}
-	list := make([]fuse.DirEntry, 0, len(entries))
-	for _, e := range entries {
-		list = append(list, fuse.DirEntry{
-			Mode: fuseFileMode(e.Inode.Kind),
-			Name: e.Name,
-			Ino:  uint64(e.Inode.Ino),
-		})
+	ds := &pagedDirStream{
+		hfs:       hfs,
+		parentIno: parentIno,
+		buf:       page,
+		done:      !hasMore,
 	}
-	return fs.NewListDirStream(list), 0
+	if len(page) > 0 {
+		ds.afterName = page[len(page)-1].Name
+	}
+	return ds, 0
+}
+
+func (s *pagedDirStream) HasNext() bool {
+	if s.fetchErr != nil {
+		return true
+	}
+	if s.idx < len(s.buf) {
+		return true
+	}
+	if s.done {
+		return false
+	}
+	page, hasMore, err := s.hfs.ReadDirPage(s.parentIno, s.afterName, readdirPageSize)
+	if err != nil {
+		s.fetchErr = err
+		return true
+	}
+	if len(page) == 0 {
+		s.done = true
+		return false
+	}
+	s.buf = page
+	s.idx = 0
+	s.afterName = page[len(page)-1].Name
+	if !hasMore {
+		s.done = true
+	}
+	return true
+}
+
+func (s *pagedDirStream) Next() (fuse.DirEntry, syscall.Errno) {
+	if s.fetchErr != nil {
+		err := s.fetchErr
+		s.fetchErr = nil
+		s.done = true
+		return fuse.DirEntry{}, toErrno(err)
+	}
+	e := s.buf[s.idx]
+	s.idx++
+	return fuse.DirEntry{
+		Mode: fuseFileMode(e.Inode.Kind),
+		Name: e.Name,
+		Ino:  uint64(e.Inode.Ino),
+	}, 0
+}
+
+func (s *pagedDirStream) Close() {
+	s.buf = nil
+	s.idx = 0
+	s.done = true
+}
+
+func (n *node) Readdir(ctx context.Context) (fs.DirStream, syscall.Errno) {
+	return newPagedDirStream(n.hfs, n.ino)
+}
+
+// Fsync handles both file fsync and directory fsyncdir (go-fuse routes FsyncDir here when
+// the directory handle does not implement FileFsyncdirer).
+func (n *node) Fsync(ctx context.Context, f fs.FileHandle, flags uint32) syscall.Errno {
+	if fh, ok := f.(*fileHandle); ok && fh != nil {
+		return fh.Fsync(ctx, flags)
+	}
+	return 0
 }
 
 func (n *node) Open(ctx context.Context, flags uint32) (fs.FileHandle, uint32, syscall.Errno) {
@@ -360,6 +437,7 @@ var (
 	_ fs.FileReader   = (*fileHandle)(nil)
 	_ fs.FileWriter   = (*fileHandle)(nil)
 	_ fs.FileFlusher  = (*fileHandle)(nil)
+	_ fs.FileFsyncer  = (*fileHandle)(nil)
 	_ fs.FileReleaser = (*fileHandle)(nil)
 )
 
@@ -408,6 +486,16 @@ func (fh *fileHandle) Flush(ctx context.Context) syscall.Errno {
 	fh.mu.Unlock()
 	if wh != nil {
 		return toErrno(wh.Flush())
+	}
+	return 0
+}
+
+func (fh *fileHandle) Fsync(ctx context.Context, flags uint32) syscall.Errno {
+	fh.mu.Lock()
+	wh := fh.wh
+	fh.mu.Unlock()
+	if wh != nil {
+		return toErrno(wh.Sync())
 	}
 	return 0
 }

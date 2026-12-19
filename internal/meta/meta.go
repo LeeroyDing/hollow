@@ -146,6 +146,19 @@ type InoRangeStateCounts struct {
 	OtherBytes  int64
 }
 
+// ImportedNodeSpec describes a single CLOUD_ONLY file or symlink to import directly from a
+// cloud BackupSnapshot into meta.db without re-uploading any blob data.
+type ImportedNodeSpec struct {
+	ParentIno int64
+	Name      string
+	Kind      InodeKind
+	Mode      uint32
+	Size      int64
+	MtimeNS   int64
+	Target    string
+	Extents   []Extent
+}
+
 type BlobMove struct {
 	Hash      string
 	NewPackID string
@@ -545,15 +558,7 @@ func (s *Store) LookupPath(relPath string) (*Inode, error) {
 	return node, nil
 }
 
-func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
-	rows, err := s.rdb.Query(`
-		SELECT d.name, `+inodeColsI+`
-		FROM dents d JOIN inodes i ON d.child_ino = i.ino
-		WHERE d.parent_ino = ?
-		ORDER BY d.name`, parentIno)
-	if err != nil {
-		return nil, err
-	}
+func scanDirEntries(rows *sql.Rows) ([]DirEntry, error) {
 	defer rows.Close()
 	var out []DirEntry
 	for rows.Next() {
@@ -570,6 +575,49 @@ func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
 		out = append(out, DirEntry{Name: name, Inode: n})
 	}
 	return out, rows.Err()
+}
+
+func (s *Store) ListDir(parentIno int64) ([]DirEntry, error) {
+	rows, err := s.rdb.Query(`
+		SELECT d.name, `+inodeColsI+`
+		FROM dents d JOIN inodes i ON d.child_ino = i.ino
+		WHERE d.parent_ino = ?
+		ORDER BY d.name`, parentIno)
+	if err != nil {
+		return nil, err
+	}
+	return scanDirEntries(rows)
+}
+
+// ListDirPage returns up to limit directory entries in parentIno strictly after afterName,
+// ordered by name via the dents(parent_ino, name) primary key index (O(limit) RAM & SQL work).
+func (s *Store) ListDirPage(parentIno int64, afterName string, limit int) ([]DirEntry, error) {
+	if limit <= 0 {
+		limit = 2048
+	}
+	var (
+		rows *sql.Rows
+		err  error
+	)
+	if afterName == "" {
+		rows, err = s.rdb.Query(`
+			SELECT d.name, `+inodeColsI+`
+			FROM dents d JOIN inodes i ON d.child_ino = i.ino
+			WHERE d.parent_ino = ?
+			ORDER BY d.name
+			LIMIT ?`, parentIno, limit)
+	} else {
+		rows, err = s.rdb.Query(`
+			SELECT d.name, `+inodeColsI+`
+			FROM dents d JOIN inodes i ON d.child_ino = i.ino
+			WHERE d.parent_ino = ? AND d.name > ?
+			ORDER BY d.name
+			LIMIT ?`, parentIno, afterName, limit)
+	}
+	if err != nil {
+		return nil, err
+	}
+	return scanDirEntries(rows)
 }
 
 func (s *Store) CreateNode(parentIno int64, name string, kind InodeKind, mode uint32, state InodeState, size int64, mtimeNS int64, target string, localPath string) (*Inode, error) {
@@ -766,6 +814,206 @@ func (s *Store) BatchCreateOffloadNodes(specs []OffloadNodeSpec) ([]OffloadCreat
 		return nil, err
 	}
 	return out, nil
+}
+
+// BatchImportCloudNodes atomically imports a batch of packs, blobs, CLOUD_ONLY files/symlinks,
+// and their extents in a single SQLite transaction (used by zero-reupload backup import).
+func (s *Store) BatchImportCloudNodes(packs []Pack, blobs []Blob, nodes []ImportedNodeSpec, overwrite bool) (importedFiles, importedSymlinks int, err error) {
+	if len(packs) == 0 && len(blobs) == 0 && len(nodes) == 0 {
+		return 0, 0, nil
+	}
+	now := time.Now().UnixNano()
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return 0, 0, err
+	}
+	defer tx.Rollback()
+
+	if len(packs) > 0 {
+		insPack, err := tx.Prepare(`INSERT OR IGNORE INTO packs (pack_id, remote_id, size, blob_count, created_ns) VALUES (?, ?, ?, ?, ?)`)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, p := range packs {
+			created := p.CreatedNS
+			if created == 0 {
+				created = now
+			}
+			if _, err := insPack.Exec(p.PackID, p.RemoteID, p.Size, p.BlobCount, created); err != nil {
+				_ = insPack.Close()
+				return 0, 0, fmt.Errorf("import pack %s: %w", p.PackID, err)
+			}
+		}
+		_ = insPack.Close()
+	}
+
+	if len(blobs) > 0 {
+		insBlob, err := tx.Prepare(`INSERT OR IGNORE INTO blobs (hash, pack_id, pack_offset, enc_len, raw_len, flags) VALUES (?, ?, ?, ?, ?, ?)`)
+		if err != nil {
+			return 0, 0, err
+		}
+		for _, b := range blobs {
+			if _, err := insBlob.Exec(b.Hash, b.PackID, b.PackOffset, b.EncLen, b.RawLen, b.Flags); err != nil {
+				_ = insBlob.Close()
+				return 0, 0, fmt.Errorf("import blob %s: %w", b.Hash, err)
+			}
+		}
+		_ = insBlob.Close()
+	}
+
+	if len(nodes) > 0 {
+		// Sort by (ParentIno, Name) for sequential B-tree inserts into dents.
+		ordered := make([]ImportedNodeSpec, len(nodes))
+		copy(ordered, nodes)
+		sort.Slice(ordered, func(i, j int) bool {
+			if ordered[i].ParentIno != ordered[j].ParentIno {
+				return ordered[i].ParentIno < ordered[j].ParentIno
+			}
+			return ordered[i].Name < ordered[j].Name
+		})
+
+		lookupDent, err := tx.Prepare(`SELECT d.child_ino, i.kind FROM dents d JOIN inodes i ON d.child_ino = i.ino WHERE d.parent_ino = ? AND d.name = ?`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer lookupDent.Close()
+
+		insIno, err := tx.Prepare(`INSERT INTO inodes (kind, mode, size, mtime_ns, ctime_ns, state, evict_on_sync, target, local_path, dirty_gen, closed_at_ns, obj_id)
+			VALUES (?, ?, ?, ?, ?, ?, 0, ?, '', 0, ?, ?)`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer insIno.Close()
+
+		updIno, err := tx.Prepare(`UPDATE inodes SET mode = ?, size = ?, mtime_ns = ?, ctime_ns = ?, state = ?, target = ?, local_path = '', dirty_gen = 0, closed_at_ns = ? WHERE ino = ?`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer updIno.Close()
+
+		insDent, err := tx.Prepare(`INSERT INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer insDent.Close()
+
+		delExt, err := tx.Prepare(`DELETE FROM extents WHERE ino = ?`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer delExt.Close()
+
+		insExt, err := tx.Prepare(`INSERT INTO extents (ino, file_offset, length, blob_hash) VALUES (?, ?, ?, ?)`)
+		if err != nil {
+			return 0, 0, err
+		}
+		defer insExt.Close()
+
+		for _, sp := range ordered {
+			if sp.Name == "" || sp.Name == "." || sp.Name == ".." || strings.ContainsRune(sp.Name, '/') {
+				return 0, 0, fmt.Errorf("invalid imported name %q", sp.Name)
+			}
+			mtimeNS := sp.MtimeNS
+			if mtimeNS == 0 {
+				mtimeNS = now
+			}
+			state := StateCloudOnly
+			mode := sp.Mode & 0o7777
+			if sp.Kind == KindSymlink {
+				state = StateCachedClean
+				mode = 0o777
+			} else if mode == 0 {
+				mode = 0o644
+			}
+
+			var existingIno int64
+			var existingKind InodeKind
+			lerr := lookupDent.QueryRow(sp.ParentIno, sp.Name).Scan(&existingIno, &existingKind)
+			if lerr == nil {
+				if !overwrite {
+					return 0, 0, fmt.Errorf("path %q already exists under parent %d (use --overwrite to update): %w", sp.Name, sp.ParentIno, ErrExists)
+				}
+				if existingKind != sp.Kind {
+					return 0, 0, fmt.Errorf("cannot overwrite %q: existing kind %d != imported kind %d", sp.Name, existingKind, sp.Kind)
+				}
+				if _, err := updIno.Exec(mode, sp.Size, mtimeNS, now, state, sp.Target, now, existingIno); err != nil {
+					return 0, 0, err
+				}
+				if _, err := delExt.Exec(existingIno); err != nil {
+					return 0, 0, err
+				}
+				for _, ex := range sp.Extents {
+					if _, err := insExt.Exec(existingIno, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+						return 0, 0, fmt.Errorf("import extent for %s: %w", sp.Name, err)
+					}
+				}
+			} else if errors.Is(lerr, sql.ErrNoRows) {
+				res, err := insIno.Exec(sp.Kind, mode, sp.Size, mtimeNS, now, state, sp.Target, now, newObjID())
+				if err != nil {
+					return 0, 0, err
+				}
+				ino, err := res.LastInsertId()
+				if err != nil {
+					return 0, 0, err
+				}
+				if _, err := insDent.Exec(sp.ParentIno, sp.Name, ino); err != nil {
+					return 0, 0, err
+				}
+				for _, ex := range sp.Extents {
+					if _, err := insExt.Exec(ino, ex.FileOffset, ex.Length, ex.BlobHash); err != nil {
+						return 0, 0, fmt.Errorf("import extent for %s: %w", sp.Name, err)
+					}
+				}
+			} else {
+				return 0, 0, lerr
+			}
+
+			if sp.Kind == KindSymlink {
+				importedSymlinks++
+			} else {
+				importedFiles++
+			}
+		}
+	}
+
+	if err := tx.Commit(); err != nil {
+		return 0, 0, err
+	}
+	return importedFiles, importedSymlinks, nil
+}
+
+// FinalizeImportedPacks reconciles pack blob_count and exact pack size across imported packs
+// so GC LiveRatio analysis is accurate immediately after zero-reupload backup import.
+func (s *Store) FinalizeImportedPacks(knownSizes map[string]int64) error {
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+
+	if _, err := tx.Exec(`
+		UPDATE packs
+		SET
+			blob_count = COALESCE((SELECT COUNT(*) FROM blobs b WHERE b.pack_id = packs.pack_id), 0),
+			size = MAX(size, COALESCE((SELECT MAX(b.pack_offset + b.enc_len) FROM blobs b WHERE b.pack_id = packs.pack_id), 0))`); err != nil {
+		return err
+	}
+	if len(knownSizes) > 0 {
+		upd, err := tx.Prepare(`UPDATE packs SET size = ? WHERE pack_id = ? AND ? > size`)
+		if err != nil {
+			return err
+		}
+		for pid, sz := range knownSizes {
+			if sz > 0 {
+				if _, err := upd.Exec(sz, pid, sz); err != nil {
+					_ = upd.Close()
+					return err
+				}
+			}
+		}
+		_ = upd.Close()
+	}
+	return tx.Commit()
 }
 
 func (s *Store) CreateFile(parentIno int64, name string, mode uint32) (*Inode, error) {

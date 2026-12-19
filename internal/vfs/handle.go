@@ -257,6 +257,44 @@ func (wh *WriteHandle) Flush() error {
 	return nil
 }
 
+// Sync durably flushes local staging file data to storage (fsync) and updates SQLite metadata.
+func (wh *WriteHandle) Sync() error {
+	wh.mu.Lock()
+	if wh.closed {
+		wh.mu.Unlock()
+		return nil
+	}
+	ow := wh.w
+	wh.mu.Unlock()
+
+	inoMu := wh.fs.inoLock(wh.ino)
+	inoMu.Lock()
+	defer inoMu.Unlock()
+
+	ow.mu.Lock()
+	if ow.refs <= 0 {
+		ow.mu.Unlock()
+		return nil
+	}
+	syncErr := ow.file.Sync()
+	dirty := ow.dirty
+	sz := ow.size
+	mt := ow.mtimeNS
+	ow.unsyncedByte = 0
+	ow.mu.Unlock()
+
+	if syncErr != nil {
+		return syncErr
+	}
+	if dirty {
+		if _, err := wh.fs.meta.MarkDirty(wh.ino, sz, mt, ""); err != nil && !errors.Is(err, sql.ErrNoRows) {
+			return err
+		}
+		wh.fs.invalidateExtents([]int64{wh.ino})
+	}
+	return nil
+}
+
 func (wh *WriteHandle) Close() error {
 	wh.mu.Lock()
 	if wh.closed {

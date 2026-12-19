@@ -658,6 +658,205 @@ func GetBackupSnapshotByRemoteID(ctx context.Context, st ObjectStore, masterKey 
 	return snap, nil
 }
 
+// StreamBackupSnapshot locates a backup snapshot (by explicit snapID, or newest when snapID is ""
+// or "latest", optionally filtered by prefix) and streams its entries/blobs to fn one shard at a
+// time using a bounded concurrent fetcher (O(workers * 1-shard) RAM even on 1M+ file snapshots).
+func StreamBackupSnapshot(
+	ctx context.Context,
+	st ObjectStore,
+	masterKey [32]byte,
+	snapID string,
+	prefix string,
+	fn func(shardIdx, totalShards int, shard *BackupTreeShard) error,
+) (*BackupSnapshot, error) {
+	var targetRemoteID string
+	if snapID == "" || snapID == "latest" {
+		if prefix != "" {
+			snaps, err := ListBackupSnapshots(ctx, st, masterKey)
+			if err != nil {
+				return nil, err
+			}
+			cleanPfx := strings.TrimSuffix(prefix, "/")
+			for _, s := range snaps {
+				if strings.TrimSuffix(s.RemotePrefix, "/") == cleanPfx {
+					targetRemoteID = s.RemoteID
+					snapID = s.ID
+					break
+				}
+			}
+			if targetRemoteID == "" {
+				return nil, fmt.Errorf("no backup snapshot found for prefix %q", prefix)
+			}
+		} else {
+			refs, err := ListBackupSnapshotRefs(ctx, st)
+			if err != nil {
+				return nil, err
+			}
+			if len(refs) == 0 {
+				return nil, fmt.Errorf("no backup snapshots found in vault")
+			}
+			targetRemoteID = refs[0].RemoteID
+			snapID = refs[0].ID
+		}
+	} else {
+		want := BackupSnapshotObjectPath(snapID)
+		objs, err := st.ListObjects(ctx, PrefixBackups)
+		if err != nil {
+			return nil, err
+		}
+		for _, o := range dedupLatestBackupObjects(objs) {
+			if o.Path == want {
+				targetRemoteID = o.RemoteID
+				break
+			}
+		}
+		if targetRemoteID == "" {
+			return nil, fmt.Errorf("backup snapshot %q not found", snapID)
+		}
+	}
+
+	enc, err := st.GetObject(ctx, targetRemoteID)
+	if err != nil {
+		return nil, err
+	}
+	snap, err := DecodeBackupSnapshot(masterKey, enc)
+	if err != nil {
+		return nil, err
+	}
+
+	if snap.Version != BackupSnapshotVersionMerkle {
+		sh := &BackupTreeShard{
+			Version: snap.Version,
+			Entries: snap.Entries,
+			Blobs:   snap.Blobs,
+		}
+		if err := fn(0, 1, sh); err != nil {
+			return nil, err
+		}
+		return snap, nil
+	}
+
+	totalShards := len(snap.TreeShards)
+	if totalShards == 0 {
+		return snap, nil
+	}
+
+	treeObjs, err := st.ListObjects(ctx, PrefixBackupTrees)
+	if err != nil {
+		return nil, fmt.Errorf("list backup tree shards: %w", err)
+	}
+	remoteByPath := make(map[string]string, len(treeObjs))
+	for _, o := range treeObjs {
+		remoteByPath[o.Path] = o.RemoteID
+	}
+
+	type fetchJob struct {
+		idx      int
+		hash     string
+		remoteID string
+	}
+	type fetchRes struct {
+		idx   int
+		shard *BackupTreeShard
+		err   error
+	}
+
+	// Validate all referenced shards exist before launching workers so workers own results exclusively.
+	plan := make([]fetchJob, totalShards)
+	for i, h := range snap.TreeShards {
+		rid, ok := remoteByPath[BackupTreeShardObjectPath(h)]
+		if !ok {
+			return nil, fmt.Errorf("backup snapshot %s: missing tree shard %s", snap.ID, h)
+		}
+		plan[i] = fetchJob{idx: i, hash: h, remoteID: rid}
+	}
+
+	workers := min(8, totalShards)
+	fctx, cancel := context.WithCancel(ctx)
+	defer cancel()
+
+	jobs := make(chan fetchJob, workers)
+	results := make(chan fetchRes, workers)
+
+	var wg sync.WaitGroup
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				if fctx.Err() != nil {
+					return
+				}
+				rawEnc, gerr := st.GetObject(fctx, j.remoteID)
+				if gerr != nil {
+					select {
+					case results <- fetchRes{idx: j.idx, err: fmt.Errorf("read backup tree shard %s: %w", j.hash, gerr)}:
+					case <-fctx.Done():
+					}
+					return
+				}
+				sh, derr := decodeBackupTreeShard(masterKey, j.hash, rawEnc)
+				if derr != nil {
+					select {
+					case results <- fetchRes{idx: j.idx, err: fmt.Errorf("decode backup tree shard %s: %w", j.hash, derr)}:
+					case <-fctx.Done():
+					}
+					return
+				}
+				select {
+				case results <- fetchRes{idx: j.idx, shard: sh}:
+				case <-fctx.Done():
+				}
+			}
+		}()
+	}
+
+	// Feed jobs asynchronously and close results once all workers exit (deadlock-free on early cancel).
+	var feedWG sync.WaitGroup
+	feedWG.Add(1)
+	go func() {
+		defer feedWG.Done()
+		defer close(jobs)
+		for _, j := range plan {
+			select {
+			case jobs <- j:
+			case <-fctx.Done():
+				return
+			}
+		}
+	}()
+	go func() {
+		wg.Wait()
+		close(results)
+	}()
+
+	var firstErr error
+	for res := range results {
+		if res.err != nil {
+			if firstErr == nil {
+				firstErr = res.err
+				cancel()
+			}
+			continue
+		}
+		if firstErr == nil {
+			if cerr := fn(res.idx, totalShards, res.shard); cerr != nil {
+				firstErr = cerr
+				cancel()
+			}
+		}
+	}
+	cancel()
+	feedWG.Wait()
+	if firstErr != nil {
+		return nil, firstErr
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	return snap, nil
+}
+
 // GetBackupSnapshot fetches, decrypts, and (for V2 Merkle-sharded snapshots) hydrates a backup snapshot by ID.
 func GetBackupSnapshot(ctx context.Context, st ObjectStore, masterKey [32]byte, snapID string) (*BackupSnapshot, string, error) {
 	want := BackupSnapshotObjectPath(snapID)

@@ -457,3 +457,66 @@ func TestScale50KFlatDirMetaPerformance(t *testing.T) {
 		t.Errorf("AnalyzeGCSummary allocated %.1f KiB for 50K blobs (expected < 1 MiB!)", allocKiB)
 	}
 }
+
+func TestListDirPageCursorPaginationAndQueryPlan(t *testing.T) {
+	st, err := Open(filepath.Join(t.TempDir(), "meta_page.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	dir, err := st.Mkdir(1, "flat", 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const total = 2500
+	specs := make([]OffloadNodeSpec, 0, total)
+	for i := 0; i < total; i++ {
+		specs = append(specs, OffloadNodeSpec{
+			ParentIno: dir.Ino,
+			Name:      fmt.Sprintf("item_%05d", i),
+			Kind:      KindFile,
+			Mode:      0o600,
+			State:     StateCloudOnly,
+			Size:      int64(i + 1),
+		})
+	}
+	if _, err := st.BatchCreateOffloadNodes(specs); err != nil {
+		t.Fatal(err)
+	}
+
+	plan := explainQueryPlan(t, st,
+		`SELECT d.name, `+inodeColsI+` FROM dents d JOIN inodes i ON d.child_ino = i.ino WHERE d.parent_ino = ? AND d.name > ? ORDER BY d.name LIMIT ?`,
+		dir.Ino, "item_00100", 256)
+	t.Logf("ListDirPage plan: %s", plan)
+	if strings.Contains(plan, "TEMP B-TREE") {
+		t.Fatalf("ListDirPage should use dents PK order without temp B-tree sort, got: %s", plan)
+	}
+
+	var got []string
+	after := ""
+	pages := 0
+	for {
+		page, err := st.ListDirPage(dir.Ino, after, 317)
+		if err != nil {
+			t.Fatal(err)
+		}
+		pages++
+		for _, e := range page {
+			got = append(got, e.Name)
+		}
+		if len(page) < 317 {
+			break
+		}
+		after = page[len(page)-1].Name
+	}
+	if len(got) != total {
+		t.Fatalf("ListDirPage collected %d entries, want %d (pages=%d)", len(got), total, pages)
+	}
+	for i := 0; i < total; i++ {
+		want := fmt.Sprintf("item_%05d", i)
+		if got[i] != want {
+			t.Fatalf("entry %d = %q, want %q", i, got[i], want)
+		}
+	}
+}

@@ -145,7 +145,7 @@ func usage() {
 Commands:
   init     Initialize or join an encrypted vault (--master-key to join)
   mount    Mount the virtual cloud drive (FSKit / FUSE3 / WinFsp / NFS)
-  cloud    Cloud mode operations (offload | restore | list | jobs | pin | unpin | evict | flush | rm | purge | snap | db)
+  cloud    Cloud mode operations (offload | restore | list | jobs | pin | unpin | evict | flush | rm | purge | snap | db | import-backup)
   sync     Sync mode & multi-device CRDT (add | list | remove | now | run | devices | conflicts | resolve | checkpoint)
   backup   Backup mode one-way snapshots (add | list | remove | run | snapshots | restore | delete)
   status   Show vault, cache, sync, and registered folder status
@@ -245,8 +245,9 @@ Subcommands:
   flush     Pack & upload all pending dirty writes now and wait
   rm        Fast atomic delete of a file or subtree (-r for directories)
   purge     Delete a path from live tree AND all snapshots, then scrub cloud packs
-  snap      Manage instant read-only VFS snapshots (create | list | delete)
-  db        Cloud metadata disaster recovery (backup | recover)`)
+  snap           Manage instant read-only VFS snapshots (create | list | delete)
+  db             Cloud metadata disaster recovery (backup | recover)
+  import-backup  Zero-reupload import of a cloud backup snapshot into Cloud Drive meta.db`)
 }
 
 func runCloud(args []string) error {
@@ -284,6 +285,8 @@ func runCloud(args []string) error {
 		return runSnap(subArgs)
 	case "db":
 		return runCloudDB(subArgs)
+	case "import-backup":
+		return runImportBackup(subArgs)
 	default:
 		return fmt.Errorf("unknown cloud subcommand %q (run 'hollow cloud --help')", sub)
 	}
@@ -770,6 +773,65 @@ func runRecover(args []string) error {
 	}
 	fmt.Printf("recovered %s (%d cloud files ready) into %s in %.2fs\n",
 		snap.Name, cloudFiles, *dataDir, time.Since(t0).Seconds())
+	return nil
+}
+
+func runImportBackup(args []string) error {
+	fs := flag.NewFlagSet("cloud import-backup", flag.ExitOnError)
+	dataDir := fs.String("data-dir", defaultDataDir(), "target Cloud Drive vault data directory (must be unmounted)")
+	destPath := fs.String("dest", "/", "destination directory inside the Cloud Drive")
+	prefix := fs.String("prefix", "", "optional backup remote prefix filter when importing latest snapshot")
+	overwrite := fs.Bool("overwrite", false, "overwrite existing files/symlinks at the destination path")
+	asJSON := fs.Bool("json", false, "output JSON")
+	_ = fs.Parse(args)
+
+	if vfsSockAlive(*dataDir) {
+		return fmt.Errorf("vault at %s is currently mounted; unmount it before running import-backup", *dataDir)
+	}
+	snapID := "latest"
+	if fs.NArg() >= 1 {
+		snapID = fs.Arg(0)
+	}
+	cfg, masterKey, err := loadConfig(*dataDir)
+	if err != nil {
+		return err
+	}
+	ctx := context.Background()
+	be, err := openBackend(ctx, cfg)
+	if err != nil {
+		return err
+	}
+	m, err := meta.Open(filepath.Join(*dataDir, "meta.db"))
+	if err != nil {
+		return err
+	}
+	defer m.Close()
+
+	var lastLog time.Time
+	res, err := vfs.ImportBackupSnapshot(ctx, masterKey, be, m, vfs.ImportBackupOptions{
+		SnapshotID: snapID,
+		Prefix:     *prefix,
+		DestPath:   *destPath,
+		Overwrite:  *overwrite,
+		OnProgress: func(done, total, files int) {
+			if *asJSON || total <= 1 {
+				return
+			}
+			if done == total || time.Since(lastLog) >= 3*time.Second {
+				lastLog = time.Now()
+				fmt.Fprintf(os.Stderr, "import-backup: %d/%d shards (%d files)...\n", done, total, files)
+			}
+		},
+	})
+	if err != nil {
+		return err
+	}
+	if *asJSON {
+		return printJSON(res)
+	}
+	fmt.Printf("imported backup %s (%s) -> %s: files=%d dirs=%d symlinks=%d bytes=%.2f GiB packs=%d blobs=%d shards=%d in %.1fs\n",
+		res.SnapshotID, res.RemotePrefix, res.DestPath, res.Files, res.Dirs, res.Symlinks,
+		float64(res.Bytes)/(1<<30), res.Packs, res.Blobs, res.Shards, float64(res.DurationMS)/1000)
 	return nil
 }
 
