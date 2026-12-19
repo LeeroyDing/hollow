@@ -185,6 +185,7 @@ type Inode struct {
 	BaseRev      string // HeadRev frozen on clean->dirty transition for causal conflict detection
 	ConflictRev  string // non-empty iff this inode is a projected MVR content conflict copy
 	ConflictKind string // "", "content", "name", "case"
+	Nlink        int    // optional live hard-link count (0 means default: 2 for dirs, 1 for files/symlinks)
 }
 
 type StagedRef struct {
@@ -201,6 +202,7 @@ type RemovedInode struct {
 	MergedObjs   string
 	ConflictRev  string
 	ConflictKind string
+	StillLinked  bool // true if other hard links still reference Ino (inode & staging must be kept!)
 }
 
 type DirEntry struct {
@@ -1152,6 +1154,64 @@ func (s *Store) Unlink(parentIno int64, name string) (int64, error) {
 	return info.Ino, err
 }
 
+// Link creates a POSIX hard link named (parentIno, name) pointing to existing non-directory targetIno.
+// Returns ErrExists if (parentIno, name) already exists (atomic no-overwrite publish semantics).
+func (s *Store) Link(parentIno int64, name string, targetIno int64) (*Inode, error) {
+	if name == "" || name == "." || name == ".." || strings.ContainsRune(name, '/') {
+		return nil, fmt.Errorf("invalid name %q", name)
+	}
+	tx, err := s.wdb.Begin()
+	if err != nil {
+		return nil, err
+	}
+	defer tx.Rollback()
+
+	var pKind InodeKind
+	if err := tx.QueryRow(`SELECT kind FROM inodes WHERE ino = ?`, parentIno).Scan(&pKind); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return nil, ErrNotFound
+		}
+		return nil, err
+	}
+	if pKind != KindDir {
+		return nil, ErrNotDir
+	}
+
+	node, err := scanInode(tx.QueryRow(`SELECT `+inodeCols+` FROM inodes WHERE ino = ?`, targetIno))
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, ErrNotFound
+	}
+	if err != nil {
+		return nil, err
+	}
+	if node.Kind == KindDir {
+		return nil, ErrIsDir
+	}
+
+	var existing int64
+	if err := tx.QueryRow(`SELECT child_ino FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name).Scan(&existing); err == nil {
+		return nil, ErrExists
+	} else if !errors.Is(err, sql.ErrNoRows) {
+		return nil, err
+	}
+
+	if _, err := tx.Exec(`INSERT INTO dents (parent_ino, name, child_ino) VALUES (?, ?, ?)`, parentIno, name, targetIno); err != nil {
+		return nil, err
+	}
+	now := time.Now().UnixNano()
+	_, _ = tx.Exec(`UPDATE inodes SET ctime_ns = ? WHERE ino = ?`, now, targetIno)
+	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
+	node.CtimeNS = now
+	_ = tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE child_ino = ?`, targetIno).Scan(&node.Nlink)
+	if node.Nlink < 1 {
+		node.Nlink = 1
+	}
+	if err := tx.Commit(); err != nil {
+		return nil, err
+	}
+	return &node, nil
+}
+
 func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
@@ -1174,10 +1234,19 @@ func (s *Store) UnlinkWithInfo(parentIno int64, name string) (RemovedInode, erro
 	if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, parentIno, name); err != nil {
 		return RemovedInode{}, err
 	}
-	if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, rem.Ino); err != nil {
+	now := time.Now().UnixNano()
+	var remLinks int
+	if err := tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE child_ino = ?`, rem.Ino).Scan(&remLinks); err != nil {
 		return RemovedInode{}, err
 	}
-	now := time.Now().UnixNano()
+	if remLinks > 0 {
+		rem.StillLinked = true
+		_, _ = tx.Exec(`UPDATE inodes SET ctime_ns = ? WHERE ino = ?`, now, rem.Ino)
+	} else {
+		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, rem.Ino); err != nil {
+			return RemovedInode{}, err
+		}
+	}
 	_, _ = tx.Exec(`UPDATE inodes SET mtime_ns = ?, ctime_ns = ? WHERE ino = ?`, now, now, parentIno)
 	return rem, tx.Commit()
 }
@@ -1225,6 +1294,10 @@ func (s *Store) Rename(oldParent int64, oldName string, newParent int64, newName
 }
 
 func (s *Store) RenameWithInfo(oldParent int64, oldName string, newParent int64, newName string) (replaced RemovedInode, err error) {
+	return s.RenameWithOptions(oldParent, oldName, newParent, newName, false)
+}
+
+func (s *Store) RenameWithOptions(oldParent int64, oldName string, newParent int64, newName string, noReplace bool) (replaced RemovedInode, err error) {
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return RemovedInode{}, err
@@ -1246,6 +1319,9 @@ func (s *Store) RenameWithInfo(oldParent int64, oldName string, newParent int64,
 	err = tx.QueryRow(`SELECT d.child_ino, i.kind, i.state, i.local_path, i.obj_id, i.merged_objs, i.conflict_rev, i.conflict_kind FROM dents d JOIN inodes i ON d.child_ino=i.ino WHERE d.parent_ino=? AND d.name=?`,
 		newParent, newName).Scan(&dst.Ino, &dstKind, &dst.State, &dst.LocalPath, &dst.ObjID, &dst.MergedObjs, &dst.ConflictRev, &dst.ConflictKind)
 	if err == nil {
+		if noReplace {
+			return RemovedInode{}, ErrExists
+		}
 		if dst.Ino == child {
 			return RemovedInode{}, nil
 		}
@@ -1259,8 +1335,16 @@ func (s *Store) RenameWithInfo(oldParent int64, oldName string, newParent int64,
 		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino = ? AND name = ?`, newParent, newName); err != nil {
 			return RemovedInode{}, err
 		}
-		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dst.Ino); err != nil {
-			return RemovedInode{}, err
+		var remLinks int
+		if dstKind != KindDir {
+			_ = tx.QueryRow(`SELECT COUNT(*) FROM dents WHERE child_ino = ?`, dst.Ino).Scan(&remLinks)
+		}
+		if remLinks > 0 {
+			dst.StillLinked = true
+		} else {
+			if _, err := tx.Exec(`DELETE FROM inodes WHERE ino = ?`, dst.Ino); err != nil {
+				return RemovedInode{}, err
+			}
 		}
 		replaced = dst
 	} else if !errors.Is(err, sql.ErrNoRows) {
@@ -1347,6 +1431,7 @@ func (s *Store) GetExtents(ino int64) ([]ExtentWithBlob, error) {
 func scanDirtyFiles(rows *sql.Rows) ([]DirtyFile, error) {
 	defer rows.Close()
 	var out []DirtyFile
+	seen := make(map[int64]struct{})
 	for rows.Next() {
 		var df DirtyFile
 		var pinned, evict int
@@ -1356,6 +1441,11 @@ func scanDirtyFiles(rows *sql.Rows) ([]DirtyFile, error) {
 			&df.Inode.ObjID, &df.Inode.MergedObjs, &df.Inode.HeadRev, &df.Inode.BaseRev, &df.Inode.ConflictRev, &df.Inode.ConflictKind); err != nil {
 			return nil, err
 		}
+		if _, dup := seen[df.Inode.Ino]; dup {
+			// Hard-linked dirty inode appears once per dent; only schedule it once for packing.
+			continue
+		}
+		seen[df.Inode.Ino] = struct{}{}
 		df.Inode.Pinned = pinned != 0
 		df.Inode.EvictOnSync = evict != 0
 		out = append(out, df)
@@ -2601,7 +2691,7 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 	rows, err := tx.Query(`
 		WITH RECURSIVE tree(ino) AS (
 			SELECT ?
-			UNION ALL
+			UNION
 			SELECT d.child_ino FROM dents d JOIN tree t ON d.parent_ino = t.ino
 		)
 		SELECT i.ino, i.kind, i.state, i.local_path FROM inodes i JOIN tree t ON i.ino = t.ino`, rootIno)
@@ -2609,6 +2699,7 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 		return nil, 0, err
 	}
 	var inos []int64
+	var candRefs []StagedRef
 	for rows.Next() {
 		var id int64
 		var kind InodeKind
@@ -2619,7 +2710,7 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 		if kind == KindDir {
 			dirCount++
 		} else {
-			refs = append(refs, StagedRef{Ino: id, State: st, LocalPath: lp})
+			candRefs = append(candRefs, StagedRef{Ino: id, State: st, LocalPath: lp})
 		}
 	}
 	rows.Close()
@@ -2629,6 +2720,7 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 	if _, err := tx.Exec(`DELETE FROM dents WHERE child_ino = ?`, rootIno); err != nil {
 		return nil, 0, err
 	}
+	// First delete all directory entries inside the subtree across all batches.
 	for start := 0; start < len(inos); start += sqlBatchSize {
 		end := min(start+sqlBatchSize, len(inos))
 		chunk := inos[start:end]
@@ -2640,8 +2732,34 @@ func (s *Store) DeleteSubtreeWithStats(rootIno int64) (refs []StagedRef, dirCoun
 		if _, err := tx.Exec(`DELETE FROM dents WHERE parent_ino IN (`+ph+`)`, args...); err != nil {
 			return nil, 0, err
 		}
-		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino IN (`+ph+`)`, args...); err != nil {
+	}
+	// Preserve any inode that still has an external hard link outside the deleted subtree.
+	stillLinked := make(map[int64]bool)
+	for start := 0; start < len(inos); start += sqlBatchSize {
+		end := min(start+sqlBatchSize, len(inos))
+		chunk := inos[start:end]
+		args := make([]any, len(chunk))
+		for i, id := range chunk {
+			args[i] = id
+		}
+		ph := placeholders(len(chunk))
+		lrows, lerr := tx.Query(`SELECT DISTINCT child_ino FROM dents WHERE child_ino IN (`+ph+`)`, args...)
+		if lerr == nil {
+			for lrows.Next() {
+				var live int64
+				if lrows.Scan(&live) == nil {
+					stillLinked[live] = true
+				}
+			}
+			lrows.Close()
+		}
+		if _, err := tx.Exec(`DELETE FROM inodes WHERE ino IN (`+ph+`) AND NOT EXISTS (SELECT 1 FROM dents WHERE child_ino = inodes.ino)`, args...); err != nil {
 			return nil, 0, err
+		}
+	}
+	for _, r := range candRefs {
+		if !stillLinked[r.Ino] {
+			refs = append(refs, r)
 		}
 	}
 	if parentIno > 0 {

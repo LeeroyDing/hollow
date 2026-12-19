@@ -660,6 +660,19 @@ func (f *cgoFS) Rename(oldpath, newpath string) int {
 	return cgoErr(f.hfs.Rename(op, on, np, nn))
 }
 
+func (f *cgoFS) Link(oldpath, newpath string) int {
+	target, err := f.hfs.LookupPath(oldpath)
+	if err != nil {
+		return cgoErr(err)
+	}
+	pIno, name, err := f.parentAndName(newpath)
+	if err != nil {
+		return cgoErr(err)
+	}
+	_, err = f.hfs.Link(pIno, name, target.Ino)
+	return cgoErr(err)
+}
+
 func (f *cgoFS) Symlink(target, newpath string) int {
 	pIno, name, err := f.parentAndName(newpath)
 	if err != nil {

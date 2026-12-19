@@ -296,3 +296,116 @@ func TestFastCDCMixedPackCoalescingAndNoDRAMPollution(t *testing.T) {
 		t.Fatalf("random 16 KiB point read over-fetched %.1f KiB (want <= 600 KiB)", float64(randDL)/1024)
 	}
 }
+
+// Regression test for POSIX hard-link immutable atomic publish (create tmp#1 -> write -> fsync ->
+// link(tmp#1, final) -> EEXIST on duplicate -> unlink(tmp#1) -> FlushAll -> evict -> cold read)
+// plus RenameEx(noReplace=true).
+func TestHardLinkAtomicPublishAndRenameNoReplace(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+
+	c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetMinFreeBytes(0)
+	be, err := store.NewLocalDir(filepath.Join(dir, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 0x33
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs := New(DefaultConfig(), pcfg, mk, m, c, be)
+
+	tenant, err := fs.Mkdir(1, "tenant", 0o700)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// 1. Write payload into tmp#1, fsync, close, hard-link to final hash, unlink tmp#1!
+	payload, _ := crypto.RandomBytes(32 * 1024)
+	tmpNode, err := fs.CreateFile(tenant.Ino, "deadbeef#1", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh, err := fs.OpenWrite(ctx, tmpNode.Ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := wh.WriteAtContext(ctx, payload, 0); err != nil {
+		t.Fatal(err)
+	}
+	if err := wh.Sync(); err != nil {
+		t.Fatal(err)
+	}
+	if err := wh.Close(); err != nil {
+		t.Fatal(err)
+	}
+
+	linked, err := fs.Link(tenant.Ino, "deadbeef", tmpNode.Ino)
+	if err != nil {
+		t.Fatalf("Link(tmp -> final): %v", err)
+	}
+	if linked.Ino != tmpNode.Ino || linked.Nlink != 2 {
+		t.Fatalf("unexpected linked inode: ino=%d want %d, nlink=%d want 2", linked.Ino, tmpNode.Ino, linked.Nlink)
+	}
+
+	// Unlinking tmp#1 MUST preserve inode + staging file because "deadbeef" still links to it!
+	if err := fs.Unlink(tenant.Ino, "deadbeef#1"); err != nil {
+		t.Fatalf("Unlink(tmp#1): %v", err)
+	}
+	if _, err := fs.Lookup(tenant.Ino, "deadbeef#1"); err != meta.ErrNotFound {
+		t.Fatalf("expected ErrNotFound for unlinked tmp#1, got %v", err)
+	}
+	finalNode, err := fs.Lookup(tenant.Ino, "deadbeef")
+	if err != nil || finalNode.Ino != tmpNode.Ino {
+		t.Fatalf("final hardlink vanished after unlinking tmp#1: node=%+v err=%v", finalNode, err)
+	}
+
+	// 2. Duplicate publish via Link MUST fail atomically with ErrExists without overwriting!
+	dupTmp, err := fs.CreateFile(tenant.Ino, "deadbeef#2", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wh2, _ := fs.OpenWrite(ctx, dupTmp.Ino)
+	_, _ = wh2.WriteAtContext(ctx, []byte("different"), 0)
+	_ = wh2.Close()
+	if _, err := fs.Link(tenant.Ino, "deadbeef", dupTmp.Ino); err != meta.ErrExists {
+		t.Fatalf("expected ErrExists on duplicate hard-link, got %v", err)
+	}
+	// Cleaning up duplicate tmp#2 (nlink==1 -> 0) deletes its staging without touching "deadbeef".
+	if err := fs.Unlink(tenant.Ino, "deadbeef#2"); err != nil {
+		t.Fatalf("Unlink(deadbeef#2): %v", err)
+	}
+
+	// 3. RenameEx(noReplace=true) must return ErrExists when destination exists.
+	other, err := fs.CreateFile(tenant.Ino, "other.bin", 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := fs.RenameEx(tenant.Ino, "other.bin", tenant.Ino, "deadbeef", true); err != meta.ErrExists {
+		t.Fatalf("expected ErrExists on RenameEx(noReplace=true), got %v", err)
+	}
+	_ = fs.Unlink(tenant.Ino, "other.bin")
+	_ = other
+
+	// 4. Flush to cloud, evict local cache completely, and verify bit-exact cloud readback!
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatalf("FlushAll: %v", err)
+	}
+	if _, _, err := fs.Evict("/"); err != nil {
+		t.Fatalf("Evict: %v", err)
+	}
+	got := make([]byte, len(payload))
+	if n, err := fs.ReadAt(ctx, finalNode.Ino, got, 0); err != nil || n != len(payload) || !bytes.Equal(got, payload) {
+		t.Fatalf("cloud readback after hardlink atomic publish failed: n=%d err=%v match=%v", n, err, bytes.Equal(got, payload))
+	}
+}

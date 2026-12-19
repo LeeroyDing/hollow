@@ -1040,6 +1040,20 @@ func (f *FS) CreateFile(parent int64, name string, mode uint32) (*meta.Inode, er
 	return n, nil
 }
 
+// Link creates a POSIX hard link (parent, name) -> targetIno (atomic EEXIST if name already exists).
+func (f *FS) Link(parent int64, name string, targetIno int64) (*meta.Inode, error) {
+	if isSnapIno(parent) || isBackupIno(parent) || isSnapIno(targetIno) || isBackupIno(targetIno) ||
+		(parent == 1 && (name == ".snapshots" || name == ".backups")) {
+		return nil, meta.ErrReadOnly
+	}
+	n, err := f.meta.Link(parent, name, targetIno)
+	if err != nil {
+		return nil, err
+	}
+	f.invalidateDirCache()
+	return n, nil
+}
+
 func (f *FS) Unlink(parent int64, name string) error {
 	if isSnapIno(parent) || isBackupIno(parent) || (parent == 1 && (name == ".snapshots" || name == ".backups")) {
 		return meta.ErrReadOnly
@@ -1049,6 +1063,12 @@ func (f *FS) Unlink(parent int64, name string) error {
 	removed, err := f.meta.UnlinkWithInfo(parent, name)
 	if err != nil {
 		return err
+	}
+	if removed.StillLinked {
+		// Another hard link still references this inode (e.g. atomic link(tmp, dst) + unlink(tmp)):
+		// keep inode metadata, extents, and local staging file completely intact!
+		f.invalidateDirCache()
+		return nil
 	}
 	mu := f.inoLock(removed.Ino)
 	mu.Lock()
@@ -1080,6 +1100,10 @@ func (f *FS) Rmdir(parent int64, name string) error {
 }
 
 func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName string) error {
+	return f.RenameEx(oldParent, oldName, newParent, newName, false)
+}
+
+func (f *FS) RenameEx(oldParent int64, oldName string, newParent int64, newName string, noReplace bool) error {
 	if isSnapIno(oldParent) || isSnapIno(newParent) || isBackupIno(oldParent) || isBackupIno(newParent) ||
 		(oldParent == 1 && (oldName == ".snapshots" || oldName == ".backups")) ||
 		(newParent == 1 && (newName == ".snapshots" || newName == ".backups")) {
@@ -1089,13 +1113,13 @@ func (f *FS) Rename(oldParent int64, oldName string, newParent int64, newName st
 	if f.syncEng != nil {
 		moving, _ = f.meta.Lookup(oldParent, oldName)
 	}
-	replaced, err := f.meta.RenameWithInfo(oldParent, oldName, newParent, newName)
+	replaced, err := f.meta.RenameWithOptions(oldParent, oldName, newParent, newName, noReplace)
 	if err != nil {
 		return err
 	}
 	f.invalidateDirCache()
 	f.syncOnRename(moving, replaced, newParent, newName)
-	if replaced.Ino != 0 {
+	if replaced.Ino != 0 && !replaced.StillLinked {
 		mu := f.inoLock(replaced.Ino)
 		mu.Lock()
 		defer mu.Unlock()

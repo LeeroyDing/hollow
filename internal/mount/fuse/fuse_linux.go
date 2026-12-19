@@ -72,6 +72,7 @@ var (
 	_ fs.NodeUnlinker   = (*node)(nil)
 	_ fs.NodeRmdirer    = (*node)(nil)
 	_ fs.NodeRenamer    = (*node)(nil)
+	_ fs.NodeLinker     = (*node)(nil)
 	_ fs.NodeSymlinker  = (*node)(nil)
 	_ fs.NodeReadlinker = (*node)(nil)
 	_ fs.NodeSetattrer  = (*node)(nil)
@@ -122,7 +123,11 @@ func fillAttr(n *meta.Inode, out *fuse.Attr) {
 		out.Nlink = 1
 	default:
 		out.Mode = syscall.S_IFREG | (n.Mode & 0o7777)
-		out.Nlink = 1
+		if n.Nlink > 0 {
+			out.Nlink = uint32(n.Nlink)
+		} else {
+			out.Nlink = 1
+		}
 	}
 }
 
@@ -331,7 +336,24 @@ func (n *node) Rename(ctx context.Context, name string, newParent fs.InodeEmbedd
 	if !ok {
 		return syscall.EINVAL
 	}
-	return toErrno(n.hfs.Rename(n.ino, name, np.ino, newName))
+	const renameNoReplace = 1
+	if flags&^uint32(renameNoReplace) != 0 {
+		return syscall.EINVAL
+	}
+	return toErrno(n.hfs.RenameEx(n.ino, name, np.ino, newName, (flags&renameNoReplace) != 0))
+}
+
+func (n *node) Link(ctx context.Context, target fs.InodeEmbedder, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
+	tn, ok := target.(*node)
+	if !ok {
+		return nil, syscall.EINVAL
+	}
+	m, err := n.hfs.Link(n.ino, name, tn.ino)
+	if err != nil {
+		return nil, toErrno(err)
+	}
+	fillAttr(m, &out.Attr)
+	return n.newChild(ctx, m), 0
 }
 
 func (n *node) Symlink(ctx context.Context, target, name string, out *fuse.EntryOut) (*fs.Inode, syscall.Errno) {
