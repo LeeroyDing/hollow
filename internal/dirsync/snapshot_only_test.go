@@ -12,6 +12,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strconv"
+	"strings"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -656,5 +657,47 @@ func TestSnapshotOnlyScaleMemoryBudget(t *testing.T) {
 	}
 	if peakAlloc.Load() > 128<<20 {
 		t.Fatalf("peak HeapAlloc exceeded 128 MiB budget: %.1f MiB", float64(peakAlloc.Load())/(1024*1024))
+	}
+}
+
+func TestBuildOneSnapshotShardUsesBucketIndex(t *testing.T) {
+	st, err := openStateDB(filepath.Join(t.TempDir(), "dirsync.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+
+	for _, stepCount := range []int{1, 8} {
+		args := make([]any, 0, 1+stepCount)
+		args = append(args, "jush-blobs")
+		ph := make([]string, stepCount)
+		for i := 0; i < stepCount; i++ {
+			ph[i] = "?"
+			args = append(args, i)
+		}
+		q := fmt.Sprintf(`EXPLAIN QUERY PLAN
+			SELECT rel_path, kind, mode, size, mtime_ns, content_hash, target, extents_json
+			FROM snapshot_entries
+			WHERE folder_id = ? AND bucket512 IN (%s)`, strings.Join(ph, ","))
+		rows, err := st.db.Query(q, args...)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var plan []string
+		for rows.Next() {
+			var id, parent, notused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &notused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			plan = append(plan, detail)
+		}
+		rows.Close()
+		joined := strings.Join(plan, " | ")
+		t.Logf("stepCount=%d plan: %s", stepCount, joined)
+		if !strings.Contains(joined, "idx_snap_ent_b512") {
+			t.Fatalf("expected idx_snap_ent_b512 in query plan, got: %s", joined)
+		}
 	}
 }

@@ -944,11 +944,13 @@ func (m *Manager) buildOneSnapshotShard(
 		ph.WriteByte('?')
 		args = append(args, shardIdx+i*fanout)
 	}
+	// Omit SQL ORDER BY rel_path so SQLite always uses idx_snap_ent_b512 (folder_id, bucket512)
+	// instead of falling back to the primary key (folder_id, rel_path) and full-scanning 1M+ rows
+	// once per shard; sort the single shard's entries in Go instead.
 	q := fmt.Sprintf(`
 		SELECT rel_path, kind, mode, size, mtime_ns, content_hash, target, extents_json
 		FROM snapshot_entries
-		WHERE folder_id = ? AND bucket512 IN (%s)
-		ORDER BY rel_path`, ph.String())
+		WHERE folder_id = ? AND bucket512 IN (%s)`, ph.String())
 
 	rows, err := m.state.db.Query(q, args...)
 	if err != nil {
@@ -996,6 +998,10 @@ func (m *Manager) buildOneSnapshotShard(
 	}
 	// Release the single SQLite pool connection BEFORE issuing blobLookup queries!
 	_ = rows.Close()
+
+	sort.Slice(entries, func(i, j int) bool {
+		return entries[i].RelPath < entries[j].RelPath
+	})
 
 	blobs := make(map[string]hsync.BlobRecord)
 	for _, ent := range entries {
