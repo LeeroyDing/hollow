@@ -214,4 +214,4 @@ All 4 tools run offline on **Linux FUSE3** with client-side E2EE enabled against
 ## Testing & License
 
 - [Testing Architecture](docs/testing.md) — 3-tier gate (`make test-fast`, `make test-gate`, `make test-coverage`, plus live FSKit, WinFsp, and Google Drive suites).
-- Released under the [MIT License](LICENSE).
+- Released under the [MIT + NO CLAUDE License (MITNC-1.0)](LICENSE) (`LicenseRef-MITNC-1.0`).
