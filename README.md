@@ -1,5 +1,11 @@
 # Hollow
 
+[![CI](https://github.com/wspl/hollow/actions/workflows/ci.yml/badge.svg)](https://github.com/wspl/hollow/actions/workflows/ci.yml)
+[![Release](https://img.shields.io/github/v/release/wspl/hollow)](https://github.com/wspl/hollow/releases/latest)
+[![Platforms](https://img.shields.io/badge/platforms-macOS%20%7C%20Linux%20%7C%20Windows-blue)](#platform-mount-drivers)
+[![Go](https://img.shields.io/github/go-mod/go-version/wspl/hollow)](go.mod)
+[![License: MITNC-1.0](https://img.shields.io/badge/License-MITNC--1.0-red.svg)](LICENSE)
+
 Local-first, end-to-end encrypted cloud storage engine in Go for high-latency clouds (e.g. Google Drive) with **zero backend server**.
 
 All devices share **one encrypted vault** with global BLAKE3 deduplication across on-demand cloud drives, native sync folders, and one-way encrypted backups.
