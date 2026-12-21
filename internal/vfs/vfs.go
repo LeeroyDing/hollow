@@ -1398,21 +1398,20 @@ const (
 	fileRunMaxCacheFileSz  = 64 * 1024 * 1024
 )
 
-// fileRunCacheMaxBytes scales the cacheable multi-extent file size limit with SSD cache capacity
-// (8 MiB floor on small caches, up to 64 MiB on multi-GiB caches) so medium-large assets
-// (e.g. 10-50 MiB images, PDFs, audio) can promote into SSD cache via S3-GDSF/Ghost while
-// multi-GiB streaming media continues to bypass SSD via KindSeqStream.
+// fileRunCacheMaxBytes scales the cacheable multi-extent file size limit with SSD cache capacity:
+//   - tiny caches (<= 32 MiB): cap/8 (<= 12.5% of SSD so one medium file never flushes small caches)
+//   - standard caches (64-256 MiB): 8 MiB
+//   - multi-GiB caches (512 MiB -> 16 MiB, 1 GiB -> 32 MiB, >= 2 GiB -> 64 MiB)
+// Medium-large assets (10-64 MiB) enter SSD (directly if < 1 MiB chunks, or via Ghost on 2nd touch
+// if >= 1 MiB blobs), while giant streaming media (> 64 MiB) continues bypassing SSD via KindSeqStream.
 func (f *FS) fileRunCacheMaxBytes() int64 {
-	lim := int64(fileRunNormalMaxFileSz)
-	if maxB := f.cache.MaxBytes(); maxB > 0 {
-		if scaled := maxB / 32; scaled > lim {
-			lim = scaled
-		}
+	maxB := f.cache.MaxBytes()
+	if maxB <= 0 {
+		return fileRunNormalMaxFileSz
 	}
-	if lim > fileRunMaxCacheFileSz {
-		lim = fileRunMaxCacheFileSz
-	}
-	return lim
+	floor := min(int64(fileRunNormalMaxFileSz), maxB/8)
+	scaled := min(int64(fileRunMaxCacheFileSz), maxB/32)
+	return max(floor, scaled)
 }
 
 func extentsEndSize(exts []meta.ExtentWithBlob) int64 {
@@ -2050,12 +2049,16 @@ func (f *FS) scheduleSequentialPrefetch(exts []meta.ExtentWithBlob, startIdx int
 			}
 			plannedBytes += pRaw
 			launched++
+			putKind := cache.KindSeqStream
+			if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
+				putKind = cache.KindNormal
+			}
 			packID, remoteID, blobs := b.PackID, b.RemoteID, pBlobs
 			if !f.launchPrefetch(func(baseCtx context.Context) {
 				defer f.releasePackInFlight(packID)
 				ctx, cancel := context.WithTimeout(baseCtx, 3*time.Minute)
 				defer cancel()
-				_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, cache.KindSeqStream, 0, "")
+				_, _ = f.fetchWholePack(ctx, packID, remoteID, blobs, putKind, 0, "")
 			}) {
 				f.releasePackInFlight(packID)
 				return
@@ -2509,7 +2512,11 @@ func (f *FS) readFromBlob(ctx context.Context, ino int64, parentIno int64, exts 
 			ramCap := f.cache.RAMCap()
 			pRaw := packRawBytes(pBlobs)
 			if ramCap > 0 && pRaw <= ramCap && fileOwnsPackMajority(exts, b.PackID, pRaw) {
-				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, cache.KindSeqStream, 0, ""); perr == nil {
+				putKind := cache.KindSeqStream
+				if extentsEndSize(exts) <= f.fileRunCacheMaxBytes() {
+					putKind = cache.KindNormal
+				}
+				if fetched, perr := f.fetchWholePack(ctx, b.PackID, b.RemoteID, pBlobs, putKind, 0, ""); perr == nil {
 					if n, hit, rerr := f.cache.ReadBlob(b.Hash, offInBlob, dest); rerr == nil && hit {
 						return n, nil
 					}
@@ -2925,7 +2932,6 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 					if err != nil {
 						continue
 					}
-					_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
 					outMu.Lock()
 					out[b.Hash] = raw
 					outMu.Unlock()
@@ -2933,6 +2939,24 @@ func (f *FS) fetchWholePack(ctx context.Context, packID, remoteID string, blobs 
 			}()
 		}
 		wg.Wait()
+
+		// Insert decrypted blobs AFTER all workers finish (reverse order, triggerHash last) so
+		// forward sequential readers never race ahead of mid-decryption neighbors and the trigger
+		// blob lands at the MRU front of DRAM.
+		for i := len(missing) - 1; i >= 0; i-- {
+			b := missing[i]
+			if triggerHash != "" && b.Hash == triggerHash {
+				continue
+			}
+			if raw, ok := out[b.Hash]; ok {
+				_ = f.cache.PutBlobWithKind(b.Hash, raw, kind)
+			}
+		}
+		if triggerHash != "" {
+			if raw, ok := out[triggerHash]; ok {
+				_ = f.cache.PutBlobWithKind(triggerHash, raw, kind)
+			}
+		}
 
 		if kind != cache.KindSeqStream {
 			evBytes := f.cache.EvictedBytes()

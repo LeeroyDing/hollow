@@ -3,10 +3,12 @@ package control
 import (
 	"bytes"
 	"context"
+	"fmt"
 	"net/http"
 	"os"
 	"path/filepath"
 	"runtime"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -14,8 +16,31 @@ import (
 	"github.com/wspl/hollow/internal/meta"
 	"github.com/wspl/hollow/internal/pack"
 	"github.com/wspl/hollow/internal/store"
+	hsync "github.com/wspl/hollow/internal/sync"
 	"github.com/wspl/hollow/internal/vfs"
 )
+
+type spyControlBackend struct {
+	*store.LocalDir
+	getRangeCalls atomic.Int64
+	listObjCalls  atomic.Int64
+	listPackCalls atomic.Int64
+}
+
+func (s *spyControlBackend) GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error) {
+	s.getRangeCalls.Add(1)
+	return s.LocalDir.GetRange(ctx, remoteID, offset, length)
+}
+
+func (s *spyControlBackend) ListObjects(ctx context.Context, prefix string) ([]store.SnapshotInfo, error) {
+	s.listObjCalls.Add(1)
+	return s.LocalDir.ListObjects(ctx, prefix)
+}
+
+func (s *spyControlBackend) ListPacks(ctx context.Context) ([]store.SnapshotInfo, error) {
+	s.listPackCalls.Add(1)
+	return s.LocalDir.ListPacks(ctx)
+}
 
 func TestControlServerAndClientAllEndpoints(t *testing.T) {
 	ctx := context.Background()
@@ -220,5 +245,114 @@ func TestControlServerAndClientAllEndpoints(t *testing.T) {
 	}
 	if confs, err := cli2.SyncConflicts(); err != nil || len(confs) != 0 {
 		t.Fatalf("SyncConflicts: %+v err=%v", confs, err)
+	}
+}
+
+// TestControlStatusZeroCloudNetworkWithCoexistingBackupShards verifies end-to-end via the UDS
+// HTTP control API that `hollow status` issues EXACTLY 0 GetRange, 0 ListObjects, and 0 ListPacks
+// calls even when the cloud bucket holds dozens of encrypted V2 backup tree shards.
+func TestControlStatusZeroCloudNetworkWithCoexistingBackupShards(t *testing.T) {
+	ctx := context.Background()
+	base := t.TempDir()
+	m, err := meta.Open(filepath.Join(base, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(base, "staging"), filepath.Join(base, "cache"), 16<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ld, err := store.NewLocalDir(filepath.Join(base, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be := &spyControlBackend{LocalDir: ld}
+	var mk [32]byte
+	mk[0] = 0x44
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	hfs := vfs.New(vfs.DefaultConfig(), pcfg, mk, m, c, be)
+
+	// Upload two tiny packs (>= 2 tiny packs triggers tiny-pack compaction reporting in /status,
+	// which previously forced an unbounded backup-pin scan across all cloud backup shards).
+	for i := 0; i < 2; i++ {
+		n, err := hfs.CreateFile(1, fmt.Sprintf("tiny_%d.bin", i), 0o644)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := hfs.WriteAt(ctx, n.Ino, bytes.Repeat([]byte{byte('A' + i)}, 4096), 0); err != nil {
+			t.Fatal(err)
+		}
+		hfs.CloseFile(n.Ino)
+		if err := hfs.FlushAll(ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+
+	// Publish a V2 Merkle-sharded backup with 32 encrypted shards into the same bucket.
+	syncStore, err := hsync.NewBackendObjectStore(be)
+	if err != nil {
+		t.Fatal(err)
+	}
+	const numShards = 32
+	hashes := make([]string, numShards)
+	for i := 0; i < numShards; i++ {
+		sh, enc, err := hsync.EncodeBackupTreeShard(mk, &hsync.BackupTreeShard{
+			Version: 1,
+			Entries: []hsync.BackupEntry{{RelPath: fmt.Sprintf("f_%02d.bin", i), Kind: meta.KindFile, Mode: 0o644, Size: 64}},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := syncStore.PutObject(ctx, hsync.BackupTreeShardObjectPath(sh), enc); err != nil {
+			t.Fatal(err)
+		}
+		hashes[i] = sh
+	}
+	if _, err := hsync.PutBackupSnapshotMerkleRoot(ctx, syncStore, mk, &hsync.BackupSnapshot{
+		Version:      2,
+		ID:           "bsnap-ctrl-status-32shards",
+		FolderID:     "srv",
+		RemotePrefix: "/backups/srv",
+		CreatedNS:    time.Now().UnixNano(),
+		FileCount:    numShards,
+		ShardCount:   numShards,
+		TreeShards:   hashes,
+	}); err != nil {
+		t.Fatal(err)
+	}
+
+	sockBase := ""
+	if runtime.GOOS == "darwin" {
+		sockBase = "/tmp"
+	}
+	sockDir, err := os.MkdirTemp(sockBase, "hctrl0-*")
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.RemoveAll(sockDir) })
+	sock := filepath.Join(sockDir, "h.sock")
+	srv, err := StartServer(sock, filepath.Join(base, "mnt"), hfs)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer srv.Close()
+	cli := NewClient(sock)
+
+	g0 := be.getRangeCalls.Load()
+	lo0 := be.listObjCalls.Load()
+	lp0 := be.listPackCalls.Load()
+	st, err := cli.Status()
+	if err != nil {
+		t.Fatalf("cli.Status(): %v", err)
+	}
+	if be.getRangeCalls.Load()-g0 != 0 || be.listObjCalls.Load()-lo0 != 0 || be.listPackCalls.Load()-lp0 != 0 {
+		t.Fatalf("GET /status hit cloud network with 32 backup shards! gets=%d listObjs=%d listPacks=%d (want 0, 0, 0)",
+			be.getRangeCalls.Load()-g0, be.listObjCalls.Load()-lo0, be.listPackCalls.Load()-lp0)
+	}
+	if st.GCTinyPacks != 2 {
+		t.Fatalf("expected 2 tiny packs reported locally by /status, got %+v", st)
 	}
 }

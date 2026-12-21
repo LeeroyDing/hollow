@@ -322,7 +322,11 @@ func (p *Packer) Start(ctx context.Context) {
 	p.wg.Add(1)
 	go func() {
 		defer p.wg.Done()
-		ticker := time.NewTicker(1 * time.Second)
+		tick := time.Second
+		if p.cfg.Quiescence > 0 && p.cfg.Quiescence < tick {
+			tick = max(50*time.Millisecond, p.cfg.Quiescence)
+		}
+		ticker := time.NewTicker(tick)
 		defer ticker.Stop()
 		for {
 			select {
@@ -464,13 +468,15 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	// Fetch closed dirty files (at least 500ms closed unless flushing) so we can form full TargetPackSize
 	// packs immediately while holding partial tails until their directory has been quiet for Quiescence.
 	now := time.Now()
-	minCloseCutoff := now.Add(-500 * time.Millisecond).UnixNano()
+	minClose := 500 * time.Millisecond
+	if p.cfg.Quiescence > 0 && p.cfg.Quiescence < minClose {
+		minClose = p.cfg.Quiescence
+	}
+	minCloseCutoff := now.Add(-minClose).UnixNano()
 	quietCutoff := now.Add(-p.cfg.Quiescence).UnixNano()
-	tinyQuietCutoff := now.Add(-p.cfg.TinyQuiescence).UnixNano()
 	if ignoreQuiescence {
 		minCloseCutoff = now.Add(time.Hour).UnixNano()
 		quietCutoff = minCloseCutoff
-		tinyQuietCutoff = minCloseCutoff
 	}
 
 	// Bound newly dispatched batches strictly to free MaxUploads slots so:
@@ -533,15 +539,28 @@ func (p *Packer) runPass(ctx context.Context, ignoreQuiescence bool) int {
 	// be formed and nothing else is currently uploading.
 	if len(curBatch) > 0 && len(smallBatches) < slots && (ignoreQuiescence || len(smallCandidates) < smallQueryLimit || (len(smallBatches) == 0 && p.activeUploads.Load() == 0)) {
 		tailQuiet := ignoreQuiescence
-		effectiveCutoff := quietCutoff
-		if curBytes < p.cfg.TinyBatchThreshold && tinyQuietCutoff < effectiveCutoff {
-			effectiveCutoff = tinyQuietCutoff
+		effectiveWait := p.cfg.Quiescence
+		if curBytes < p.cfg.TinyBatchThreshold && p.cfg.TinyQuiescence > effectiveWait {
+			effectiveWait = p.cfg.TinyQuiescence
 		}
+		effectiveCutoff := now.Add(-effectiveWait).UnixNano()
 		if !tailQuiet && p.lastActivityNS.Load() <= effectiveCutoff {
 			tailQuiet = true
 			for _, x := range curBatch {
 				if x.Inode.ClosedAtNS > effectiveCutoff || x.ParentMtimeNS > effectiveCutoff {
 					tailQuiet = false
+					break
+				}
+			}
+		}
+		// Continuous-write starvation guard: under nonstop server writes into a hot directory,
+		// lastActivityNS and ParentMtimeNS never go quiet. Bound maximum tail age to
+		// 2 * effectiveWait so RPO stays strictly bounded while still coalescing writes into packs.
+		if !tailQuiet && effectiveWait > 0 {
+			maxAgeCutoff := now.Add(-2 * effectiveWait).UnixNano()
+			for _, x := range curBatch {
+				if x.Inode.ClosedAtNS > 0 && x.Inode.ClosedAtNS <= maxAgeCutoff {
+					tailQuiet = true
 					break
 				}
 			}

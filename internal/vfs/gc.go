@@ -1034,11 +1034,15 @@ func (f *FS) startMaintenance(ctx context.Context) {
 		if f.cfg.AutoGCInterval > 0 && f.cfg.AutoGCInterval < tickPeriod {
 			tickPeriod = f.cfg.AutoGCInterval
 		}
+		if f.cfg.AutoSnapshot && f.cfg.AutoSnapshotMinInterval > 0 && f.cfg.AutoSnapshotMinInterval/2 < tickPeriod {
+			tickPeriod = f.cfg.AutoSnapshotMinInterval / 2
+		}
 		if tickPeriod < 50*time.Millisecond {
 			tickPeriod = 50 * time.Millisecond
 		}
 		ticker := time.NewTicker(tickPeriod)
 		defer ticker.Stop()
+		maintStartedAt := time.Now()
 		lastAutoGC := time.Now()
 		lastIndexSave := time.Now()
 		lastSync := time.Now()
@@ -1056,10 +1060,24 @@ func (f *FS) startMaintenance(ctx context.Context) {
 				if f.cfg.AutoSnapshot {
 					f.snapDirtyMu.Lock()
 					minInt := f.cfg.AutoSnapshotMinInterval
-					cooldownOK := minInt <= 0 || f.lastAutoSnapAt.IsZero() || time.Since(f.lastAutoSnapAt) >= minInt
-					settled := !f.metaDirtyForSnap || time.Since(f.lastCommitAt) >= 30*time.Second
+					settleWin := 30 * time.Second
+					starveSlack := time.Minute
+					if minInt > 0 {
+						if w := max(minInt/2, 50*time.Millisecond); w < settleWin {
+							settleWin = w
+						}
+						if s := max(minInt, 100*time.Millisecond); s < starveSlack {
+							starveSlack = s
+						}
+					}
+					sinceLast := time.Since(maintStartedAt)
+					if !f.lastAutoSnapAt.IsZero() {
+						sinceLast = time.Since(f.lastAutoSnapAt)
+					}
+					cooldownOK := minInt <= 0 || f.lastAutoSnapAt.IsZero() || sinceLast >= minInt
+					settled := !f.metaDirtyForSnap || time.Since(f.lastCommitAt) >= settleWin
 					wasDirty := f.metaDirtyForSnap
-					starved := minInt > 0 && !f.lastAutoSnapAt.IsZero() && time.Since(f.lastAutoSnapAt) >= minInt+time.Minute
+					starved := minInt > 0 && sinceLast >= minInt+starveSlack
 					f.snapDirtyMu.Unlock()
 
 					uploadsIdle := f.packer.ActiveUploads() == 0
