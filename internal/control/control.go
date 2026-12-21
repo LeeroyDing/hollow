@@ -190,10 +190,11 @@ func (s *Server) handleStatus(w http.ResponseWriter, r *http.Request) {
 	bs := s.hfs.Backend().Stats()
 	snaps, _ := s.hfs.Meta().ListSnapshots()
 	gcDry, _ := s.hfs.RunGC(r.Context(), vfs.GCOptions{
-		DryRun:       true,
-		AllowRepack:  true,
-		MinLiveRatio: 0.60,
-		MinPackSize:  4 << 20,
+		DryRun:         true,
+		SkipBackupScan: true,
+		AllowRepack:    true,
+		MinLiveRatio:   0.60,
+		MinPackSize:    4 << 20,
 	})
 	resp := StatusResponse{
 		MountPoint:       s.mountPoint,

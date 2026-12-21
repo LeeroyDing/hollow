@@ -409,3 +409,295 @@ func TestHardLinkAtomicPublishAndRenameNoReplace(t *testing.T) {
 		t.Fatalf("cloud readback after hardlink atomic publish failed: n=%d err=%v match=%v", n, err, bytes.Equal(got, payload))
 	}
 }
+
+// Regression test for v0.4.1 production findings on 13-15 MiB FastCDC files inside mixed packs:
+//   - Subtest A: Cached head prefix (512 KiB) + miss at off=512 KiB must NOT fall into 32 serial RTTs.
+//   - Subtest B: 8 KiB unbuffered streaming reads (HTTP streaming) must coalesce into <= 8 Range GETs.
+//   - Subtest C: A single cached extent inside an uncached run must not shatter collectFilePackRun.
+//   - Subtest D: Adaptive fileRunCacheMaxBytes admits 14 MiB assets into a 512 MiB SSD cache.
+func TestFastCDCPartiallyCachedHeadAnd8KiBStreamingNoRTTStorm(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 512<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.SetRAMCap(128 << 20)
+	// High-RTT localdir backend (25ms > highRTTThresholdNS) so isHighRTT() == true.
+	be, err := store.NewLocalDir(filepath.Join(dir, "cloud"), 25*time.Millisecond)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 0x51
+
+	// Build one 32 MiB mixed pack: 18 MiB of unrelated blobs + 14 MiB target file (112 x 128 KiB extents).
+	const chunkSz = 128 * 1024
+	const targetChunks = 112 // 14 MiB (< 50% of 32 MiB mixed pack -> fileOwnsPackMajority == false!)
+	const otherChunks = 144  // 18 MiB unrelated filler
+
+	var packBuf bytes.Buffer
+	var allBlobs []meta.Blob
+	var targetExts []meta.Extent
+	targetPlain := make([]byte, targetChunks*chunkSz)
+
+	appendChunk := func(raw []byte) meta.Blob {
+		h := crypto.HashBytes(raw)
+		hHex := crypto.HashHex(h)
+		enc, flags, err := crypto.EncryptBlobWithMode(mk, h, raw, crypto.CompressionOff)
+		if err != nil {
+			t.Fatal(err)
+		}
+		off := int64(packBuf.Len())
+		packBuf.Write(enc)
+		b := meta.Blob{
+			Hash:       hHex,
+			PackID:     "p_mixed_v041",
+			PackOffset: off,
+			EncLen:     int64(len(enc)),
+			RawLen:     int64(len(raw)),
+			Flags:      flags,
+		}
+		allBlobs = append(allBlobs, b)
+		return b
+	}
+
+	for i := 0; i < otherChunks; i++ {
+		raw, _ := crypto.RandomBytes(chunkSz)
+		appendChunk(raw)
+	}
+	for i := 0; i < targetChunks; i++ {
+		raw, _ := crypto.RandomBytes(chunkSz)
+		copy(targetPlain[i*chunkSz:], raw)
+		b := appendChunk(raw)
+		targetExts = append(targetExts, meta.Extent{
+			FileOffset: int64(i * chunkSz),
+			Length:     chunkSz,
+			BlobHash:   b.Hash,
+		})
+	}
+
+	rid, err := be.PutPack(ctx, "p_mixed_v041", packBuf.Bytes())
+	if err != nil {
+		t.Fatal(err)
+	}
+	pk := meta.Pack{
+		PackID:    "p_mixed_v041",
+		RemoteID:  rid,
+		Size:      int64(packBuf.Len()),
+		BlobCount: len(allBlobs),
+		CreatedNS: time.Now().UnixNano(),
+	}
+	if _, _, err := m.BatchImportCloudNodes([]meta.Pack{pk}, allBlobs, []meta.ImportedNodeSpec{{
+		ParentIno: 1,
+		Name:      "asset_14m.bin",
+		Kind:      meta.KindFile,
+		Mode:      0o644,
+		Size:      int64(len(targetPlain)),
+		MtimeNS:   time.Now().UnixNano(),
+		Extents:   targetExts,
+	}}, true); err != nil {
+		t.Fatal(err)
+	}
+
+	fs := New(DefaultConfig(), pack.DefaultConfig(), mk, m, c, be)
+	fs.recordBackendRTT(100 * time.Millisecond)
+	node, err := m.Lookup(1, "asset_14m.bin")
+	if err != nil {
+		t.Fatal(err)
+	}
+	exts, err := m.GetExtents(node.Ino)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	// Subtest A: Head 0..512 KiB already cached -> first FUSE Read arrives at off=512 KiB!
+	for i := 0; i < 4; i++ {
+		if err := c.PutBlobWithKind(targetExts[i].BlobHash, targetPlain[i*chunkSz:(i+1)*chunkSz], cache.KindNormal); err != nil {
+			t.Fatal(err)
+		}
+	}
+	fs.ResetColdReadState()
+	gets0 := be.Stats().GetRequests.Load()
+	whole0 := fs.Metrics.WholePackFetches.Load()
+	buf128 := make([]byte, 128*1024)
+	for off := int64(512 * 1024); off < int64(len(targetPlain)); off += 128 * 1024 {
+		n, err := fs.ReadAt(ctx, node.Ino, buf128, off)
+		if err != nil || n != 128*1024 || !bytes.Equal(buf128, targetPlain[off:off+128*1024]) {
+			t.Fatalf("Subtest A ReadAt(off=%d) failed: n=%d err=%v", off, n, err)
+		}
+	}
+	fs.WaitPrefetch()
+	getsA := be.Stats().GetRequests.Load() - gets0
+	if getsA > 7 {
+		t.Fatalf("Subtest A (cached 512 KiB head -> 14 MiB read) took %d GETs (want <= 7, not 32+ serial RTTs!)", getsA)
+	}
+	if wp := fs.Metrics.WholePackFetches.Load() - whole0; wp != 0 {
+		t.Fatalf("Subtest A triggered %d whole-pack fetches on a mixed pack", wp)
+	}
+	// Subtest D: 14 MiB asset on 512 MiB SSD cache (limit=16 MiB) must be admitted into SSD!
+	if ssdB := c.Stats().SSDBytes; ssdB < 8<<20 {
+		t.Fatalf("Subtest D expected 14 MiB asset extents admitted into 512 MiB SSD cache, got SSDBytes=%.2f MiB", float64(ssdB)/(1<<20))
+	}
+	t.Logf("Subtest A+D PASS: 14 MiB after cached 512 KiB head -> %d GETs, SSDBytes=%.1f MiB", getsA, float64(c.Stats().SSDBytes)/(1<<20))
+
+	// Subtest B: 8 KiB unbuffered sequential streaming (simulating Rust tokio ReaderStream).
+	_, _, _ = fs.Evict("/")
+	// Clear SSD cache completely so all 112 extents are genuinely cold.
+	for _, ex := range targetExts {
+		c.EvictBlob(ex.BlobHash)
+	}
+	fs.ResetColdReadState()
+	gets0 = be.Stats().GetRequests.Load()
+	buf8 := make([]byte, 8*1024)
+	for off := int64(0); off < int64(len(targetPlain)); off += 8 * 1024 {
+		n, err := fs.ReadAt(ctx, node.Ino, buf8, off)
+		if err != nil || n != 8*1024 || !bytes.Equal(buf8, targetPlain[off:off+8*1024]) {
+			t.Fatalf("Subtest B 8KiB ReadAt(off=%d) failed: n=%d err=%v", off, n, err)
+		}
+	}
+	fs.WaitPrefetch()
+	getsB := be.Stats().GetRequests.Load() - gets0
+	if getsB > 8 {
+		t.Fatalf("Subtest B (8 KiB sequential stream of 14 MiB FastCDC file) took %d GETs (want <= 8)", getsB)
+	}
+	t.Logf("Subtest B PASS: 8 KiB unbuffered stream of 14 MiB -> %d GETs", getsB)
+
+	// Subtest C: One cached 128 KiB extent in the middle of an uncached run must not shatter collectFilePackRun!
+	for _, ex := range targetExts {
+		c.EvictBlob(ex.BlobHash)
+	}
+	if err := c.PutBlobWithKind(targetExts[10].BlobHash, targetPlain[10*chunkSz:11*chunkSz], cache.KindNormal); err != nil {
+		t.Fatal(err)
+	}
+	run, _, _, _ := fs.collectFilePackRun(exts, 9, 0, 2*1024*1024)
+	if len(run) < 10 {
+		t.Fatalf("Subtest C expected collectFilePackRun to bridge 1 cached 128 KiB extent (len>=10), got len=%d", len(run))
+	}
+	t.Logf("Subtest C PASS: collectFilePackRun bridged cached extent #10 -> coalesced %d extents", len(run))
+}
+
+// Regression test for v0.4.1 GC fix: RunGC and hollow status must NOT download backup snapshots
+// when there are 0 eligible packs (or when SkipBackupScan is set on status dry-run), while still
+// lazily loading and enforcing backup snapshot protection before deleting any real dead pack.
+func TestGCLazyBackupScanZeroCloudGetsWhenHealthy(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	m, err := meta.Open(filepath.Join(dir, "meta.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer m.Close()
+	c, err := cache.New(filepath.Join(dir, "staging"), filepath.Join(dir, "cache"), 64<<20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	be, err := store.NewLocalDir(filepath.Join(dir, "cloud"), 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var mk [32]byte
+	mk[0] = 0x61
+	pcfg := pack.DefaultConfig()
+	pcfg.Quiescence = 0
+	pcfg.TinyQuiescence = 0
+	fs := New(DefaultConfig(), pcfg, mk, m, c, be)
+
+	// Upload one cloud file and also write a BackupSnapshot referencing its blob hash.
+	data := bytes.Repeat([]byte("backup-protected-blob-"), 200)
+	n, err := fs.CreateFile(1, "protected.bin", 0o644)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fs.WriteAt(ctx, n.Ino, data, 0); err != nil {
+		t.Fatal(err)
+	}
+	fs.CloseFile(n.Ino)
+	if err := fs.FlushAll(ctx); err != nil {
+		t.Fatal(err)
+	}
+	exts, err := m.GetExtents(n.Ino)
+	if err != nil || len(exts) != 1 {
+		t.Fatalf("GetExtents: %v len=%d", err, len(exts))
+	}
+	b := exts[0].Blob
+	snap := &hsync.BackupSnapshot{
+		Version:      1,
+		ID:           "bsnap-v041-test",
+		FolderID:     "srv-blobs",
+		RemotePrefix: "/backups/srv-blobs",
+		CreatedNS:    time.Now().UnixNano(),
+		Blobs: map[string]hsync.BlobRecord{
+			b.Hash: {
+				Hash:       b.Hash,
+				PackID:     b.PackID,
+				RemoteID:   b.RemoteID,
+				PackOffset: b.PackOffset,
+				EncLen:     b.EncLen,
+				RawLen:     b.RawLen,
+				Flags:      b.Flags,
+			},
+		},
+		Entries: []hsync.BackupEntry{{
+			RelPath: "protected.bin",
+			Kind:    meta.KindFile,
+			Mode:    0o644,
+			Size:    int64(len(data)),
+			Extents: []hsync.ExtentRef{{
+				FileOffset: 0,
+				Length:     int64(len(data)),
+				BlobHash:   b.Hash,
+			}},
+		}},
+	}
+	syncStore, err := hsync.NewBackendObjectStore(be)
+	if err != nil {
+		t.Fatalf("NewBackendObjectStore: %v", err)
+	}
+	if _, err := hsync.PutBackupSnapshot(ctx, syncStore, mk, snap); err != nil {
+		t.Fatalf("PutBackupSnapshot: %v", err)
+	}
+
+	// 1. Gear-1 dead-pack-only Auto-GC on healthy vault (0 dead packs) MUST do 0 cloud GETs!
+	gets0 := be.Stats().GetRequests.Load()
+	rep1, err := fs.RunGC(ctx, GCOptions{DryRun: false, AllowRepack: false, MinLiveRatio: 0.60, GracePeriod: 0, SkipSnapshot: true})
+	if err != nil {
+		t.Fatalf("Gear-1 healthy RunGC: %v", err)
+	}
+	if got := be.Stats().GetRequests.Load() - gets0; got != 0 {
+		t.Fatalf("expected 0 cloud GETs on healthy Gear-1 Auto-GC, got %d", got)
+	}
+	if rep1.DeadPacks != 0 {
+		t.Fatalf("expected 0 dead packs, got %d", rep1.DeadPacks)
+	}
+
+	// 2. hollow status dry-run (DryRun: true, SkipBackupScan: true, AllowRepack: true) MUST do 0 cloud GETs even with tiny pack!
+	gets0 = be.Stats().GetRequests.Load()
+	if _, err := fs.RunGC(ctx, GCOptions{DryRun: true, SkipBackupScan: true, AllowRepack: true, MinLiveRatio: 0.60, MinPackSize: 4 << 20}); err != nil {
+		t.Fatalf("status dry-run RunGC: %v", err)
+	}
+	if got := be.Stats().GetRequests.Load() - gets0; got != 0 {
+		t.Fatalf("expected 0 cloud GETs on status DryRun+SkipBackupScan, got %d", got)
+	}
+
+	// 3. Delete the cloud file (making its pack 0%-live): real GC MUST lazily scan backup snapshots and PROTECT the pack!
+	if err := fs.Unlink(1, "protected.bin"); err != nil {
+		t.Fatal(err)
+	}
+	gets0 = be.Stats().GetRequests.Load()
+	rep3, err := fs.RunGC(ctx, GCOptions{DryRun: false, AllowRepack: false, GracePeriod: 0, SkipSnapshot: true})
+	if err != nil {
+		t.Fatalf("real GC on backup-pinned dead pack: %v", err)
+	}
+	if got := be.Stats().GetRequests.Load() - gets0; got == 0 {
+		t.Fatalf("expected real GC with dead pack to lazily fetch backup snapshot pins (>0 GETs), got 0")
+	}
+	if rep3.DeadPacks != 0 || rep3.SkippedGrace != 1 {
+		t.Fatalf("expected backup-pinned pack to be protected (DeadPacks=0, SkippedGrace=1), got %+v", rep3)
+	}
+}

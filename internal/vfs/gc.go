@@ -55,6 +55,7 @@ type GCOptions struct {
 	FilterPackIDs    map[string]bool // if non-nil, only consider packs in this set (used by Purge)
 	ScanCloudOrphans bool            // also list backend packs/ and remove any untracked .hpk left by an earlier crash
 	SkipSnapshot     bool            // only for internal unit tests; production ALWAYS uploads cloud snapshot first!
+	SkipBackupScan   bool            // only honored when DryRun is true (used by hollow status for fast 0-network local summary)
 	MaxMemoryBytes   int64           // optional ciphertext RAM budget per repack wave (default max(4*TargetPackSize, 4 MiB))
 }
 
@@ -105,16 +106,27 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 	nowNS := time.Now().UnixNano()
 	graceCutoff := nowNS - opt.GracePeriod.Nanoseconds()
 
-	var backupPinnedBlobs map[string]bool
 	if f.syncEng != nil && !opt.DryRun {
 		_, _ = f.SyncPull(ctx)
 	}
-	if bStore := f.backupSyncStore(); bStore != nil {
-		pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, bStore, f.masterKey)
-		if berr != nil {
-			return nil, fmt.Errorf("gc: inspect backup snapshots: %w", berr)
+
+	// Lazily load backup snapshot blob pins ONLY when at least one eligible pack actually needs
+	// to be deleted or repacked (zero cloud GETs on healthy vaults or local-only status dry-runs!).
+	var backupPinnedBlobs map[string]bool
+	backupPinsLoaded := false
+	ensureBackupPins := func() error {
+		if backupPinsLoaded || (opt.DryRun && opt.SkipBackupScan) {
+			return nil
 		}
-		backupPinnedBlobs = pinned
+		backupPinsLoaded = true
+		if bStore := f.backupSyncStore(); bStore != nil {
+			pinned, berr := hsync.CollectBackupSnapshotBlobs(ctx, bStore, f.masterKey)
+			if berr != nil {
+				return fmt.Errorf("gc: inspect backup snapshots: %w", berr)
+			}
+			backupPinnedBlobs = pinned
+		}
+		return nil
 	}
 
 	// Lazily load per-pack blob lists ONLY for packs needing backup-pin checks or actual GC work
@@ -132,6 +144,9 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 		return info, nil
 	}
 	packHasBackupPin := func(packID string) (bool, error) {
+		if err := ensureBackupPins(); err != nil {
+			return false, err
+		}
 		if len(backupPinnedBlobs) == 0 {
 			return false, nil
 		}
@@ -194,15 +209,18 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			rep.ReclaimableBytes += sum.Pack.Size
 			rep.DeletedBlobs += sum.DeadBlobCount
 		} else if sum.LiveRatio < opt.MinLiveRatio {
-			pinned, perr := packHasBackupPin(sum.Pack.PackID)
-			if perr != nil {
-				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
-			}
-			if pinned {
-				// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
-				// VFS Gear-2 must not relocate/delete packs pinned by backup snapshots.
-				rep.SkippedGrace++
-				continue
+			// Skip cloud backup-pin scan for sparse packs when Gear-1 dead-only GC will not touch them.
+			if (opt.AllowRepack && !opt.TinyOnlyRepack) || (opt.DryRun && !opt.SkipBackupScan) {
+				pinned, perr := packHasBackupPin(sum.Pack.PackID)
+				if perr != nil {
+					return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+				}
+				if pinned {
+					// BackupSnapshot manifests embed immutable (RemoteID, PackOffset) pointers;
+					// VFS Gear-2 must not relocate/delete packs pinned by backup snapshots.
+					rep.SkippedGrace++
+					continue
+				}
 			}
 			sparseSums = append(sparseSums, sum)
 			rep.SparsePacks++
@@ -218,13 +236,15 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 				rep.DeletedBlobs += sum.DeadBlobCount
 			}
 		} else if opt.FilterPackIDs == nil && tinyCutoff > 0 && sum.Pack.Size < tinyCutoff {
-			pinned, perr := packHasBackupPin(sum.Pack.PackID)
-			if perr != nil {
-				return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
-			}
-			if pinned {
-				rep.SkippedGrace++
-				continue
+			if opt.AllowRepack || (opt.DryRun && !opt.SkipBackupScan) {
+				pinned, perr := packHasBackupPin(sum.Pack.PackID)
+				if perr != nil {
+					return nil, fmt.Errorf("gc inspect pack %s: %w", sum.Pack.PackID, perr)
+				}
+				if pinned {
+					rep.SkippedGrace++
+					continue
+				}
 			}
 			tinyCandidates = append(tinyCandidates, sum)
 			tinyLiveBytes += sum.LiveBytes
@@ -1032,15 +1052,18 @@ func (f *FS) startMaintenance(ctx context.Context) {
 			case <-ticker.C:
 				// 1. Auto-snapshot: upload incremental HLWD1 metadata deltas (or compact to a fresh
 				//    HLWS2 base when compaction triggers) once active uploads settle and cooldown elapses.
-				if f.cfg.AutoSnapshot && f.packer.ActiveUploads() == 0 {
+				//    Under continuous nonstop writes, cap settle deferral at minInt+1m so RPO stays bounded.
+				if f.cfg.AutoSnapshot {
 					f.snapDirtyMu.Lock()
 					minInt := f.cfg.AutoSnapshotMinInterval
 					cooldownOK := minInt <= 0 || f.lastAutoSnapAt.IsZero() || time.Since(f.lastAutoSnapAt) >= minInt
 					settled := !f.metaDirtyForSnap || time.Since(f.lastCommitAt) >= 30*time.Second
 					wasDirty := f.metaDirtyForSnap
+					starved := minInt > 0 && !f.lastAutoSnapAt.IsZero() && time.Since(f.lastAutoSnapAt) >= minInt+time.Minute
 					f.snapDirtyMu.Unlock()
 
-					if cooldownOK && settled && (wasDirty || f.NeedsAutoSnapshot()) {
+					uploadsIdle := f.packer.ActiveUploads() == 0
+					if cooldownOK && ((uploadsIdle && settled) || starved) && (wasDirty || f.NeedsAutoSnapshot()) {
 						if wasDirty {
 							f.snapDirtyMu.Lock()
 							f.metaDirtyForSnap = false
