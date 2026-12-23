@@ -268,6 +268,7 @@ type FolderReport struct {
 	RemoteMoved     int          `json:"remote_moved"`
 	Conflicts       int          `json:"conflicts"`
 	DeferredLocked  []string     `json:"deferred_locked,omitempty"`
+	Missed          []MissedFile `json:"missed,omitempty"` // backups only
 	SnapshotID      string       `json:"snapshot_id,omitempty"`
 	SQLiteSnapshots int          `json:"sqlite_snapshots,omitempty"`
 	UploadedPacks   int          `json:"uploaded_packs"`
@@ -286,12 +287,15 @@ type SyncReport struct {
 	Folders    []FolderReport `json:"folders"`
 }
 
-// Err returns an error if any folder is paused.
+// Err returns an error if any folder is paused or, for a backup, misses files.
 func (r *SyncReport) Err() error {
 	var errs []error
 	for _, f := range r.Folders {
 		if f.Error != "" {
 			errs = append(errs, fmt.Errorf("folder %s is paused: %s", f.FolderID, f.Error))
+		}
+		if err := f.failedFiles(); err != nil {
+			errs = append(errs, err)
 		}
 	}
 	return errors.Join(errs...)

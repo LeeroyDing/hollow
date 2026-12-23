@@ -1238,7 +1238,7 @@ func scanBackupOneWay(
 		isSQLite := fc.UseSQLiteConsistent() && sqliteSet[rel]
 		if !isSQLite && opts.UseQuiescence && cfg.Quiescence > 0 && nowNS-de.MtimeNS < cfg.Quiescence.Nanoseconds() {
 			if b == nil || de.Size != b.Size || de.MtimeNS != b.MtimeNS {
-				rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				rep.putOff(rel, "it is still being written to", b != nil, false)
 				continue
 			}
 		}
@@ -1346,11 +1346,7 @@ func scanBackupOneWay(
 			var sz, mt int64
 			var serr error
 			if isSQLite {
-				sqliteTmpDir := ""
-				if cfg.DataDir != "" {
-					sqliteTmpDir = filepath.Join(cfg.DataDir, "dirsync", "tmp")
-				}
-				snapPath, berr := sqliteOnlineBackup(ctx, de.AbsPath, sqliteTmpDir)
+				snapPath, berr := copySQLite(ctx, cfg.DataDir, de.AbsPath)
 				if berr == nil {
 					exts, ch, sz, _, serr = batcher.stageFileInternal(ctx, snapPath, rel, false)
 					cleanupSQLiteTemp(snapPath)
@@ -1363,18 +1359,17 @@ func scanBackupOneWay(
 					}
 				} else if isSQLiteNotADB(berr) {
 					exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
-				} else if isSQLiteBusyErr(berr) {
-					rep.DeferredLocked = append(rep.DeferredLocked, rel)
-					continue
+				} else if err := ctx.Err(); err != nil {
+					return err
 				} else {
-					return fmt.Errorf("sqlite online backup %s: %w", rel, berr)
+					rep.putOffDatabase(rel, berr, b != nil)
+					continue
 				}
 			} else {
 				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
 			}
 			if serr != nil {
-				if isUnsettledFile(serr) {
-					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+				if rep.putOffFile(rel, de.AbsPath, serr, b != nil) {
 					continue
 				}
 				return serr

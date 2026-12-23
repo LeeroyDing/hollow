@@ -91,6 +91,8 @@ hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
 ```
 
+若某个文件无法备份，其余文件仍会正常备份。报告会列出该文件及原因；若等待无法解决，或该文件已连续缺失超过一小时，`hollow backup run` 将返回错误。`hollow backup list` 可查看当前缺失的文件。
+
 ### 状态查看与垃圾回收
 
 ```bash

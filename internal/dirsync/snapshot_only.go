@@ -294,7 +294,6 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 
 	matcher := loadFolderIgnoreMatcher(fc)
 	useSQLite := fc.UseSQLiteConsistent()
-	sqliteTmpDir := filepath.Join(m.cfg.DataDir, "dirsync", "tmp")
 
 	walkErr := fswalk.WalkDirChunked(fc.LocalDir, fswalk.DefaultChunkSize, func(abs string, d fs.DirEntry, werr error) error {
 		if ctx.Err() != nil {
@@ -498,13 +497,16 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			stageErr    error
 		)
 		if isSQLite {
-			snapPath, berr := sqliteOnlineBackup(ctx, abs, sqliteTmpDir)
+			snapPath, berr := copySQLite(ctx, m.cfg.DataDir, abs)
 			if berr != nil {
+				if err := ctx.Err(); err != nil {
+					return err
+				}
 				if isSQLiteNotADB(berr) {
 					isSQLite = false
 					curSQLStamp = ""
 				} else {
-					rep.DeferredLocked = append(rep.DeferredLocked, rel)
+					rep.putOffDatabase(rel, berr, hasPrev)
 					if hasPrev {
 						pendingSeen = append(pendingSeen, rel)
 					}
@@ -520,8 +522,7 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 			exts, contentHash, stagedSize, stagedMT, stageErr = batcher.StageFile(ctx, abs, rel)
 		}
 		if stageErr != nil {
-			if errors.Is(stageErr, errFileChangedMidRead) || os.IsNotExist(stageErr) || isLockedFileErr(stageErr) {
-				rep.DeferredLocked = append(rep.DeferredLocked, rel)
+			if rep.putOffFile(rel, abs, stageErr, hasPrev) {
 				if hasPrev {
 					pendingSeen = append(pendingSeen, rel)
 				}
@@ -645,6 +646,13 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	}
 	if err := m.state.SaveKV(kvLastScanPfx+fc.ID, []byte(strconv.FormatInt(scanStartNS, 10))); err != nil {
 		return err
+	}
+	if raw, changed, err := m.trackMissed(fc, opts, rep); err != nil {
+		return err
+	} else if changed {
+		if err := m.state.SaveKV(kvMissedPfx+fc.ID, raw); err != nil {
+			return err
+		}
 	}
 
 	// Build & upload Version-2 Merkle shards streaming ONE shard at a time (bounded O(1-shard) RAM)!

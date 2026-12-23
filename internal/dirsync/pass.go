@@ -273,6 +273,13 @@ func (m *Manager) scanFolderLocked(
 		return nil, fmt.Errorf("folder %s: %w", fc.ID, postErr)
 	}
 	fs.lastScanNS = scanStart
+	if fc.Mode == ModeBackup {
+		if raw, changed, err := m.trackMissed(fc, opts, rep); err != nil {
+			return nil, err
+		} else if changed {
+			kv[kvMissedPfx+fc.ID] = raw
+		}
+	}
 	if fs.view != nil {
 		for _, rel := range rep.DeferredLocked {
 			fs.view.mark(rel, false)

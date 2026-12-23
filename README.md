@@ -91,6 +91,8 @@ hollow backup restore <snapshot-id> ./restored-photos
 hollow backup delete <snapshot-id>
 ```
 
+If a file cannot be backed up, the rest still is. The report names the file and the reason, and `hollow backup run` exits with an error when waiting will not help or the file has been missing for over an hour. `hollow backup list` shows what is missing.
+
 ### Status & Garbage Collection
 
 ```bash

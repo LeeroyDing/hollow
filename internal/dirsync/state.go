@@ -43,6 +43,7 @@ const (
 	kvJoinedPfx       = "joined:"
 	kvApplyingPfx     = "applying:"
 	kvRootPfx         = "root:"
+	kvMissedPfx       = "missed:"
 	kvLastTreePfx     = "last_backup_tree:"
 	kvSQLiteStampsPfx = "sqlite_stamps:"
 	kvSnapGenPfx        = "snap_only_gen:"
@@ -353,7 +354,7 @@ func (s *stateDB) DeleteFolderBaseline(folderID string) error {
 			return err
 		}
 	}
-	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx} {
+	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx, kvMissedPfx} {
 		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, pfx+folderID); err != nil {
 			return err
 		}

@@ -206,9 +206,7 @@ Subcommands:
 				extra = fmt.Sprintf(" policy=%s auto_snapshot=%v", fc.BackupPolicy, fc.AutoSnapshot)
 			}
 			fmt.Printf("%-14s  [%-13s]  %s <-> %s%s\n", fc.ID, fc.Mode, fc.LocalDir, fc.RemotePrefix, extra)
-			if p := dirsync.FolderProblem(*dataDir, fc); p != "" {
-				fmt.Printf("  PAUSED: %s\n", p)
-			}
+			printFolderProblems(*dataDir, fc)
 		}
 		return nil
 
@@ -652,6 +650,7 @@ Subcommands:
 			}
 			fmt.Printf("%-16s  %s -> %s  policy=%-11s  auto_snapshot=%v%s\n",
 				fc.ID, fc.LocalDir, fc.RemotePrefix, fc.BackupPolicy, fc.AutoSnapshot, extra)
+			printFolderProblems(*dataDir, fc)
 		}
 		return nil
 
@@ -843,8 +842,30 @@ Subcommands:
 	}
 }
 
-// pausedError fails a one-shot command whose folders could not all be synced.
+// pausedError fails a one-shot command whose folders could not all be synced, or not completely.
 type pausedError struct{ error }
+
+func printFolderProblems(dataDir string, fc dirsync.FolderConfig) {
+	if p := dirsync.FolderProblem(dataDir, fc); p != "" {
+		fmt.Printf("  PAUSED: %s\n", p)
+	}
+	printMissedFiles(dirsync.MissedFiles(dataDir, fc))
+}
+
+func printMissedFiles(files []dirsync.MissedFile) {
+	const show = 20
+	for i, f := range files {
+		if i == show {
+			fmt.Printf("  and %d more files (--json lists all)\n", len(files)-show)
+			break
+		}
+		label := "not backed up this time"
+		if f.Failed {
+			label = "NOT BACKED UP"
+		}
+		fmt.Printf("  %s: %s\n", label, f)
+	}
+}
 
 func showDirSyncReport(rep *dirsync.SyncReport, asJSON bool) error {
 	if asJSON {
@@ -881,5 +902,6 @@ func printDirSyncReport(rep *dirsync.SyncReport) {
 			f.LocalCreated, f.LocalModified, f.LocalDeleted, f.LocalMoved, f.LocalResolved,
 			f.RemoteApplied, f.RemoteDeleted, f.RemoteMoved,
 			f.UploadedBytes, f.DedupSavedBytes, f.DownloadedBytes, snap, def)
+		printMissedFiles(f.Missed)
 	}
 }

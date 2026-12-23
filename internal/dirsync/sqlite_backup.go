@@ -9,10 +9,13 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
 	sqlite "modernc.org/sqlite"
+
+	"github.com/wspl/hollow/internal/cache"
 )
 
 const (
@@ -21,6 +24,7 @@ const (
 
 	sqliteErrBusy   = 5
 	sqliteErrLocked = 6
+	sqliteErrFull   = 13
 	sqliteErrNotADB = 26
 )
 
@@ -108,6 +112,104 @@ func cleanupSQLiteTemp(snapPath string) {
 	_ = os.Remove(snapPath + "-wal")
 	_ = os.Remove(snapPath + "-shm")
 	_ = os.Remove(snapPath + "-journal")
+	if dir := filepath.Dir(snapPath); strings.HasPrefix(filepath.Base(dir), sqliteTempDirPrefix) {
+		_ = os.Remove(dir)
+	}
+}
+
+const (
+	sqliteTempPrefix    = "hollow-sqlite-snap-"
+	sqliteTempDirPrefix = "hollow-sqlite-dir-" // made for one copy in a directory shared with others
+	sqliteElsewhere     = "elsewhere"          // in the own directory: names the last one of those
+)
+
+var ( // replaced by tests
+	diskSpace           = cache.DiskSpace
+	sqliteSharedTmpDirs = func() []string {
+		if runtime.GOOS == "windows" {
+			return []string{os.TempDir()}
+		}
+		return []string{"/var/tmp", os.TempDir()} // /tmp is often in memory
+	}
+	sqliteBusyTimeout = 10 * time.Second
+)
+
+func sqliteTempDir(dataDir string) string { return filepath.Join(dataDir, "dirsync", "tmp") }
+
+// noRoomError means that no disk can hold the copy of a database.
+type noRoomError struct {
+	need   int64
+	places []string
+}
+
+func (e *noRoomError) Error() string {
+	return fmt.Sprintf("the copy needs %s of temporary space, but %s", gib(e.need), strings.Join(e.places, " and "))
+}
+
+func gib(n int64) string {
+	if n < 1<<30 {
+		return fmt.Sprintf("%.1f MiB", float64(n)/(1<<20))
+	}
+	return fmt.Sprintf("%.1f GiB", float64(n)/(1<<30))
+}
+
+// hasRoom reports whether need bytes can be written to a disk without filling it up: 1 GiB, or 5 %
+// of a small disk, stays free. A copy that takes little of what is there is always fine.
+func hasRoom(need, avail, total int64) bool {
+	return need <= avail/10 || avail-need >= min(1<<30, total/20)
+}
+
+// copySQLite makes a consistent copy of a live database. The copy is as large as the database, so it
+// goes to the first disk with enough room: the one with the state of hollow, or else one that has a
+// directory for temporary files. The caller removes it with cleanupSQLiteTemp.
+func copySQLite(ctx context.Context, dataDir, src string) (string, error) {
+	var need int64
+	for _, p := range []string{src, src + "-wal"} { // the copy contains what is in the log
+		if fi, err := os.Stat(p); err == nil {
+			need += fi.Size()
+		}
+	}
+	own := sqliteTempDir(dataDir)
+	if err := os.MkdirAll(own, 0o700); err != nil {
+		return "", err
+	}
+	noRoom := &noRoomError{need: need}
+	for _, dir := range append([]string{own}, sqliteSharedTmpDirs()...) {
+		avail, total, err := diskSpace(dir)
+		if err != nil {
+			continue
+		}
+		if !hasRoom(need, avail, total) {
+			noRoom.places = append(noRoom.places, fmt.Sprintf("%s has %s free", dir, gib(avail)))
+			continue
+		}
+		tmp := dir
+		if dir != own {
+			if tmp, err = os.MkdirTemp(dir, sqliteTempDirPrefix); err != nil {
+				continue
+			}
+			// A crash must not leave gigabytes behind where nobody looks for them.
+			if err := os.WriteFile(filepath.Join(own, sqliteElsewhere), []byte(tmp), 0o600); err != nil {
+				_ = os.Remove(tmp)
+				return "", err
+			}
+		}
+		snap, err := sqliteOnlineBackup(ctx, src, tmp)
+		if err != nil && tmp != dir {
+			_ = os.Remove(tmp)
+		}
+		if code, ok := sqlitePrimaryCode(err); ok && code == sqliteErrFull || isDiskFullErr(err) {
+			noRoom.places = append(noRoom.places, dir+" is full")
+			continue
+		}
+		if err != nil {
+			if _, serr := os.Lstat(src); os.IsNotExist(serr) {
+				return "", serr
+			}
+		}
+		return snap, err
+	}
+	return "", noRoom
 }
 
 func sqlitePrimaryCode(err error) (int, bool) {
@@ -142,26 +244,8 @@ func isSQLiteNotADB(err error) bool {
 // Unlike VACUUM INTO, sqlite3_backup preserves exact B-tree page offsets so unchanged 64-256 KiB
 // FastCDC chunks deduplicate cleanly across backups while folding all committed WAL frames into
 // a single self-contained database file.
-// cleanStaleSQLiteTemps removes any orphaned temporary SQLite backup files left behind by a prior crash.
-func cleanStaleSQLiteTemps(tmpDir string) {
-	entries, err := os.ReadDir(tmpDir)
-	if err != nil {
-		return
-	}
-	for _, e := range entries {
-		if strings.HasPrefix(e.Name(), "hollow-sqlite-snap-") {
-			_ = os.Remove(filepath.Join(tmpDir, e.Name()))
-		}
-	}
-}
-
 func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (string, error) {
-	if tmpDir != "" {
-		if err := os.MkdirAll(tmpDir, 0o700); err != nil {
-			return "", fmt.Errorf("create sqlite temp dir: %w", err)
-		}
-	}
-	tmpFile, err := os.CreateTemp(tmpDir, "hollow-sqlite-snap-*.db")
+	tmpFile, err := os.CreateTemp(tmpDir, sqliteTempPrefix+"*.db")
 	if err != nil {
 		return "", fmt.Errorf("create temp sqlite snapshot: %w", err)
 	}
@@ -173,7 +257,9 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 
 	// Open source with query_only=ON + generous busy_timeout so our backup connection never mutates
 	// the live DB while still allowing SQLite to read active -wal/-shm shared state cleanly.
-	srcURI := sqliteFileURI(srcPath, "_pragma=busy_timeout(10000)&_pragma=query_only(ON)")
+	// mode=rw keeps SQLite from creating the database anew if it has just been deleted.
+	pragmas := fmt.Sprintf("&_pragma=busy_timeout(%d)&_pragma=query_only(ON)", sqliteBusyTimeout.Milliseconds())
+	srcURI := sqliteFileURI(srcPath, "mode=rw"+pragmas)
 	srcDB, err := sql.Open("sqlite", srcURI)
 	if err != nil {
 		cleanupSQLiteTemp(snapPath)
@@ -186,7 +272,7 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 	conn, err := srcDB.Conn(ctx)
 	if err != nil {
 		_ = srcDB.Close()
-		roURI := sqliteFileURI(srcPath, "mode=ro&_pragma=busy_timeout(10000)&_pragma=query_only(ON)")
+		roURI := sqliteFileURI(srcPath, "mode=ro"+pragmas)
 		srcDB, err = sql.Open("sqlite", roURI)
 		if err != nil {
 			cleanupSQLiteTemp(snapPath)
@@ -218,7 +304,7 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 		prevRem := -1
 		restarts := 0
 		steps := 0
-		busyDeadline := time.Now().Add(15 * time.Second)
+		busyDeadline := time.Now().Add(sqliteBusyTimeout * 3 / 2)
 
 		for {
 			if err := ctx.Err(); err != nil {
@@ -249,6 +335,7 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 			if !more {
 				break
 			}
+			busyDeadline = time.Now().Add(sqliteBusyTimeout * 3 / 2) // it counts from the last progress
 			rem := bk.Remaining()
 			if prevRem >= 0 && rem >= prevRem {
 				restarts++
@@ -268,6 +355,24 @@ func sqliteOnlineBackup(ctx context.Context, srcPath string, tmpDir string) (str
 	}
 	normalizeSQLiteSnapshotJournalMode(ctx, snapPath)
 	return snapPath, nil
+}
+
+// cleanStaleSQLiteTemps removes the copies that a crash left behind. The caller holds the process
+// lock, or it would delete the copy another process is working with.
+func cleanStaleSQLiteTemps(dataDir string) {
+	own := sqliteTempDir(dataDir)
+	if raw, err := os.ReadFile(filepath.Join(own, sqliteElsewhere)); err == nil {
+		if dir := string(raw); filepath.IsAbs(dir) && strings.HasPrefix(filepath.Base(dir), sqliteTempDirPrefix) {
+			_ = os.RemoveAll(dir)
+		}
+		_ = os.Remove(filepath.Join(own, sqliteElsewhere))
+	}
+	entries, _ := os.ReadDir(own)
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), sqliteTempPrefix) {
+			_ = os.Remove(filepath.Join(own, e.Name()))
+		}
+	}
 }
 
 // normalizeSQLiteSnapshotJournalMode switches a standalone WAL-mode backup copy (header bytes 18..19 == 2,2)

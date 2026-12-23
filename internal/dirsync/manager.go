@@ -56,7 +56,6 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 	if err := os.MkdirAll(dirsyncRoot, 0o700); err != nil {
 		return nil, err
 	}
-	cleanStaleSQLiteTemps(filepath.Join(dirsyncRoot, "tmp"))
 
 	var plock *procLock
 	if !cfg.DisableLock {
@@ -65,6 +64,7 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 			return nil, err
 		}
 	}
+	cleanStaleSQLiteTemps(cfg.DataDir) // not earlier: they may belong to the process that has the lock
 
 	sdb, err := openStateDB(filepath.Join(dirsyncRoot, "dirsync.db"))
 	if err != nil {
@@ -392,7 +392,7 @@ func mergeSyncReports(a, b *SyncReport) *SyncReport {
 			fa.RemoteDeleted += fb.RemoteDeleted
 			fa.RemoteMoved += fb.RemoteMoved
 			fa.Conflicts = fb.Conflicts
-			fa.DeferredLocked = fb.DeferredLocked
+			fa.DeferredLocked, fa.Missed = fb.DeferredLocked, fb.Missed
 			if fb.SnapshotID != "" {
 				fa.SnapshotID = fb.SnapshotID
 			}
@@ -774,18 +774,23 @@ func DeleteFolderBaseline(dataDir, folderID string) error {
 
 // folderJoined reports whether this device has synced the folder before.
 func folderJoined(dataDir, folderID string) bool {
+	return len(readStateKV(dataDir, kvJoinedPfx+folderID)) > 0
+}
+
+// readStateKV reads a value from the state of a data directory that another process may be using.
+func readStateKV(dataDir, key string) []byte {
 	dbPath := filepath.Join(dataDir, "dirsync", "dirsync.db")
 	if _, err := os.Stat(dbPath); err != nil {
-		return false
+		return nil
 	}
 	uri := url.URL{Scheme: "file", OmitHost: true, Path: filepath.ToSlash(dbPath), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
-	db, err := sql.Open("sqlite", uri.String()) // a daemon may be using it
+	db, err := sql.Open("sqlite", uri.String())
 	if err != nil {
-		return false
+		return nil
 	}
 	defer db.Close()
-	raw, _ := (&stateDB{db: db}).LoadKV(kvJoinedPfx + folderID)
-	return len(raw) > 0
+	raw, _ := (&stateDB{db: db}).LoadKV(key)
+	return raw
 }
 
 // Registry helpers for persisting registered sync-dir & backup folders in <dataDir>/folders.json.
