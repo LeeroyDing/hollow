@@ -57,7 +57,7 @@ func syncRenames(_ context.Context, tmpDir string, placed []string) error {
 	if len(placed) == 0 {
 		return nil
 	}
-	f, err := os.CreateTemp(tmpDir, "flush_*")
+	f, err := os.CreateTemp(tmpDir, tmpFilePrefix+"flush_*") // removeStaleDownloads clears it away after a crash
 	if err != nil {
 		return err
 	}
