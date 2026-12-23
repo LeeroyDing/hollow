@@ -517,7 +517,7 @@ func TestDirSync04_TOCTOUMidSyncLocalEditNeverLost(t *testing.T) {
 	}
 	fetcher := newBlobFetcher(mk, cloud, devA.blobCache, 2)
 	var rep FolderReport
-	needRescan, err := materializeBidirectional(ctx, devA.Folders()[0], devA.Engine(), fetcher, nil, bl, devA.Engine().Project(), &rep)
+	needRescan, err := materializeBidirectional(ctx, devA.Folders()[0], devA.Engine(), materializeEnv{fetcher: fetcher}, bl, devA.Engine().Project(), &rep)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -803,22 +803,22 @@ func TestDirSync07_BackupSnapshotGCPinningAndReclaim(t *testing.T) {
 
 	payload := bytes.Repeat([]byte("SNAPSHOT-PINNED-DATA-"), 2000)
 	mustWriteFile(t, filepath.Join(src, "precious.bin"), payload)
-	rep1, err := bkp.SyncOnce(ctx, SyncOptions{PublishHeartbt: true})
+	rep1, err := bkp.SyncOnce(ctx, SyncOptions{})
 	if err != nil {
 		t.Fatal(err)
 	}
 	snap1 := rep1.Folders[0].SnapshotID
-	if _, err := peer.SyncOnce(ctx, SyncOptions{PublishHeartbt: true}); err != nil {
+	if _, err := peer.SyncOnce(ctx, SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
 	// Delete precious.bin and sync mirror -> live CRDT tree no longer references payload, ONLY snap1 pins it!
 	clk.Advance(time.Minute)
 	_ = os.Remove(filepath.Join(src, "precious.bin"))
-	if _, err := bkp.SyncOnce(ctx, SyncOptions{PublishHeartbt: true}); err != nil {
+	if _, err := bkp.SyncOnce(ctx, SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := peer.SyncOnce(ctx, SyncOptions{PublishHeartbt: true}); err != nil {
+	if _, err := peer.SyncOnce(ctx, SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
 
@@ -857,7 +857,7 @@ func TestDirSync07_BackupSnapshotGCPinningAndReclaim(t *testing.T) {
 
 	// Peer pulls tombstone and publishes heartbeat; advance past TombstoneGrace -> Phase 2 physically deletes pack!
 	clk.Advance(2 * time.Hour)
-	if _, err := peer.SyncOnce(ctx, SyncOptions{PublishHeartbt: true}); err != nil {
+	if _, err := peer.SyncOnce(ctx, SyncOptions{}); err != nil {
 		t.Fatal(err)
 	}
 	_ = bkp.Engine().PublishHeartbeat(ctx)

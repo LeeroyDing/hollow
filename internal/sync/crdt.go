@@ -157,6 +157,8 @@ type CRDTState struct {
 	DroppedRevs    map[string]map[OpID]bool // tombstoned conflict heads via OpResolveConflict
 	Attrs          map[string]attrLWW
 	PackTombstones map[string]packTombstone
+
+	version uint64 // grows with every change; projections and persistence compare it
 }
 
 func NewCRDTState() *CRDTState {
@@ -194,6 +196,7 @@ func (s *CRDTState) Apply(op Op) bool {
 	}
 	s.SeenOps[op.ID] = true
 	s.VV.Record(op.ID)
+	s.version++
 
 	switch op.Type {
 	case OpMove:

@@ -64,24 +64,32 @@ func JournalObjectPath(deviceID string, batchSeq uint64) string {
 
 // ParseJournalObjectPath extracts (deviceID, batchSeq) from "journals/<dev>/seq_<seq>.jnl.enc".
 func ParseJournalObjectPath(objPath string) (deviceID string, batchSeq uint64, ok bool) {
-	if !strings.HasPrefix(objPath, PrefixJournals) || !strings.HasSuffix(objPath, ".jnl.enc") {
+	return parseSeqObjectPath(objPath, PrefixJournals, "seq_", ".jnl.enc")
+}
+
+// ParseHeartbeatObjectPath extracts (deviceID, seq) from "devices/<dev>/hb_<seq>.hb.enc".
+func ParseHeartbeatObjectPath(objPath string) (deviceID string, seq uint64, ok bool) {
+	return parseSeqObjectPath(objPath, PrefixDevices, "hb_", ".hb.enc")
+}
+
+func parseSeqObjectPath(objPath, dirPrefix, namePrefix, suffix string) (deviceID string, seq uint64, ok bool) {
+	if !strings.HasPrefix(objPath, dirPrefix) || !strings.HasSuffix(objPath, suffix) {
 		return "", 0, false
 	}
-	rest := strings.TrimPrefix(objPath, PrefixJournals)
+	rest := strings.TrimPrefix(objPath, dirPrefix)
 	slash := strings.LastIndexByte(rest, '/')
 	if slash <= 0 {
 		return "", 0, false
 	}
 	deviceID = rest[:slash]
-	base := strings.TrimSuffix(rest[slash+1:], ".jnl.enc")
-	if !strings.HasPrefix(base, "seq_") {
+	base := strings.TrimSuffix(rest[slash+1:], suffix)
+	if !strings.HasPrefix(base, namePrefix) {
 		return "", 0, false
 	}
-	numStr := strings.TrimPrefix(base, "seq_")
+	numStr := strings.TrimPrefix(base, namePrefix)
 	if numStr == "" {
 		return "", 0, false
 	}
-	var seq uint64
 	for i := 0; i < len(numStr); i++ {
 		c := numStr[i]
 		if c < '0' || c > '9' {

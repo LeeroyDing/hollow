@@ -323,6 +323,8 @@ type FS struct {
 
 	syncMu     sync.Mutex
 	syncEng    *hsync.Engine
+	syncSaved   uint64 // engine SaveVersion last written to SQLite
+	syncApplied uint64 // engine TreeVersion last applied to SQLite; 0 = apply again
 	backupView *backupViewState
 
 	snapOpMu         sync.Mutex
@@ -628,6 +630,7 @@ func (f *FS) Stop() {
 	}
 	f.packer.Stop()
 	f.syncMu.Lock()
+	f.syncSaved = 0 // the time of the last poll is only worth writing now
 	f.persistSyncStateLocked()
 	f.syncMu.Unlock()
 	_ = f.cache.SaveIndex()

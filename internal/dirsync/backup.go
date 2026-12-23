@@ -175,26 +175,10 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 
 	fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
 	wantedHashes := make(map[string]bool, len(snap.Blobs))
-	recs := make([]hsync.BlobRecord, 0, len(snap.Blobs))
-	for h, br := range snap.Blobs {
+	for h := range snap.Blobs {
 		wantedHashes[h] = true
-		recs = append(recs, br)
 	}
 	localSources := m.findLocalBlobSources(wantedHashes)
-
-	// Coalesced prefetch for small/medium restore sets
-	var prefetch []hsync.BlobRecord
-	var prefBytes int64
-	for _, br := range recs {
-		if prefBytes+br.EncLen > 64*1024*1024 {
-			break
-		}
-		prefetch = append(prefetch, br)
-		prefBytes += br.EncLen
-	}
-	if err := fetcher.Prefetch(ctx, prefetch, localSources); err != nil {
-		return nil, err
-	}
 
 	rep := &RestoreReport{
 		SnapshotID:   snap.ID,
@@ -241,11 +225,9 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 		return m.eng.LookupLiveBlob(hash)
 	}
 
-	// 2. Restore files and symlinks atomically.
+	// 2. Restore symlinks, then files in durable batches. Every entry appears under its name complete.
+	var files []hsync.BackupEntry
 	for _, ent := range leaves {
-		if err := ctx.Err(); err != nil {
-			return nil, err
-		}
 		dstAbs := filepath.Join(absDest, filepath.FromSlash(ent.RelPath))
 		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
 			return nil, err
@@ -264,19 +246,41 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 				return nil, fmt.Errorf("restore symlink %s: %w", ent.RelPath, err)
 			}
 			rep.RestoredLinks++
-
 		case meta.KindFile:
-			tmpFile := filepath.Join(tmpDir, "rst_"+randomHex(6))
-			if err := writeExtentsToTempFile(ctx, tmpFile, ent.Extents, ent.Size, ent.Mode, ent.MtimeNS, lookupBlob, fetcher, localSources); err != nil {
-				return nil, fmt.Errorf("restore file %s: %w", ent.RelPath, err)
+			files = append(files, ent)
+		}
+	}
+	for _, r := range batchPuts(len(files), func(i int) int64 { return files[i].Size }) {
+		batch := files[r[0]:r[1]]
+		puts := make([]*filePut, len(batch))
+		tmps := make([]string, len(batch))
+		dsts := make([]string, len(batch))
+		for i, ent := range batch {
+			tmps[i] = filepath.Join(tmpDir, "rst_"+randomHex(6))
+			dsts[i] = filepath.Join(absDest, filepath.FromSlash(ent.RelPath))
+			puts[i] = &filePut{tmpPath: tmps[i], extents: ent.Extents, size: ent.Size, mode: ent.Mode, mtimeNS: ent.MtimeNS}
+		}
+		if err := fetcher.writeFiles(ctx, puts, lookupBlob, localSources); err != nil {
+			return nil, fmt.Errorf("restore files: %w", err)
+		}
+		if err := syncFiles(ctx, tmps); err != nil {
+			return nil, fmt.Errorf("sync restored files: %w", err)
+		}
+		if err := parallelEach(ctx, renameWorkers, len(batch), func(i int) error {
+			if err := replaceFileInBatch(tmps[i], dsts[i]); err != nil {
+				return fmt.Errorf("install restored file %s: %w", batch[i].RelPath, err)
 			}
-			if err := replaceFileAtomic(tmpFile, dstAbs); err != nil {
-				_ = os.Remove(tmpFile)
-				return nil, fmt.Errorf("install restored file %s: %w", ent.RelPath, err)
+			if runtime.GOOS != "windows" && batch[i].Mode != 0 {
+				_ = os.Chmod(dsts[i], os.FileMode(batch[i].Mode)&os.ModePerm)
 			}
-			if runtime.GOOS != "windows" && ent.Mode != 0 {
-				_ = os.Chmod(dstAbs, os.FileMode(ent.Mode)&os.ModePerm)
-			}
+			return nil
+		}); err != nil {
+			return nil, err
+		}
+		if err := syncRenames(ctx, tmpDir, dsts); err != nil {
+			return nil, fmt.Errorf("sync restored files: %w", err)
+		}
+		for _, ent := range batch {
 			rep.RestoredFiles++
 			rep.RestoredBytes += ent.Size
 		}

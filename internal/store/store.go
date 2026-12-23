@@ -56,3 +56,8 @@ type SyncObjectStore interface {
 type SyncChangeFeed interface {
 	PollSyncChanges(ctx context.Context, pageToken string) (newToken string, objs []SnapshotInfo, fullReset bool, err error)
 }
+
+// LocalPoller is implemented by change feeds that can answer without a network round trip.
+type LocalPoller interface {
+	PollIsLocal() bool
+}

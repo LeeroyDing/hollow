@@ -31,6 +31,9 @@ func isLockedFileErr(_ error) bool { return false }
 
 func isSymlinkPrivilegeErr(_ error) bool { return false }
 
+// replaceFileInBatch is replaceFileAtomic for callers that make the rename durable themselves.
+func replaceFileInBatch(tmpPath, dstPath string) error { return replaceFileAtomic(tmpPath, dstPath) }
+
 func replaceFileAtomic(tmpPath, dstPath string) error {
 	clearReadOnly(dstPath)
 	return os.Rename(tmpPath, dstPath)

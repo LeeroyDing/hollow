@@ -1,0 +1,330 @@
+package dirsync
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"os"
+	"time"
+
+	hsync "github.com/wspl/hollow/internal/sync"
+)
+
+// daemonHeartbeatGap spaces the heartbeats of a daemon whose vault keeps changing.
+const daemonHeartbeatGap = 30 * time.Second
+
+// passPlan narrows a pass to what the daemon knows needs attention. Without one, a pass reads all
+// selected folders completely, polls the cloud, and checks every projected file on disk.
+type passPlan struct {
+	scan map[string]bool // folders whose local content may have changed
+	pull bool            // the cloud has news
+}
+
+func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *SyncReport, needRescan bool, err error) {
+	allSelected, err := m.selectFoldersLocked(opts)
+	if err != nil {
+		return nil, false, err
+	}
+	defer func() {
+		if err != nil {
+			_ = m.commitLocked(commitOptions{}) // keep what succeeded, such as uploaded packs
+		}
+	}()
+	incremental := opts.plan != nil
+	due := func(id string) bool { return !incremental || opts.plan.scan[id] }
+
+	reports := make([]FolderReport, len(allSelected))
+	var selected []int // CRDT folders; snapshot-only ones take the low-RAM SQLite + V2 Merkle path
+	allBackup := true
+	for i, fc := range allSelected {
+		reports[i] = FolderReport{
+			FolderID:     fc.ID,
+			LocalDir:     fc.LocalDir,
+			RemotePrefix: fc.RemotePrefix,
+			Mode:         fc.Mode,
+			BackupPolicy: fc.BackupPolicy,
+		}
+		if fc.Mode == ModeBackup && fc.SnapshotOnly {
+			if due(fc.ID) {
+				if reports[i], err = m.syncSnapshotOnlyFolder(ctx, fc, opts); err != nil {
+					return nil, false, err
+				}
+			}
+			continue
+		}
+		selected = append(selected, i)
+		allBackup = allBackup && fc.Mode == ModeBackup
+	}
+	if len(selected) == 0 {
+		return &SyncReport{DeviceID: m.eng.DeviceID(), Folders: reports}, false, nil
+	}
+
+	states := make(map[string]*folderState, len(selected))
+	prePull := false
+	for _, i := range selected {
+		fc := allSelected[i]
+		fs, err := m.folderStateLocked(fc)
+		if err != nil {
+			return nil, false, fmt.Errorf("load baseline %s: %w", fc.ID, err)
+		}
+		states[fc.ID] = fs
+		// Pull before scanning on first-time folder join (empty baseline) OR one-way backup.
+		if due(fc.ID) && (len(fs.baseline) == 0 || fc.Mode == ModeBackup) {
+			prePull = true
+		}
+	}
+	if !m.caughtUp {
+		// The previous process may have died between two steps, or a power cut undone its last
+		// commits. The vault then knows ops of this device that the local state lacks, and the disk
+		// holds files that the baseline lacks. With the vault at hand, the scan recognizes both.
+		prePull = true
+	}
+
+	totalPulled := 0
+	if prePull {
+		n, err := m.eng.Pull(ctx)
+		if err != nil {
+			return nil, false, fmt.Errorf("pre-scan cloud pull: %w", err)
+		}
+		totalPulled += n
+		m.caughtUp = true
+	}
+
+	// 1. Scan local folders, uploading encrypted packs BEFORE recording ops that reference them.
+	kv := make(map[string][]byte)
+	scanned := make(map[string]map[string]*diskEntry, len(selected))
+	preProj := m.eng.Project()
+	for _, i := range selected {
+		fc := allSelected[i]
+		if !due(fc.ID) {
+			continue
+		}
+		disk, err := m.scanFolderLocked(ctx, fc, states[fc.ID], preProj, opts, kv, &reports[i])
+		if err != nil {
+			return nil, false, err
+		}
+		scanned[fc.ID] = disk
+	}
+
+	// 2. Pull, then push (with Pre-Push Audit blob repack callback). A pass that found nothing to
+	// publish and was not told about news leaves the cloud alone.
+	pushed := 0
+	if !incremental || opts.plan.pull || m.eng.HasPending() {
+		if !(prePull && allBackup) {
+			n, err := m.eng.Pull(ctx)
+			if err != nil {
+				return nil, false, fmt.Errorf("cloud pull: %w", err)
+			}
+			totalPulled += n
+		}
+		po := hsync.PushOptions{SkipPull: true}
+		if incremental {
+			po.HeartbeatMinGap = daemonHeartbeatGap
+		}
+		if pushed, err = m.eng.PushWith(ctx, m.repackMissingBlobs, po); err != nil {
+			return nil, false, fmt.Errorf("cloud push: %w", err)
+		}
+	}
+
+	// 3. Bring bidirectional folders in line with the vault; snapshot backup folders.
+	postProj := m.eng.Project()
+	treeVersion := m.eng.TreeVersion()
+	observed := m.othersObserved()
+	anyNeedRescan := false
+	for _, i := range selected {
+		fc, fs, rep := allSelected[i], states[allSelected[i].ID], &reports[i]
+		if incremental && fs.settled && fs.treeVersion == treeVersion && !(fc.Mode == ModeBackup && due(fc.ID)) {
+			rep.Conflicts = fs.conflicts
+			continue
+		}
+		if fc.Mode == ModeBackup {
+			if err := m.snapshotBackupLocked(ctx, fc, postProj, opts, kv, rep); err != nil {
+				return nil, false, err
+			}
+			fs.treeVersion, fs.settled = treeVersion, true
+			continue
+		}
+		deferred := len(rep.DeferredLocked)
+		fs.settled = false
+		needRescan, err := m.materializeLocked(ctx, fc, fs, postProj, scanned[fc.ID], rep)
+		if err != nil {
+			return nil, false, fmt.Errorf("materialize %s (%s): %w", fc.ID, fc.LocalDir, err)
+		}
+		fs.treeVersion, fs.conflicts = treeVersion, rep.Conflicts
+		if fs.settled = !needRescan && len(rep.DeferredLocked) == deferred; fs.settled {
+			fs.reflects = observed
+		}
+		anyNeedRescan = anyNeedRescan || needRescan
+	}
+
+	// 4. Save what is left.
+	if err := m.commitLocked(commitOptions{kv: kv}); err != nil {
+		return nil, false, fmt.Errorf("commit dirsync state: %w", err)
+	}
+	st := m.eng.Stats()
+	return &SyncReport{
+		DeviceID:   st.DeviceID,
+		PulledOps:  totalPulled,
+		PushedOps:  pushed,
+		Conflicts:  st.Conflicts,
+		ActiveDevs: len(st.ActiveDevices),
+		Folders:    reports,
+	}, anyNeedRescan, nil
+}
+
+func (m *Manager) scanFolderLocked(
+	ctx context.Context,
+	fc FolderConfig,
+	fs *folderState,
+	proj *hsync.Projection,
+	opts SyncOptions,
+	kv map[string][]byte,
+	rep *FolderReport,
+) (map[string]*diskEntry, error) {
+	if fc.Mode == ModeBidirectional {
+		if err := os.MkdirAll(fc.LocalDir, 0o755); err != nil {
+			return nil, fmt.Errorf("ensure local dir %s: %w", fc.LocalDir, err)
+		}
+	}
+	if fc.PreHook != "" {
+		if err := runFolderHook(ctx, fc, "pre", fc.PreHook, m.cfg.HookTimeout); err != nil {
+			return nil, fmt.Errorf("folder %s: %w", fc.ID, err)
+		}
+	}
+
+	var stamps map[string]string
+	var savedStamps []byte
+	if fc.UseSQLiteConsistent() {
+		stamps = make(map[string]string)
+		if savedStamps, _ = m.state.LoadKV(kvSQLiteStampsPfx + fc.ID); len(savedStamps) > 0 {
+			_ = json.Unmarshal(savedStamps, &stamps)
+		}
+	}
+
+	scanStart := m.cfg.NowFn().UnixNano()
+	batcher := newPackBatcher(m.cfg, m.eng, m.backend, m.blobCache)
+	disk, err := m.scanInto(ctx, fc, fs, batcher, stamps, proj, opts, rep)
+	var flushErr error
+	if err == nil {
+		flushErr = batcher.Flush(ctx)
+	} else {
+		batcher.Abort()
+	}
+	var postErr error
+	if fc.PostHook != "" {
+		postErr = runFolderHook(ctx, fc, "post", fc.PostHook, m.cfg.HookTimeout)
+	}
+	switch {
+	case err != nil:
+		return nil, fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, err)
+	case flushErr != nil:
+		return nil, fmt.Errorf("flush packs for %s: %w", fc.ID, flushErr)
+	case postErr != nil:
+		return nil, fmt.Errorf("folder %s: %w", fc.ID, postErr)
+	}
+	fs.lastScanNS = scanStart
+	if fs.view != nil {
+		for _, rel := range rep.DeferredLocked {
+			fs.view.mark(rel, false)
+		}
+	}
+	if len(stamps) > 0 || len(savedStamps) > 0 {
+		if raw, err := json.Marshal(stamps); err == nil && !bytes.Equal(raw, savedStamps) {
+			kv[kvSQLiteStampsPfx+fc.ID] = raw
+		}
+	}
+	rep.UploadedPacks = batcher.uploadedPacks
+	rep.UploadedBytes = batcher.uploadedBytes
+	rep.DedupSavedBytes = batcher.dedupSavedBytes
+	return disk, nil
+}
+
+func (m *Manager) scanInto(
+	ctx context.Context,
+	fc FolderConfig,
+	fs *folderState,
+	batcher *packBatcher,
+	stamps map[string]string,
+	proj *hsync.Projection,
+	opts SyncOptions,
+	rep *FolderReport,
+) (map[string]*diskEntry, error) {
+	matcher := loadFolderIgnoreMatcher(fc)
+	var disk map[string]*diskEntry
+	var recheck func(rel string) (*diskEntry, error)
+	var err error
+	start := time.Now()
+	if fs.view != nil {
+		if opts.plan == nil {
+			fs.view.markAll()
+		}
+		disk, err = fs.view.refresh(matcher)
+		recheck = fs.view.recheck
+	} else {
+		disk, err = scanDiskTree(fc.LocalDir, matcher)
+	}
+	fs.readCost = time.Since(start)
+	if err != nil {
+		return nil, err
+	}
+	if fc.Mode == ModeBackup {
+		return disk, scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
+	}
+	return disk, scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, recheck, fs, proj, opts, rep)
+}
+
+func (m *Manager) materializeLocked(
+	ctx context.Context,
+	fc FolderConfig,
+	fs *folderState,
+	proj *hsync.Projection,
+	disk map[string]*diskEntry,
+	rep *FolderReport,
+) (needRescan bool, err error) {
+	fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
+	env := materializeEnv{
+		fetcher:      fetcher,
+		localSources: m.findLocalBlobSources,
+		onDisk:       disk,
+		placed: func(rels []string) error {
+			return m.commitLocked(commitOptions{placedIn: fc.ID, placed: rels})
+		},
+	}
+	if fs.view != nil {
+		env.touched = fs.view.mark
+	}
+	needRescan, err = materializeBidirectional(ctx, fc, m.eng, env, fs.baseline, proj, rep)
+	rep.DownloadedBytes = fetcher.DownloadedBytes()
+	if needRescan && fs.view != nil {
+		fs.view.markAll() // something changed while syncing; events for it may still be on their way
+	}
+	return needRescan, err
+}
+
+func (m *Manager) snapshotBackupLocked(
+	ctx context.Context,
+	fc FolderConfig,
+	proj *hsync.Projection,
+	opts SyncOptions,
+	kv map[string][]byte,
+	rep *FolderReport,
+) error {
+	if !fc.AutoSnapshot && !opts.ForceSnapshot {
+		return nil
+	}
+	snap, err := buildBackupSnapshot(fc, m.eng.DeviceID(), opts.SnapshotNote, m.cfg.NowFn(), proj, m.eng)
+	if err != nil {
+		return fmt.Errorf("build backup snapshot for %s: %w", fc.ID, err)
+	}
+	prev, _ := m.state.LoadKV(kvLastTreePfx + fc.ID)
+	if !opts.ForceSnapshot && len(prev) > 0 && snap.TreeHash == string(prev) {
+		return nil
+	}
+	if _, err := hsync.PutBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, snap); err != nil {
+		return fmt.Errorf("upload backup snapshot for %s: %w", fc.ID, err)
+	}
+	rep.SnapshotID = snap.ID
+	kv[kvLastTreePfx+fc.ID] = []byte(snap.TreeHash)
+	return nil
+}

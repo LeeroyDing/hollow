@@ -256,7 +256,6 @@ Subcommands:
 		ctx := context.Background()
 		var folders []dirsync.FolderConfig
 		var opts dirsync.SyncOptions
-		opts.PublishHeartbt = true
 		if fs.NArg() >= 1 {
 			localDir := fs.Arg(0)
 			remotePrefix := "/" + filepath.Base(localDir)
@@ -297,8 +296,8 @@ Subcommands:
 		dataDir := fs.String("data-dir", defaultDataDir(), "vault data directory")
 		deviceID := fs.String("device-id", "", "optional explicit device ID")
 		all := fs.Bool("all", false, "also run registered one-way backup folders")
-		scanInterval := fs.Duration("scan-interval", 1*time.Second, "local directory scan interval")
-		syncInterval := fs.Duration("sync-interval", 5*time.Second, "cloud sync poll interval")
+		scanInterval := fs.Duration("scan-interval", 1*time.Second, "shortest time between two looks at a changed folder; also the scan interval where file events are unavailable")
+		syncInterval := fs.Duration("sync-interval", 5*time.Second, "how often to ask the cloud for changes")
 		quiescence := fs.Duration("quiescence", 500*time.Millisecond, "file write settle delay before uploading")
 		compression := fs.String("compression", "fast", "compression mode: off | fast | best")
 		ignoreDefaults := fs.Bool("ignore-defaults", false, "exclude build artifacts (ad-hoc mode)")
@@ -692,9 +691,8 @@ Subcommands:
 
 		var folders []dirsync.FolderConfig
 		opts := dirsync.SyncOptions{
-			ForceSnapshot:  *forceSnap,
-			SnapshotNote:   *note,
-			PublishHeartbt: true,
+			ForceSnapshot: *forceSnap,
+			SnapshotNote:  *note,
 		}
 		if fs.NArg() >= 1 {
 			localDir := fs.Arg(0)

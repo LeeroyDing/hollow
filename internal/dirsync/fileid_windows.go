@@ -89,6 +89,15 @@ func isSymlinkPrivilegeErr(err error) bool {
 }
 
 func replaceFileAtomic(tmpPath, dstPath string) error {
+	return moveFile(tmpPath, dstPath, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+}
+
+// replaceFileInBatch is replaceFileAtomic for callers that make the rename durable themselves.
+func replaceFileInBatch(tmpPath, dstPath string) error {
+	return moveFile(tmpPath, dstPath, windows.MOVEFILE_REPLACE_EXISTING)
+}
+
+func moveFile(tmpPath, dstPath string, flags uint32) error {
 	clearReadOnly(dstPath)
 	srcPtr, err := windows.UTF16PtrFromString(tmpPath)
 	if err != nil {
@@ -100,7 +109,7 @@ func replaceFileAtomic(tmpPath, dstPath string) error {
 	}
 	var lastErr error
 	for attempt := 0; attempt < 4; attempt++ {
-		err = windows.MoveFileEx(srcPtr, dstPtr, windows.MOVEFILE_REPLACE_EXISTING|windows.MOVEFILE_WRITE_THROUGH)
+		err = windows.MoveFileEx(srcPtr, dstPtr, flags)
 		if err == nil {
 			return nil
 		}

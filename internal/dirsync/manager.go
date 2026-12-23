@@ -5,15 +5,12 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
-	"log"
 	"os"
 	"path/filepath"
 	"runtime"
 	"sort"
-	"strconv"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/store"
@@ -33,9 +30,11 @@ type Manager struct {
 	blobCache *localBlobCache
 	lock      *procLock
 
-	folders    []FolderConfig
-	foldersMap map[string]FolderConfig
-	lastHBTime time.Time
+	folders     []FolderConfig
+	foldersMap  map[string]FolderConfig
+	states      map[string]*folderState
+	caughtUp    bool   // pulled since the process started
+	savedEngine uint64 // engine SaveVersion as of the last commit
 }
 
 // NewManager initializes a standalone dirsync Manager backed by <cfg.DataDir>/dirsync/.
@@ -118,6 +117,8 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		TombstoneGrace:  cfg.TombstoneGrace,
 		DedupLeaseTTL:   cfg.DedupLeaseTTL,
 		ProjOptions:     projOpts,
+
+		HeartbeatInterval: cfg.HeartbeatInterval,
 	}, syncStore)
 
 	if raw, err := sdb.LoadEngineState(); err == nil && len(raw) > 0 {
@@ -139,6 +140,8 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		blobCache:  bcache,
 		lock:       plock,
 		foldersMap: make(map[string]FolderConfig),
+
+		savedEngine: eng.SaveVersion(),
 	}
 	if err := m.SetFolders(folders); err != nil {
 		_ = m.Close()
@@ -196,6 +199,7 @@ func (m *Manager) SetFolders(folders []FolderConfig) error {
 	m.mu.Lock()
 	m.folders = norm
 	m.foldersMap = byID
+	m.states = make(map[string]*folderState, len(norm))
 	m.mu.Unlock()
 	return nil
 }
@@ -233,12 +237,36 @@ func (m *Manager) selectFoldersLocked(opts SyncOptions) ([]FolderConfig, error) 
 	return out, nil
 }
 
+// findLocalBlobSources looks for wanted blobs in files that are already synced on this machine.
 func (m *Manager) findLocalBlobSources(wanted map[string]bool) map[string]localBlobLoc {
-	dirs := make(map[string]string, len(m.folders))
+	out := make(map[string]localBlobLoc)
+	unloaded := make(map[string]string)
 	for _, fc := range m.folders {
-		dirs[fc.ID] = fc.LocalDir
+		fs := m.states[fc.ID]
+		if fs == nil {
+			unloaded[fc.ID] = fc.LocalDir
+			continue
+		}
+		for rel, e := range fs.baseline {
+			for _, ex := range e.Extents {
+				if _, have := out[ex.BlobHash]; wanted[ex.BlobHash] && !have {
+					out[ex.BlobHash] = localBlobLoc{
+						AbsPath: filepath.Join(fc.LocalDir, filepath.FromSlash(rel)),
+						Offset:  ex.FileOffset,
+						Length:  ex.Length,
+					}
+				}
+			}
+		}
 	}
-	return m.state.FindLocalBlobSources(dirs, wanted)
+	if len(unloaded) > 0 && len(out) < len(wanted) {
+		for h, loc := range m.state.FindLocalBlobSources(unloaded, wanted) {
+			if _, have := out[h]; !have {
+				out[h] = loc
+			}
+		}
+	}
+	return out
 }
 
 // repackMissingBlobs recovers blobs whose cloud packs were remotely GC'd while offline
@@ -365,337 +393,6 @@ func mergeSyncReports(a, b *SyncReport) *SyncReport {
 	return out
 }
 
-func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (*SyncReport, bool, error) {
-	allSelected, err := m.selectFoldersLocked(opts)
-	if err != nil {
-		return nil, false, err
-	}
-
-	// Partition snapshot-only folders (low-RAM SQLite + V2 Merkle path) from CRDT folders.
-	var selected []FolderConfig
-	var snapOnly []FolderConfig
-	for _, fc := range allSelected {
-		if fc.Mode == ModeBackup && fc.SnapshotOnly {
-			snapOnly = append(snapOnly, fc)
-		} else {
-			selected = append(selected, fc)
-		}
-	}
-
-	snapReports := make(map[string]FolderReport, len(snapOnly))
-	for _, fc := range snapOnly {
-		srep, serr := m.syncSnapshotOnlyFolder(ctx, fc, opts)
-		if serr != nil {
-			return nil, false, serr
-		}
-		snapReports[fc.ID] = srep
-	}
-
-	// Fast path: when all selected folders are snapshot-only, skip CRDT Pull/Push/Project/Marshal entirely!
-	if len(selected) == 0 {
-		outFolders := make([]FolderReport, 0, len(allSelected))
-		for _, fc := range allSelected {
-			outFolders = append(outFolders, snapReports[fc.ID])
-		}
-		return &SyncReport{
-			DeviceID: m.eng.DeviceID(),
-			Folders:  outFolders,
-		}, false, nil
-	}
-
-	prevBaselines := make(map[string]map[string]*BaselineEntry, len(selected))
-	nextBaselines := make(map[string]map[string]*BaselineEntry, len(selected))
-	lastScans := make(map[string]int64, len(selected))
-	needPrePull := false
-
-	for _, fc := range selected {
-		bl, err := m.state.LoadBaseline(fc.ID)
-		if err != nil {
-			return nil, false, fmt.Errorf("load baseline %s: %w", fc.ID, err)
-		}
-		prevCopy := make(map[string]*BaselineEntry, len(bl))
-		for k, v := range bl {
-			prevCopy[k] = v.Clone()
-		}
-		prevBaselines[fc.ID] = prevCopy
-		nextBaselines[fc.ID] = bl
-
-		if rawTS, _ := m.state.LoadKV(kvLastScanPfx + fc.ID); len(rawTS) > 0 {
-			if v, perr := strconv.ParseInt(string(rawTS), 10, 64); perr == nil {
-				lastScans[fc.ID] = v
-			}
-		}
-		// Always pull before scanning on first-time folder join (empty baseline) OR one-way backup!
-		if len(bl) == 0 || fc.Mode == ModeBackup {
-			needPrePull = true
-		}
-	}
-
-	allBackup := len(selected) > 0
-	for _, fc := range selected {
-		if fc.Mode != ModeBackup {
-			allBackup = false
-			break
-		}
-	}
-
-	totalPulled := 0
-	didPrePull := false
-	if needPrePull && !opts.SkipCloudPull {
-		n, perr := m.eng.Pull(ctx)
-		if perr != nil {
-			return nil, false, fmt.Errorf("pre-scan cloud pull: %w", perr)
-		}
-		totalPulled += n
-		didPrePull = true
-	}
-
-	preProj := m.eng.Project()
-	scanStartNS := m.cfg.NowFn().UnixNano()
-	extraKV := make(map[string][]byte)
-	folderReports := make([]FolderReport, len(selected))
-
-	// 1. Scan all selected local folders, streaming encrypted packs BEFORE recording journal ops.
-	for i, fc := range selected {
-		if fc.Mode == ModeBidirectional {
-			if err := os.MkdirAll(fc.LocalDir, 0o755); err != nil {
-				return nil, false, fmt.Errorf("ensure local dir %s: %w", fc.LocalDir, err)
-			}
-		}
-		rep := FolderReport{
-			FolderID:     fc.ID,
-			LocalDir:     fc.LocalDir,
-			RemotePrefix: fc.RemotePrefix,
-			Mode:         fc.Mode,
-			BackupPolicy: fc.BackupPolicy,
-		}
-		if fc.PreHook != "" {
-			if herr := runFolderHook(ctx, fc, "pre", fc.PreHook, m.cfg.HookTimeout); herr != nil {
-				return nil, false, fmt.Errorf("folder %s: %w", fc.ID, herr)
-			}
-		}
-
-		var sqliteStamps map[string]string
-		var hadSQLiteStamps bool
-		if fc.Mode == ModeBackup && fc.UseSQLiteConsistent() {
-			sqliteStamps = make(map[string]string)
-			if rawSt, _ := m.state.LoadKV(kvSQLiteStampsPfx + fc.ID); len(rawSt) > 0 {
-				hadSQLiteStamps = true
-				_ = json.Unmarshal(rawSt, &sqliteStamps)
-			}
-		}
-
-		batcher := newPackBatcher(m.cfg, m.eng, m.backend, m.blobCache)
-		var serr error
-		if fc.Mode == ModeBackup {
-			serr = scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, nextBaselines[fc.ID], sqliteStamps, preProj, lastScans[fc.ID], opts, &rep)
-		} else {
-			serr = scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, nextBaselines[fc.ID], preProj, lastScans[fc.ID], opts, &rep)
-		}
-		var flushErr error
-		if serr == nil {
-			flushErr = batcher.Flush(ctx)
-		} else {
-			batcher.Abort()
-		}
-		var postErr error
-		if fc.PostHook != "" {
-			postErr = runFolderHook(ctx, fc, "post", fc.PostHook, m.cfg.HookTimeout)
-		}
-		if serr != nil {
-			return nil, false, fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, serr)
-		}
-		if flushErr != nil {
-			return nil, false, fmt.Errorf("flush packs for %s: %w", fc.ID, flushErr)
-		}
-		if postErr != nil {
-			return nil, false, fmt.Errorf("folder %s: %w", fc.ID, postErr)
-		}
-		if len(sqliteStamps) > 0 || hadSQLiteStamps {
-			if rawSt, merr := json.Marshal(sqliteStamps); merr == nil {
-				extraKV[kvSQLiteStampsPfx+fc.ID] = rawSt
-			}
-		}
-		rep.UploadedPacks = batcher.uploadedPacks
-		rep.UploadedBytes = batcher.uploadedBytes
-		rep.DedupSavedBytes = batcher.dedupSavedBytes
-		folderReports[i] = rep
-		extraKV[kvLastScanPfx+fc.ID] = []byte(strconv.FormatInt(scanStartNS, 10))
-	}
-
-	// 2. Cloud Pull & Push (with Pre-Push Audit blob repack callback) + Heartbeat.
-	// Skip redundant second Pull on backup-only passes that just pulled before scanning.
-	if !opts.SkipCloudPull && !(didPrePull && allBackup) {
-		n, perr := m.eng.Pull(ctx)
-		if perr != nil {
-			return nil, false, fmt.Errorf("cloud pull: %w", perr)
-		}
-		totalPulled += n
-	}
-	pushed, err := m.eng.Push(ctx, m.repackMissingBlobs)
-	if err != nil {
-		return nil, false, fmt.Errorf("cloud push: %w", err)
-	}
-	now := m.cfg.NowFn()
-	if opts.PublishHeartbt || m.lastHBTime.IsZero() || now.Sub(m.lastHBTime) >= 30*time.Second {
-		if herr := m.eng.PublishHeartbeat(ctx); herr == nil {
-			m.lastHBTime = now
-		}
-	}
-
-	// 3. Recompute final deterministic CRDT projection.
-	postProj := m.eng.Project()
-	anyNeedRescan := false
-
-	// Build local blob sources index once for zero-bandwidth local copy during Materialize.
-	allLiveBlobs := postProj.LiveBlobs
-	localSources := m.findLocalBlobSources(allLiveBlobs)
-
-	// 4. Materialize bidirectional folders; create encrypted backup snapshots for backup folders.
-	for i, fc := range selected {
-		rep := &folderReports[i]
-		if fc.Mode == ModeBidirectional {
-			fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
-			needRescan, merr := materializeBidirectional(ctx, fc, m.eng, fetcher, localSources, nextBaselines[fc.ID], postProj, rep)
-			rep.DownloadedBytes = fetcher.DownloadedBytes()
-			if merr != nil {
-				return nil, false, fmt.Errorf("materialize %s (%s): %w", fc.ID, fc.LocalDir, merr)
-			}
-			if needRescan {
-				anyNeedRescan = true
-			}
-		} else if fc.Mode == ModeBackup {
-			if fc.AutoSnapshot || opts.ForceSnapshot {
-				snap, berr := buildBackupSnapshot(fc, m.eng.DeviceID(), opts.SnapshotNote, m.cfg.NowFn(), postProj, m.eng)
-				if berr != nil {
-					return nil, false, fmt.Errorf("build backup snapshot for %s: %w", fc.ID, berr)
-				}
-				prevTreeHashRaw, _ := m.state.LoadKV(kvLastTreePfx + fc.ID)
-				prevTreeHash := string(prevTreeHashRaw)
-				if opts.ForceSnapshot || prevTreeHash == "" || snap.TreeHash != prevTreeHash {
-					if _, perr := hsync.PutBackupSnapshot(ctx, m.syncStore, m.cfg.MasterKey, snap); perr != nil {
-						return nil, false, fmt.Errorf("upload backup snapshot for %s: %w", fc.ID, perr)
-					}
-					rep.SnapshotID = snap.ID
-					extraKV[kvLastTreePfx+fc.ID] = []byte(snap.TreeHash)
-				}
-			}
-		}
-	}
-
-	// 5. Atomically persist updated baselines + engine snapshot in one SQLite transaction.
-	// Skip expensive re-marshaling on completely idle passes where nothing changed locally or remotely.
-	engDirty := totalPulled > 0 || pushed > 0 || !opts.SkipCloudPull
-	if !engDirty {
-		for _, r := range folderReports {
-			if r.LocalCreated+r.LocalModified+r.LocalDeleted+r.LocalMoved+r.LocalResolved+
-				r.RemoteApplied+r.RemoteDeleted+r.RemoteMoved > 0 || r.SnapshotID != "" {
-				engDirty = true
-				break
-			}
-		}
-	}
-	var engSnap []byte
-	if engDirty {
-		var merr error
-		engSnap, merr = m.eng.MarshalSnapshot()
-		if merr != nil {
-			return nil, false, fmt.Errorf("marshal sync engine snapshot: %w", merr)
-		}
-	}
-	if err := m.state.CommitState(prevBaselines, nextBaselines, engSnap, extraKV); err != nil {
-		return nil, false, fmt.Errorf("commit dirsync state: %w", err)
-	}
-
-	finalReports := folderReports
-	if len(snapReports) > 0 {
-		byCRDT := make(map[string]FolderReport, len(folderReports))
-		for _, r := range folderReports {
-			byCRDT[r.FolderID] = r
-		}
-		finalReports = make([]FolderReport, 0, len(allSelected))
-		for _, fc := range allSelected {
-			if sr, ok := snapReports[fc.ID]; ok {
-				finalReports = append(finalReports, sr)
-			} else {
-				finalReports = append(finalReports, byCRDT[fc.ID])
-			}
-		}
-	}
-
-	st := m.eng.Stats()
-	return &SyncReport{
-		DeviceID:   st.DeviceID,
-		PulledOps:  totalPulled,
-		PushedOps:  pushed,
-		Conflicts:  st.Conflicts,
-		ActiveDevs: len(st.ActiveDevices),
-		Folders:    finalReports,
-	}, anyNeedRescan, nil
-}
-
-// Run runs the continuous local-directory sync loop until ctx is canceled.
-func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncReport)) error {
-	runOpts := opts
-	runOpts.UseQuiescence = true
-	runOpts.PublishHeartbt = true
-
-	// Initial full pass immediately on startup.
-	if rep, err := m.SyncOnce(ctx, runOpts); err != nil {
-		log.Printf("dirsync: initial sync warning: %v", err)
-	} else if onSync != nil {
-		onSync(rep)
-	}
-
-	scanInterval := m.cfg.ScanInterval
-	syncInterval := m.cfg.SyncInterval
-	if scanInterval > syncInterval {
-		scanInterval = syncInterval
-	}
-
-	scanTicker := time.NewTicker(scanInterval)
-	defer scanTicker.Stop()
-
-	lastCloudPull := m.cfg.NowFn()
-	lastCheckpoint := m.cfg.NowFn()
-
-	for {
-		select {
-		case <-ctx.Done():
-			return ctx.Err()
-		case <-scanTicker.C:
-			now := m.cfg.NowFn()
-			doCloudPull := now.Sub(lastCloudPull) >= syncInterval
-			passOpts := runOpts
-			passOpts.SkipCloudPull = !doCloudPull
-			passOpts.PublishHeartbt = false
-
-			rep, err := m.SyncOnce(ctx, passOpts)
-			if err != nil {
-				log.Printf("dirsync: sync pass warning: %v", err)
-				continue
-			}
-			if doCloudPull {
-				lastCloudPull = now
-			}
-			if onSync != nil && reportHasActivity(rep) {
-				onSync(rep)
-			}
-			// Periodically write a compacted checkpoint so newly joining devices bootstrap fast.
-			if now.Sub(lastCheckpoint) >= 15*time.Minute && m.eng.Stats().OpSeq > 0 {
-				m.mu.Lock()
-				if _, cerr := m.eng.WriteCheckpoint(ctx); cerr == nil {
-					if raw, merr := m.eng.MarshalSnapshot(); merr == nil {
-						_ = m.state.SaveKV(kvEngineState, raw)
-					}
-					lastCheckpoint = now
-				}
-				m.mu.Unlock()
-			}
-		}
-	}
-}
-
 func reportHasActivity(rep *SyncReport) bool {
 	if rep == nil {
 		return false
@@ -720,9 +417,7 @@ func (m *Manager) Status(ctx context.Context, pullFirst bool) (*hsync.EngineStat
 		if _, err := m.eng.Pull(ctx); err != nil {
 			return nil, err
 		}
-		if raw, err := m.eng.MarshalSnapshot(); err == nil {
-			_ = m.state.SaveKV(kvEngineState, raw)
-		}
+		_ = m.commitLocked(commitOptions{})
 	}
 	st := m.eng.Stats()
 	return &st, nil
@@ -783,11 +478,7 @@ func (m *Manager) ResolveConflict(ctx context.Context, vaultPath string) error {
 	if _, err := m.eng.Push(ctx, m.repackMissingBlobs); err != nil {
 		return err
 	}
-	raw, err := m.eng.MarshalSnapshot()
-	if err != nil {
-		return err
-	}
-	return m.state.SaveKV(kvEngineState, raw)
+	return m.commitLocked(commitOptions{})
 }
 
 // WriteCheckpoint writes an encrypted compacted CRDT checkpoint to cloud.
@@ -798,9 +489,7 @@ func (m *Manager) WriteCheckpoint(ctx context.Context) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if raw, merr := m.eng.MarshalSnapshot(); merr == nil {
-		_ = m.state.SaveKV(kvEngineState, raw)
-	}
+	_ = m.commitLocked(commitOptions{})
 	return p, nil
 }
 
@@ -1035,6 +724,9 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 				rep.PrunedCheckpoints = dc
 			}
 		}
+		if dh, herr := m.eng.SweepHeartbeats(ctx, "", 8); herr == nil {
+			rep.PrunedHeartbeats = dh
+		}
 	}
 
 	if !dryRun && stateChanged {
@@ -1043,9 +735,7 @@ func (m *Manager) RunGCWithOptions(ctx context.Context, opt GCOptions) (*GCRepor
 				return rep, fmt.Errorf("gc push updates: %w", err)
 			}
 		}
-		if raw, merr := m.eng.MarshalSnapshot(); merr == nil {
-			_ = m.state.SaveKV(kvEngineState, raw)
-		}
+		_ = m.commitLocked(commitOptions{})
 	}
 
 	if !dryRun {

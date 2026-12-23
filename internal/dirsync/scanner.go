@@ -11,6 +11,7 @@ import (
 	"runtime"
 	"sort"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/wspl/hollow/internal/ignore"
@@ -107,82 +108,82 @@ type fileIDKey struct {
 	ino uint64
 }
 
-func scanDiskTree(root string, matcher *folderIgnoreMatcher) (map[string]*diskEntry, error) {
-	out := make(map[string]*diskEntry)
-	var walk func(absDir, relDir string) error
-	walk = func(absDir, relDir string) error {
-		entries, err := os.ReadDir(absDir)
+// statDiskEntry reads one path. It returns nil without an error for what is never synced: paths that
+// are gone, FIFOs, sockets, and device nodes.
+func statDiskEntry(abs, rel string) (*diskEntry, error) {
+	fi, err := os.Lstat(abs)
+	if err != nil {
+		if os.IsNotExist(err) || errors.Is(err, syscall.ENOTDIR) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	mode := fi.Mode()
+	e := &diskEntry{RelPath: rel, AbsPath: abs, Size: fi.Size(), MtimeNS: fi.ModTime().UnixNano(), Mode: uint32(mode.Perm())}
+	switch {
+	case mode&os.ModeSymlink != 0:
+		e.Kind = meta.KindSymlink
+		if e.Target, err = os.Readlink(abs); err != nil {
+			return nil, nil
+		}
+	case mode.IsDir():
+		e.Kind = meta.KindDir
+	case mode.IsRegular():
+		e.Kind = meta.KindFile
+	default:
+		return nil, nil
+	}
+	e.DevID, e.InoID = getFileIdentity(abs, fi)
+	if e.Mode == 0 {
+		if e.Kind == meta.KindDir {
+			e.Mode = 0o755
+		} else {
+			e.Mode = 0o644
+		}
+	}
+	return e, nil
+}
+
+// walkDiskTree adds everything below absDir to out, keyed by path relative to the synced folder.
+func walkDiskTree(absDir, relDir string, matcher *folderIgnoreMatcher, out map[string]*diskEntry) error {
+	entries, err := os.ReadDir(absDir)
+	if err != nil {
+		if os.IsNotExist(err) && relDir != "" {
+			return nil // removed while walking
+		}
+		return err
+	}
+	for _, d := range entries {
+		rel := d.Name()
+		if relDir != "" {
+			rel = relDir + "/" + rel
+		}
+		if matcher.Match(d.Name(), rel) {
+			continue
+		}
+		e, err := statDiskEntry(filepath.Join(absDir, d.Name()), rel)
 		if err != nil {
-			if os.IsNotExist(err) && relDir == "" {
-				return fmt.Errorf("local directory %q does not exist", root)
-			}
 			return err
 		}
-		for _, d := range entries {
-			name := d.Name()
-			rel := name
-			if relDir != "" {
-				rel = relDir + "/" + name
-			}
-			if matcher.Match(name, rel) {
-				continue
-			}
-			abs := filepath.Join(absDir, name)
-			fi, lerr := os.Lstat(abs)
-			if lerr != nil {
-				if os.IsNotExist(lerr) {
-					continue
-				}
-				return lerr
-			}
-			mode := fi.Mode()
-			var kind meta.InodeKind
-			var target string
-			switch {
-			case mode&os.ModeSymlink != 0:
-				kind = meta.KindSymlink
-				t, rerr := os.Readlink(abs)
-				if rerr != nil {
-					continue
-				}
-				target = t
-			case mode.IsDir():
-				kind = meta.KindDir
-			case mode.IsRegular():
-				kind = meta.KindFile
-			default:
-				// Skip FIFOs, sockets, and device nodes safely.
-				continue
-			}
-			dev, ino := getFileIdentity(abs, fi)
-			perm := uint32(mode.Perm())
-			if perm == 0 {
-				if kind == meta.KindDir {
-					perm = 0o755
-				} else {
-					perm = 0o644
-				}
-			}
-			out[rel] = &diskEntry{
-				RelPath: rel,
-				AbsPath: abs,
-				Kind:    kind,
-				Size:    fi.Size(),
-				MtimeNS: fi.ModTime().UnixNano(),
-				Mode:    perm,
-				DevID:   dev,
-				InoID:   ino,
-				Target:  target,
-			}
-			if kind == meta.KindDir {
-				if err := walk(abs, rel); err != nil {
-					return err
-				}
+		if e == nil {
+			continue
+		}
+		out[rel] = e
+		if e.Kind == meta.KindDir {
+			if err := walkDiskTree(e.AbsPath, rel, matcher, out); err != nil {
+				return err
 			}
 		}
-		return nil
 	}
-	if err := walk(root, ""); err != nil {
+	return nil
+}
+
+func scanDiskTree(root string, matcher *folderIgnoreMatcher) (map[string]*diskEntry, error) {
+	out := make(map[string]*diskEntry)
+	if err := walkDiskTree(root, "", matcher, out); err != nil {
+		if os.IsNotExist(err) {
+			return nil, fmt.Errorf("local directory %q does not exist", root)
+		}
 		return nil, err
 	}
 	return out, nil
@@ -213,6 +214,12 @@ func sortPathsDeepFirst(paths []string) {
 		}
 		return paths[i] > paths[j]
 	})
+}
+
+// isUnsettledFile reports that a file was edited, locked, moved, or deleted while it was read. It
+// is looked at again shortly; the rest of the folder does not wait for it.
+func isUnsettledFile(err error) bool {
+	return errors.Is(err, errFileChangedMidRead) || errors.Is(err, os.ErrNotExist) || isLockedFileErr(err)
 }
 
 func isRacyMtime(mtimeNS, lastScanNS, nowNS int64) bool {
@@ -365,24 +372,23 @@ func (r *dirResolver) ensureRelDirObjID(relDir string) string {
 
 // scanBidirectional performs a three-way local scan of fc.LocalDir against baseline,
 // detecting renames (directories and files), edits, creates, deletes, and conflict copy resolutions.
+// disk is the current content of the folder. When it was kept up to date from file events instead
+// of being read just now, recheck re-reads a path before its absence counts as a deletion.
 func scanBidirectional(
 	ctx context.Context,
 	cfg Config,
 	fc FolderConfig,
 	eng *hsync.Engine,
 	batcher *packBatcher,
-	baseline map[string]*BaselineEntry,
+	matcher *folderIgnoreMatcher,
+	disk map[string]*diskEntry,
+	recheck func(rel string) (*diskEntry, error),
+	fs *folderState,
 	remoteProj *hsync.Projection,
-	lastScanNS int64,
 	opts SyncOptions,
 	rep *FolderReport,
 ) error {
-	matcher := loadFolderIgnoreMatcher(fc)
-	disk, err := scanDiskTree(fc.LocalDir, matcher)
-	if err != nil {
-		return err
-	}
-
+	baseline, lastScanNS := fs.baseline, fs.lastScanNS
 	nowNS := cfg.NowFn().UnixNano()
 	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
 
@@ -390,11 +396,19 @@ func scanBidirectional(
 	// When baseline is empty and the vault already has files under RemotePrefix,
 	// adopt identical entries with 0 uploads and mark differing files as concurrent revisions
 	// so neither local nor remote data is lost.
+	//
+	// Later on, an untracked path that the vault already knows is a file that was put in place right
+	// before a crash, or before an error, and never recorded. Identical ones are adopted as well;
+	// creating them anew would leave a conflict copy next to every such file, on every device.
 	bootstrapConflicts := make(map[string]*hsync.ProjectedEntry)
-	if len(baseline) == 0 && len(remoteByRel) > 0 {
-		diskPaths := make([]string, 0, len(disk))
+	unreadable := make(map[string]bool)
+	joining := len(baseline) == 0
+	if len(remoteByRel) > 0 {
+		var diskPaths []string
 		for rel := range disk {
-			diskPaths = append(diskPaths, rel)
+			if _, tracked := baseline[rel]; !tracked && remoteByRel[rel] != nil {
+				diskPaths = append(diskPaths, rel)
+			}
 		}
 		sortPathsShallowFirst(diskPaths)
 		for _, rel := range diskPaths {
@@ -422,9 +436,9 @@ func scanBidirectional(
 			case meta.KindFile:
 				exts, ch, sz, mt, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
 				if herr != nil {
-					if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+					if isUnsettledFile(herr) {
 						rep.DeferredLocked = append(rep.DeferredLocked, rel)
-						delete(disk, rel)
+						unreadable[rel] = true
 						continue
 					}
 					return herr
@@ -443,7 +457,7 @@ func scanBidirectional(
 						ContentHash: ch,
 						Extents:     exts,
 					}
-				} else {
+				} else if joining {
 					bootstrapConflicts[rel] = re
 				}
 			case meta.KindSymlink:
@@ -460,7 +474,7 @@ func scanBidirectional(
 						Target:      de.Target,
 						ContentHash: re.ContentHash,
 					}
-				} else {
+				} else if joining {
 					bootstrapConflicts[rel] = re
 				}
 			}
@@ -483,6 +497,13 @@ func scanBidirectional(
 
 	for rel, b := range baseline {
 		de, ok := disk[rel]
+		if !ok && recheck != nil {
+			var err error
+			if de, err = recheck(rel); err != nil {
+				return err
+			}
+			ok = de != nil
+		}
 		if !ok || de.Kind != b.Kind {
 			missing[rel] = b
 		} else {
@@ -490,7 +511,7 @@ func scanBidirectional(
 		}
 	}
 	for rel, de := range disk {
-		if _, ok := matched[rel]; !ok {
+		if _, ok := matched[rel]; !ok && !unreadable[rel] {
 			untracked[rel] = de
 		}
 	}
@@ -521,7 +542,7 @@ func scanBidirectional(
 		}
 		_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
 		if herr != nil {
-			if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+			if isUnsettledFile(herr) {
 				rep.DeferredLocked = append(rep.DeferredLocked, rel)
 				delete(matched, rel)
 				continue
@@ -837,6 +858,24 @@ func scanBidirectional(
 		return false
 	}
 
+	// isReflected tells whether the vault holds nothing under a deleted path that was not on disk.
+	var isReflected func(rel string, pe *hsync.ProjectedEntry) bool
+	isReflected = func(rel string, pe *hsync.ProjectedEntry) bool {
+		b := missing[rel]
+		if b == nil || pe == nil || pe.Kind != b.Kind || pe.ObjID != b.ObjID {
+			return false
+		}
+		if pe.Kind != meta.KindDir {
+			return pe.HeadOpID.String() == b.HeadRev
+		}
+		for _, child := range remoteProj.Children[pe.Path] {
+			if !isReflected(path.Join(rel, child.Name), child) {
+				return false
+			}
+		}
+		return true
+	}
+
 	for _, rel := range missingPaths {
 		b := missing[rel]
 		delete(baseline, rel)
@@ -851,7 +890,11 @@ func scanBidirectional(
 			}
 		}
 		if len(tracked) > 0 {
-			eng.LocalDelete(tracked...)
+			if isReflected(rel, remoteByRel[rel]) {
+				eng.LocalDelete(tracked...)
+			} else {
+				eng.LocalDeleteSeen(fs.reflects, tracked...)
+			}
 			rep.LocalDeleted++
 		}
 	}
@@ -913,7 +956,7 @@ func scanBidirectional(
 			if statUnchanged && racy {
 				_, ch, _, _, herr := hashFileOnly(de.AbsPath, cfg.ChunkSize)
 				if herr != nil {
-					if errors.Is(herr, errFileChangedMidRead) || isLockedFileErr(herr) {
+					if isUnsettledFile(herr) {
 						rep.DeferredLocked = append(rep.DeferredLocked, rel)
 						continue
 					}
@@ -928,7 +971,7 @@ func scanBidirectional(
 
 			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
 			if serr != nil {
-				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+				if isUnsettledFile(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
 					continue
 				}
@@ -945,23 +988,31 @@ func scanBidirectional(
 				continue
 			}
 
-			var parents []hsync.OpID
-			if parsed, perr := hsync.ParseOpID(b.HeadRev); perr == nil && !parsed.IsZero() {
-				parents = append(parents, parsed)
+			record := func(headRev string) {
+				b.HeadRev = headRev
+				b.Size = sz
+				b.MtimeNS = mt
+				b.Mode = de.Mode
+				b.DevID = de.DevID
+				b.InoID = de.InoID
+				b.ContentHash = ch
+				b.Extents = exts
 			}
-			if extra, ok := resolvedPrimaryRevs[b.ObjID]; ok {
-				parents = append(parents, extra...)
+			if re := remoteByRel[rel]; re != nil && !b.IsConflict && !re.IsConflictCopy && re.ObjID == b.ObjID && re.ContentHash == ch {
+				// This revision came from the vault and was put in place, but never recorded.
+				record(re.HeadOpID.String())
+				continue
 			}
-			putOp := eng.LocalPutContent(b.ObjID, parents, de.Mode, sz, mt, exts)
-			b.HeadRev = putOp.ID.String()
-			b.Size = sz
-			b.MtimeNS = mt
-			b.Mode = de.Mode
-			b.DevID = de.DevID
-			b.InoID = de.InoID
-			b.ContentHash = ch
-			b.Extents = exts
-			rep.LocalModified++
+			batcher.WhenDurable(func() {
+				var parents []hsync.OpID
+				if parsed, perr := hsync.ParseOpID(b.HeadRev); perr == nil && !parsed.IsZero() {
+					parents = append(parents, parsed)
+				}
+				parents = append(parents, resolvedPrimaryRevs[b.ObjID]...)
+				putOp := eng.LocalPutContent(b.ObjID, parents, de.Mode, sz, mt, exts)
+				record(putOp.ID.String())
+				rep.LocalModified++
+			})
 		}
 	}
 
@@ -1018,35 +1069,27 @@ func scanBidirectional(
 		case meta.KindFile:
 			exts, ch, sz, mt, serr := batcher.StageFile(ctx, de.AbsPath, rel)
 			if serr != nil {
-				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+				if isUnsettledFile(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
 					continue
 				}
 				return serr
 			}
-			if bootRe, isBoot := bootstrapConflicts[rel]; isBoot {
-				putOp := eng.LocalPutContent(bootRe.ObjID, []hsync.OpID{}, de.Mode, sz, mt, exts)
-				baseline[rel] = &BaselineEntry{
-					RelPath:     rel,
-					Kind:        meta.KindFile,
-					ObjID:       bootRe.ObjID,
-					HeadRev:     putOp.ID.String(),
-					Size:        sz,
-					MtimeNS:     mt,
-					Mode:        de.Mode,
-					DevID:       de.DevID,
-					InoID:       de.InoID,
-					ContentHash: ch,
-					Extents:     exts,
+			batcher.WhenDurable(func() {
+				var objID, headRev string
+				if bootRe, isBoot := bootstrapConflicts[rel]; isBoot {
+					objID = bootRe.ObjID
+					headRev = eng.LocalPutContent(objID, []hsync.OpID{}, de.Mode, sz, mt, exts).ID.String()
+				} else {
+					var putOp hsync.Op
+					objID, _, putOp = eng.LocalCreateAndPutFile(resolver.parentObjIDFor(rel), path.Base(rel), de.Mode, sz, mt, exts)
+					headRev = putOp.ID.String()
 				}
-			} else {
-				parentObj := resolver.parentObjIDFor(rel)
-				objID, _, putOp := eng.LocalCreateAndPutFile(parentObj, path.Base(rel), de.Mode, sz, mt, exts)
 				baseline[rel] = &BaselineEntry{
 					RelPath:     rel,
 					Kind:        meta.KindFile,
 					ObjID:       objID,
-					HeadRev:     putOp.ID.String(),
+					HeadRev:     headRev,
 					Size:        sz,
 					MtimeNS:     mt,
 					Mode:        de.Mode,
@@ -1055,8 +1098,8 @@ func scanBidirectional(
 					ContentHash: ch,
 					Extents:     exts,
 				}
-			}
-			rep.LocalCreated++
+				rep.LocalCreated++
+			})
 		}
 	}
 
@@ -1071,6 +1114,8 @@ func scanBackupOneWay(
 	fc FolderConfig,
 	eng *hsync.Engine,
 	batcher *packBatcher,
+	matcher *folderIgnoreMatcher,
+	disk map[string]*diskEntry,
 	baseline map[string]*BaselineEntry,
 	sqliteStamps map[string]string,
 	remoteProj *hsync.Projection,
@@ -1078,12 +1123,6 @@ func scanBackupOneWay(
 	opts SyncOptions,
 	rep *FolderReport,
 ) error {
-	matcher := loadFolderIgnoreMatcher(fc)
-	disk, err := scanDiskTree(fc.LocalDir, matcher)
-	if err != nil {
-		return err
-	}
-
 	// In ModeBackup with SQLiteConsistent enabled (default), detect live SQLite DBs by magic
 	// header and skip their transient -wal / -shm / -journal siblings because sqliteOnlineBackup
 	// folds all committed WAL frames atomically into the main database snapshot.
@@ -1316,37 +1355,17 @@ func scanBackupOneWay(
 				exts, ch, sz, mt, serr = batcher.StageFile(ctx, de.AbsPath, rel)
 			}
 			if serr != nil {
-				if errors.Is(serr, errFileChangedMidRead) || isLockedFileErr(serr) {
+				if isUnsettledFile(serr) {
 					rep.DeferredLocked = append(rep.DeferredLocked, rel)
 					continue
 				}
 				return serr
 			}
 
-			if re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy {
-				if re.ContentHash == ch {
-					baseline[rel] = &BaselineEntry{
-						RelPath:     rel,
-						Kind:        meta.KindFile,
-						ObjID:       re.ObjID,
-						HeadRev:     re.HeadOpID.String(),
-						Size:        sz,
-						MtimeNS:     mt,
-						Mode:        de.Mode,
-						DevID:       de.DevID,
-						InoID:       de.InoID,
-						ContentHash: ch,
-						Extents:     exts,
-					}
-					continue
-				}
-				parents := eng.ActiveHeadIDs(re.ObjID)
-				putOp := eng.LocalPutContent(re.ObjID, parents, de.Mode, sz, mt, exts)
-				baseline[rel] = &BaselineEntry{
+			batcher.WhenDurable(func() {
+				e := &BaselineEntry{
 					RelPath:     rel,
 					Kind:        meta.KindFile,
-					ObjID:       re.ObjID,
-					HeadRev:     putOp.ID.String(),
 					Size:        sz,
 					MtimeNS:     mt,
 					Mode:        de.Mode,
@@ -1355,28 +1374,24 @@ func scanBackupOneWay(
 					ContentHash: ch,
 					Extents:     exts,
 				}
-				rep.LocalModified++
-			} else {
+				baseline[rel] = e
+				if re != nil && re.Kind == meta.KindFile && !re.IsConflictCopy {
+					e.ObjID = re.ObjID
+					if re.ContentHash == ch {
+						e.HeadRev = re.HeadOpID.String()
+						return
+					}
+					e.HeadRev = eng.LocalPutContent(re.ObjID, eng.ActiveHeadIDs(re.ObjID), de.Mode, sz, mt, exts).ID.String()
+					rep.LocalModified++
+					return
+				}
 				if re != nil && fc.BackupPolicy == PolicyMirror {
 					eng.LocalDelete(allRemoteObjIDs(re)...)
 				}
-				parentObj := resolver.parentObjIDFor(rel)
-				objID, _, putOp := eng.LocalCreateAndPutFile(parentObj, path.Base(rel), de.Mode, sz, mt, exts)
-				baseline[rel] = &BaselineEntry{
-					RelPath:     rel,
-					Kind:        meta.KindFile,
-					ObjID:       objID,
-					HeadRev:     putOp.ID.String(),
-					Size:        sz,
-					MtimeNS:     mt,
-					Mode:        de.Mode,
-					DevID:       de.DevID,
-					InoID:       de.InoID,
-					ContentHash: ch,
-					Extents:     exts,
-				}
+				objID, _, putOp := eng.LocalCreateAndPutFile(resolver.parentObjIDFor(rel), path.Base(rel), de.Mode, sz, mt, exts)
+				e.ObjID, e.HeadRev = objID, putOp.ID.String()
 				rep.LocalCreated++
-			}
+			})
 		}
 	}
 

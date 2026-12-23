@@ -725,6 +725,7 @@ func (f *FS) RunGC(ctx context.Context, opt GCOptions) (*GCReport, error) {
 			jGrace = 0
 		}
 		_, _, _ = f.syncEng.PruneObsoleteJournals(ctx, jGrace)
+		_, _ = f.syncEng.SweepHeartbeats(ctx, "", 8)
 	}
 	f.meta.CompactDB()
 
@@ -1024,6 +1025,16 @@ func (f *FS) snapLookupPath(relPath string) (*meta.Inode, error) {
 // Background maintenance: debounced auto-snapshot after uploads + safe Gear-1 Auto-GC (dead packs only).
 func (f *FS) startMaintenance(ctx context.Context) {
 	f.maintStop = make(chan struct{})
+	if f.syncEng != nil {
+		// Versions up to v0.4.2 left a heartbeat behind with every sync.
+		f.maintWG.Add(1)
+		go func() {
+			defer f.maintWG.Done()
+			if n, _ := f.syncEng.SweepHeartbeats(f.stopCtx, f.syncEng.DeviceID(), 4); n > 0 {
+				log.Printf("auto-sync: removed %d outdated heartbeats of this device from the cloud", n)
+			}
+		}()
+	}
 	f.maintWG.Add(1)
 	go func() {
 		defer f.maintWG.Done()

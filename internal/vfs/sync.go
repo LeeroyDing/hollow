@@ -102,6 +102,10 @@ func (f *FS) persistSyncStateLocked() {
 	if f.syncEng == nil {
 		return
 	}
+	version := f.syncEng.SaveVersion()
+	if version == f.syncSaved {
+		return
+	}
 	raw, err := f.syncEng.MarshalSnapshot()
 	if err != nil {
 		log.Printf("sync: marshal snapshot warning: %v", err)
@@ -109,7 +113,9 @@ func (f *FS) persistSyncStateLocked() {
 	}
 	if err := f.meta.SaveSyncKV(syncEngineKVKey, raw); err != nil {
 		log.Printf("sync: save snapshot warning: %v", err)
+		return
 	}
+	f.syncSaved = version
 }
 
 func (f *FS) syncCanDedupBlob(hash string) bool {
@@ -431,8 +437,15 @@ func (f *FS) openWriterInosSnapshot() map[int64]bool {
 	return out
 }
 
+// applySyncProjectionLocked brings SQLite in line with the engine. It does nothing when neither has
+// changed since the last time: every run rewrites all entries and makes the next metadata snapshot
+// a full one.
 func (f *FS) applySyncProjectionLocked() error {
 	if f.syncEng == nil {
+		return nil
+	}
+	version := f.syncEng.TreeVersion()
+	if version == f.syncApplied {
 		return nil
 	}
 	proj := f.syncEng.Project()
@@ -498,9 +511,14 @@ func (f *FS) applySyncProjectionLocked() error {
 		})
 	}
 
-	if err := f.meta.ApplySyncProjection(packSpecs, nodeSpecs, f.openWriterInosSnapshot()); err != nil {
+	incomplete, err := f.meta.ApplySyncProjection(packSpecs, nodeSpecs, f.openWriterInosSnapshot())
+	if err != nil {
 		return err
 	}
+	if incomplete {
+		version = 0
+	}
+	f.syncApplied = version
 	f.invalidateAllCaches()
 	return nil
 }
@@ -633,7 +651,11 @@ func (f *FS) SyncNow(ctx context.Context, flushDirty bool) (*SyncReport, error) 
 	if err != nil {
 		return nil, err
 	}
-	pushed, err := f.syncEng.Push(ctx, f.repackMissingSyncBlobs)
+	po := hsync.PushOptions{SkipPull: true}
+	if !flushDirty {
+		po.HeartbeatMinGap = 30 * time.Second // the maintenance loop calls this every few seconds
+	}
+	pushed, err := f.syncEng.PushWith(ctx, f.repackMissingSyncBlobs, po)
 	if err != nil {
 		return nil, err
 	}

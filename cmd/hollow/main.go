@@ -1055,9 +1055,9 @@ func runGC(args []string) error {
 		if *asJSON {
 			return printJSON(rep)
 		}
-		fmt.Printf("gc dry_run=%v hard_deleted=%d tombstoned=%d repacked=%d new_packs=%d moved_blobs=%d rewritten_snaps=%d pruned_shards=%d pruned_journals=%d reclaimed=%.2fMiB\n",
+		fmt.Printf("gc dry_run=%v hard_deleted=%d tombstoned=%d repacked=%d new_packs=%d moved_blobs=%d rewritten_snaps=%d pruned_shards=%d pruned_journals=%d pruned_heartbeats=%d reclaimed=%.2fMiB\n",
 			rep.DryRun, rep.HardDeleted, rep.TombstonedPacks, rep.RepackedPacks, rep.NewPacks,
-			rep.MovedBlobs, rep.RewrittenSnapshots, rep.PrunedTreeShards, rep.PrunedJournals,
+			rep.MovedBlobs, rep.RewrittenSnapshots, rep.PrunedTreeShards, rep.PrunedJournals, rep.PrunedHeartbeats,
 			float64(rep.ReclaimedBytes)/(1<<20))
 		return nil
 	}

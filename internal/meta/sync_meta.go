@@ -147,7 +147,15 @@ func (s *Store) LookupParentOf(childIno int64) (parentIno int64, name string, er
 // ApplySyncProjection reconciles remote packs/blobs and a deterministic CRDT projection into SQLite
 // inside ONE atomic transaction while strictly protecting all StateLocalDirty, StateLocalOnly,
 // and actively open-for-write inodes (and their ancestor directories).
-func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool) error {
+//
+// incomplete reports that some inodes were left alone because they hold local changes or an open
+// writer. The projection has to be applied again once they are settled.
+func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool) (incomplete bool, err error) {
+	err = s.applySyncProjection(packs, nodes, openWriteInos, &incomplete)
+	return incomplete, err
+}
+
+func (s *Store) applySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, openWriteInos map[int64]bool, incomplete *bool) error {
 	tx, err := s.wdb.Begin()
 	if err != nil {
 		return err
@@ -223,6 +231,7 @@ func (s *Store) ApplySyncProjection(packs []SyncPackSpec, nodes []SyncNodeSpec, 
 	protected[1] = true
 	for ino, n := range existingByIno {
 		if n.State == StateLocalDirty || n.State == StateLocalOnly || openWriteInos[ino] {
+			*incomplete = true
 			cur := ino
 			for steps := 0; cur > 0 && steps <= len(existingByIno)+2; steps++ {
 				protected[cur] = true

@@ -38,6 +38,7 @@ const (
 	kvDeviceID        = "device_id"
 	kvEngineState     = "sync_engine_state"
 	kvLastScanPfx     = "last_scan_ns:"
+	kvReflectsPfx     = "reflects:"
 	kvLastTreePfx     = "last_backup_tree:"
 	kvSQLiteStampsPfx = "sqlite_stamps:"
 	kvSnapGenPfx        = "snap_only_gen:"
@@ -234,96 +235,89 @@ func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, erro
 	return out, rows.Err()
 }
 
-func baselineEqual(a, b *BaselineEntry) bool {
-	if a == nil || b == nil {
-		return a == b
-	}
-	if a.RelPath != b.RelPath || a.Kind != b.Kind || a.ObjID != b.ObjID ||
-		a.MergedObjs != b.MergedObjs || a.HeadRev != b.HeadRev ||
-		a.IsConflict != b.IsConflict || a.ConflictKind != b.ConflictKind || a.ConflictRev != b.ConflictRev ||
-		a.Size != b.Size || a.MtimeNS != b.MtimeNS || a.Mode != b.Mode ||
-		a.DevID != b.DevID || a.InoID != b.InoID ||
-		a.ContentHash != b.ContentHash || a.Target != b.Target || len(a.Extents) != len(b.Extents) {
-		return false
-	}
-	for i := range a.Extents {
-		if a.Extents[i] != b.Extents[i] {
-			return false
-		}
-	}
-	return true
+// stateCommit is one atomic change of the state database.
+type stateCommit struct {
+	engine  []byte // nil: unchanged
+	kv      map[string][]byte
+	upserts map[string][]*BaselineEntry // folder ID -> rows
+	deletes map[string][]string         // folder ID -> relative paths
 }
 
-// CommitState atomically persists baseline diffs for all modified folders plus the engine snapshot.
-func (s *stateDB) CommitState(
-	prevBaselines map[string]map[string]*BaselineEntry,
-	nextBaselines map[string]map[string]*BaselineEntry,
-	engineSnap []byte,
-	extraKV map[string][]byte,
-) error {
+func (c *stateCommit) empty() bool {
+	return c.engine == nil && len(c.kv) == 0 && len(c.upserts) == 0 && len(c.deletes) == 0
+}
+
+// Commit writes c, and touches the disk only if there is something to write.
+//
+// In WAL mode with synchronous=NORMAL a commit is atomic, but a power cut can undo the last ones.
+// The first pass after a start recovers from that, see syncPassLocked.
+func (s *stateDB) Commit(c *stateCommit) error {
+	if c.empty() {
+		return nil
+	}
 	tx, err := s.db.Begin()
 	if err != nil {
 		return err
 	}
 	defer func() { _ = tx.Rollback() }()
 
-	if len(engineSnap) > 0 {
-		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, compressEngineState(engineSnap)); err != nil {
+	if c.engine != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, compressEngineState(c.engine)); err != nil {
 			return err
 		}
 	}
-	for k, v := range extraKV {
+	for k, v := range c.kv {
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, k, v); err != nil {
 			return err
 		}
 	}
-
-	delStmt, err := tx.Prepare(`DELETE FROM baseline WHERE folder_id = ? AND rel_path = ?`)
-	if err != nil {
-		return err
-	}
-	defer delStmt.Close()
-
-	upStmt, err := tx.Prepare(`
-		INSERT OR REPLACE INTO baseline(
-			folder_id, rel_path, kind, obj_id, merged_objs, head_rev,
-			is_conflict, conflict_kind, conflict_rev,
-			size, mtime_ns, mode, dev_id, ino_id, content_hash, target, extents_json
-		) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
-	if err != nil {
-		return err
-	}
-	defer upStmt.Close()
-
-	for fid, next := range nextBaselines {
-		prev := prevBaselines[fid]
-		for rel := range prev {
-			if _, ok := next[rel]; !ok {
-				if _, err := delStmt.Exec(fid, rel); err != nil {
+	if len(c.deletes) > 0 {
+		st, err := tx.Prepare(`DELETE FROM baseline WHERE folder_id = ? AND rel_path = ?`)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		for fid, rels := range c.deletes {
+			for _, rel := range rels {
+				if _, err := st.Exec(fid, rel); err != nil {
 					return err
 				}
 			}
 		}
-		for rel, e := range next {
-			if prev != nil && baselineEqual(prev[rel], e) {
-				continue
-			}
-			var extJSON string
-			if len(e.Extents) > 0 {
-				b, _ := json.Marshal(e.Extents)
-				extJSON = string(b)
-			}
-			isConf := 0
-			if e.IsConflict {
-				isConf = 1
-			}
-			if _, err := upStmt.Exec(
-				fid, rel, int(e.Kind), e.ObjID, e.MergedObjs, e.HeadRev,
-				isConf, e.ConflictKind, e.ConflictRev,
-				e.Size, e.MtimeNS, int64(e.Mode), int64(e.DevID), int64(e.InoID),
-				e.ContentHash, e.Target, extJSON,
-			); err != nil {
-				return err
+	}
+	if len(c.upserts) > 0 {
+		st, err := tx.Prepare(`
+			INSERT OR REPLACE INTO baseline(
+				folder_id, rel_path, kind, obj_id, merged_objs, head_rev,
+				is_conflict, conflict_kind, conflict_rev,
+				size, mtime_ns, mode, dev_id, ino_id, content_hash, target, extents_json
+			) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?,?)`)
+		if err != nil {
+			return err
+		}
+		defer st.Close()
+		for fid, rows := range c.upserts {
+			for _, e := range rows {
+				var extJSON string
+				if len(e.Extents) > 0 {
+					b, err := json.Marshal(e.Extents)
+					if err != nil {
+						return err
+					}
+					extJSON = string(b)
+				}
+				isConf := 0
+				if e.IsConflict {
+					isConf = 1
+				}
+				if _, err := st.Exec(
+					fid, e.RelPath, int(e.Kind), e.ObjID, e.MergedObjs, e.HeadRev,
+					isConf, e.ConflictKind, e.ConflictRev,
+					e.Size, e.MtimeNS, int64(e.Mode), int64(e.DevID), int64(e.InoID),
+					e.ContentHash, e.Target, extJSON,
+				); err != nil {
+					return err
+				}
 			}
 		}
 	}

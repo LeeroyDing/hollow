@@ -143,7 +143,7 @@ func (c *localBlobCache) Put(hashHex string, raw []byte) {
 		_ = os.Remove(tmp)
 		return
 	}
-	if err := replaceFileAtomic(tmp, p); err != nil {
+	if err := replaceFileInBatch(tmp, p); err != nil { // Get verifies the hash, so this may be lost
 		_ = os.Remove(tmp)
 		return
 	}
@@ -237,6 +237,8 @@ type packBatcher struct {
 	curBlobs       []hsync.BlobRecord
 	inCurPack      map[string]bool
 
+	whenDurable []func()
+
 	committedSeqs      map[uint64]bool
 	committedWatermark uint64
 
@@ -290,9 +292,15 @@ func (b *packBatcher) HasUncommitted() bool {
 	return pending
 }
 
+// WhenDurable queues fn to run at the end of the next successful Flush, in order. Ops that reference
+// staged blobs belong here: recorded earlier, a failed upload would leave ops behind whose blobs do
+// not exist, and the next pass would stage the same files again as if they were new.
+func (b *packBatcher) WhenDurable(fn func()) { b.whenDurable = append(b.whenDurable, fn) }
+
 // Abort cancels and waits for any in-flight async pack uploads, then drains & checkpoints
 // any packs that already completed before cancellation (safe to defer on error paths).
 func (b *packBatcher) Abort() {
+	b.whenDurable = nil
 	b.mu.Lock()
 	cancel := b.upCancel
 	b.mu.Unlock()
@@ -613,11 +621,16 @@ func (b *packBatcher) Flush(ctx context.Context) error {
 		cancel()
 	}
 	drainErr := b.drainReady()
+	fns := b.whenDurable
+	b.whenDurable = nil
 	if enqErr != nil {
 		return enqErr
 	}
 	if drainErr != nil {
 		return drainErr
+	}
+	for _, fn := range fns {
+		fn()
 	}
 	if b.onFlushed != nil {
 		if err := b.onFlushed(); err != nil {
@@ -627,9 +640,8 @@ func (b *packBatcher) Flush(ctx context.Context) error {
 	return nil
 }
 
-// blobFetcher downloads and decrypts blobs using (1) local blob cache,
-// (2) zero-bandwidth copy from existing local baseline files, and
-// (3) pack-coalesced concurrent cloud range downloads.
+// blobFetcher fills files from (1) the local blob cache, (2) zero-bandwidth copies of existing
+// local baseline files, and (3) pack-coalesced concurrent cloud range downloads. See writeFiles.
 type blobFetcher struct {
 	masterKey    [32]byte
 	backend      store.Backend
@@ -666,171 +678,4 @@ func readVerifiedLocalBlob(loc localBlobLoc, expectedHash string) ([]byte, bool)
 		return nil, false
 	}
 	return buf, true
-}
-
-// Prefetch coalesces cloud range downloads by PackID for small/medium batches so downloading
-// hundreds of small files only issues a few range GETs instead of one per file.
-func (f *blobFetcher) Prefetch(ctx context.Context, records []hsync.BlobRecord, localSources map[string]localBlobLoc) error {
-	if len(records) == 0 {
-		return nil
-	}
-	seen := make(map[string]bool, len(records))
-	byPack := make(map[string][]hsync.BlobRecord)
-	for _, r := range records {
-		if r.Hash == "" || seen[r.Hash] {
-			continue
-		}
-		seen[r.Hash] = true
-		if _, ok := f.blobCache.Get(r.Hash); ok {
-			continue
-		}
-		if loc, ok := localSources[r.Hash]; ok {
-			if raw, ok := readVerifiedLocalBlob(loc, r.Hash); ok {
-				f.blobCache.Put(r.Hash, raw)
-				continue
-			}
-		}
-		byPack[r.PackID] = append(byPack[r.PackID], r)
-	}
-	if len(byPack) == 0 {
-		return nil
-	}
-
-	type rangeJob struct {
-		remoteID string
-		start    int64
-		end      int64
-		blobs    []hsync.BlobRecord
-	}
-	const maxGap = 256 * 1024
-	const maxSpan = 16 * 1024 * 1024
-
-	var jobs []rangeJob
-	for _, list := range byPack {
-		sort.Slice(list, func(i, j int) bool { return list[i].PackOffset < list[j].PackOffset })
-		var cur *rangeJob
-		for _, br := range list {
-			brEnd := br.PackOffset + br.EncLen
-			if cur == nil || br.PackOffset-cur.end > maxGap || brEnd-cur.start > maxSpan {
-				jobs = append(jobs, rangeJob{
-					remoteID: br.RemoteID,
-					start:    br.PackOffset,
-					end:      brEnd,
-					blobs:    []hsync.BlobRecord{br},
-				})
-				cur = &jobs[len(jobs)-1]
-			} else {
-				if brEnd > cur.end {
-					cur.end = brEnd
-				}
-				cur.blobs = append(cur.blobs, br)
-			}
-		}
-	}
-
-	sem := make(chan struct{}, f.maxDownloads)
-	var wg sync.WaitGroup
-	var firstErr error
-	var errMu sync.Mutex
-
-	for _, job := range jobs {
-		job := job
-		wg.Add(1)
-		go func() {
-			defer wg.Done()
-			select {
-			case sem <- struct{}{}:
-				defer func() { <-sem }()
-			case <-ctx.Done():
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = ctx.Err()
-				}
-				errMu.Unlock()
-				return
-			}
-			spanLen := job.end - job.start
-			encSpan, err := f.backend.GetRange(ctx, job.remoteID, job.start, spanLen)
-			if err != nil {
-				errMu.Lock()
-				if firstErr == nil {
-					firstErr = fmt.Errorf("fetch range %s [%d+%d]: %w", job.remoteID, job.start, spanLen, err)
-				}
-				errMu.Unlock()
-				return
-			}
-			f.downBytes.Add(int64(len(encSpan)))
-			for _, br := range job.blobs {
-				relOff := br.PackOffset - job.start
-				if relOff < 0 || relOff+br.EncLen > int64(len(encSpan)) {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("short cloud range for blob %s", br.Hash)
-					}
-					errMu.Unlock()
-					return
-				}
-				h, herr := crypto.ParseHashHex(br.Hash)
-				if herr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = herr
-					}
-					errMu.Unlock()
-					return
-				}
-				raw, derr := crypto.DecryptBlob(f.masterKey, h, encSpan[relOff:relOff+br.EncLen], br.RawLen, br.Flags)
-				if derr != nil {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("decrypt blob %s: %w", br.Hash, derr)
-					}
-					errMu.Unlock()
-					return
-				}
-				if crypto.HashHex(crypto.HashBytes(raw)) != br.Hash {
-					errMu.Lock()
-					if firstErr == nil {
-						firstErr = fmt.Errorf("integrity mismatch for blob %s", br.Hash)
-					}
-					errMu.Unlock()
-					return
-				}
-				f.blobCache.Put(br.Hash, raw)
-			}
-		}()
-	}
-	wg.Wait()
-	return firstErr
-}
-
-// FetchOne returns verified plaintext bytes for one blob (hitting cache, local disk, or cloud).
-func (f *blobFetcher) FetchOne(ctx context.Context, br hsync.BlobRecord, localSources map[string]localBlobLoc) ([]byte, error) {
-	if raw, ok := f.blobCache.Get(br.Hash); ok {
-		return raw, nil
-	}
-	if loc, ok := localSources[br.Hash]; ok {
-		if raw, ok := readVerifiedLocalBlob(loc, br.Hash); ok {
-			f.blobCache.Put(br.Hash, raw)
-			return raw, nil
-		}
-	}
-	enc, err := f.backend.GetRange(ctx, br.RemoteID, br.PackOffset, br.EncLen)
-	if err != nil {
-		return nil, fmt.Errorf("fetch blob %s from %s: %w", br.Hash, br.RemoteID, err)
-	}
-	f.downBytes.Add(int64(len(enc)))
-	h, err := crypto.ParseHashHex(br.Hash)
-	if err != nil {
-		return nil, err
-	}
-	raw, err := crypto.DecryptBlob(f.masterKey, h, enc, br.RawLen, br.Flags)
-	if err != nil {
-		return nil, fmt.Errorf("decrypt blob %s: %w", br.Hash, err)
-	}
-	if crypto.HashHex(crypto.HashBytes(raw)) != br.Hash {
-		return nil, fmt.Errorf("integrity mismatch for blob %s", br.Hash)
-	}
-	f.blobCache.Put(br.Hash, raw)
-	return raw, nil
 }

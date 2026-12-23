@@ -1,0 +1,351 @@
+package dirsync
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"sync"
+	"sync/atomic"
+	"time"
+
+	"github.com/wspl/hollow/internal/crypto"
+	hsync "github.com/wspl/hollow/internal/sync"
+)
+
+const (
+	// Neighbouring blobs of a pack share one range request; a gap up to fetchMaxGap is cheaper to
+	// download than another round trip.
+	fetchMaxGap  = 256 * 1024
+	fetchMaxSpan = 16 * 1024 * 1024
+	// A span takes one slot per started fetchSlot bytes. Small spans therefore overlap many round
+	// trips while large ones keep the bytes in memory bounded.
+	fetchSlot = 4 * 1024 * 1024
+
+	// Files are downloaded, made durable, and renamed into place in batches of this size.
+	placeBatchBytes = 256 * 1024 * 1024
+	placeBatchFiles = 4096
+	placeWorkers    = 8
+)
+
+// filePut is one file being assembled under a temporary name.
+type filePut struct {
+	tmpPath string
+	extents []hsync.ExtentRef
+	size    int64
+	mode    uint32
+	mtimeNS int64
+
+	mu      sync.Mutex
+	created bool
+	missing atomic.Int64 // extents still to be written
+	done    atomic.Bool  // complete under tmpPath, not necessarily durable
+}
+
+func (p *filePut) open() (*os.File, error) {
+	p.mu.Lock()
+	defer p.mu.Unlock()
+	if p.created {
+		return os.OpenFile(p.tmpPath, os.O_WRONLY, 0)
+	}
+	f, err := os.OpenFile(p.tmpPath, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, err
+	}
+	p.created = true
+	spans := make([]struct{ Off, Len int64 }, len(p.extents))
+	var end int64
+	for i, ex := range p.extents {
+		spans[i] = struct{ Off, Len int64 }{Off: ex.FileOffset, Len: ex.Length}
+		end = max(end, ex.FileOffset+ex.Length)
+	}
+	sort.Slice(spans, func(i, j int) bool { return spans[i].Off < spans[j].Off })
+	markSparseIfNeeded(f, p.size > 0 && hasSparseGaps(spans, p.size))
+	if p.size > end {
+		if err := f.Truncate(p.size); err != nil {
+			_ = f.Close()
+			return nil, err
+		}
+	}
+	return f, nil
+}
+
+func (p *filePut) writeAt(raw []byte, off int64) error {
+	f, err := p.open()
+	if err != nil {
+		return err
+	}
+	if len(raw) > 0 {
+		if _, err := f.WriteAt(raw, off); err != nil {
+			_ = f.Close()
+			return err
+		}
+	}
+	return f.Close()
+}
+
+// finish sets the attributes of a complete file. It stays writable for its owner until it has been
+// renamed into place.
+func (p *filePut) finish() {
+	perm := filePerm(p.mode)
+	_ = os.Chmod(p.tmpPath, perm|0o600)
+	if p.mtimeNS > 0 {
+		mt := time.Unix(0, p.mtimeNS)
+		_ = os.Chtimes(p.tmpPath, mt, mt)
+	}
+	p.done.Store(true)
+}
+
+func filePerm(mode uint32) os.FileMode {
+	if perm := os.FileMode(mode) & os.ModePerm; perm != 0 {
+		return perm
+	}
+	return 0o644
+}
+
+type blobTarget struct {
+	put *filePut
+	ext hsync.ExtentRef
+}
+
+type fetchSpan struct {
+	remoteID string
+	start    int64
+	end      int64
+	blobs    []hsync.BlobRecord
+}
+
+// mergeSpans groups blobs by pack and joins neighbours into ranges.
+func mergeSpans(records []hsync.BlobRecord) []fetchSpan {
+	sort.Slice(records, func(i, j int) bool {
+		if records[i].RemoteID != records[j].RemoteID {
+			return records[i].RemoteID < records[j].RemoteID
+		}
+		return records[i].PackOffset < records[j].PackOffset
+	})
+	var spans []fetchSpan
+	for _, br := range records {
+		end := br.PackOffset + br.EncLen
+		if n := len(spans); n > 0 {
+			cur := &spans[n-1]
+			if cur.remoteID == br.RemoteID && br.PackOffset-cur.end <= fetchMaxGap && end-cur.start <= fetchMaxSpan {
+				cur.end = max(cur.end, end)
+				cur.blobs = append(cur.blobs, br)
+				continue
+			}
+		}
+		spans = append(spans, fetchSpan{remoteID: br.RemoteID, start: br.PackOffset, end: end, blobs: []hsync.BlobRecord{br}})
+	}
+	return spans
+}
+
+// writeFiles assembles every put under its temporary name. Blobs come from the cache or from files
+// already on this machine when possible; the rest is downloaded in merged ranges, in parallel, and
+// each blob is verified and written as soon as it arrives. Nothing is durable yet on return.
+//
+// After an error the puts with done set are complete and may still be used.
+func (f *blobFetcher) writeFiles(
+	ctx context.Context,
+	puts []*filePut,
+	lookupBlob func(hash string) (hsync.BlobRecord, bool),
+	localSources map[string]localBlobLoc,
+) error {
+	targets := make(map[string][]blobTarget)
+	var records []hsync.BlobRecord
+	var empty []*filePut
+	for _, p := range puts {
+		p.missing.Store(int64(len(p.extents)))
+		if len(p.extents) == 0 {
+			empty = append(empty, p)
+		}
+		for _, ex := range p.extents {
+			if _, seen := targets[ex.BlobHash]; !seen {
+				br, ok := lookupBlob(ex.BlobHash)
+				if !ok {
+					return fmt.Errorf("blob %s not found in catalog", ex.BlobHash)
+				}
+				records = append(records, br)
+			}
+			targets[ex.BlobHash] = append(targets[ex.BlobHash], blobTarget{put: p, ext: ex})
+		}
+	}
+
+	deliver := func(hash string, raw []byte) error {
+		for _, t := range targets[hash] {
+			if int64(len(raw)) != t.ext.Length {
+				return fmt.Errorf("blob %s length mismatch: got %d want %d", hash, len(raw), t.ext.Length)
+			}
+			if err := t.put.writeAt(raw, t.ext.FileOffset); err != nil {
+				return err
+			}
+			if t.put.missing.Add(-1) == 0 {
+				t.put.finish()
+			}
+		}
+		return nil
+	}
+
+	if err := parallelEach(ctx, placeWorkers, len(empty), func(i int) error {
+		if err := empty[i].writeAt(nil, 0); err != nil {
+			return err
+		}
+		empty[i].finish()
+		return nil
+	}); err != nil {
+		return err
+	}
+
+	remote := make([]bool, len(records))
+	if err := parallelEach(ctx, placeWorkers, len(records), func(i int) error {
+		hash := records[i].Hash
+		raw, ok := f.blobCache.Get(hash)
+		if !ok {
+			if loc, have := localSources[hash]; have {
+				raw, ok = readVerifiedLocalBlob(loc, hash)
+			}
+		}
+		if !ok {
+			remote[i] = true
+			return nil
+		}
+		return deliver(hash, raw)
+	}); err != nil {
+		return err
+	}
+	var wanted []hsync.BlobRecord
+	for i, br := range records {
+		if remote[i] {
+			wanted = append(wanted, br)
+		}
+	}
+	return f.fetchSpans(ctx, mergeSpans(wanted), deliver)
+}
+
+// fetchSpans stops starting downloads after the first error, but lets the running ones finish: on
+// a shaky connection their files are progress worth keeping.
+func (f *blobFetcher) fetchSpans(ctx context.Context, spans []fetchSpan, deliver func(hash string, raw []byte) error) error {
+	starting, stop := context.WithCancelCause(ctx)
+	defer stop(nil)
+	maxSlots := f.maxDownloads * int(fetchMaxSpan/fetchSlot)
+	slots := make(chan struct{}, maxSlots)
+	var wg sync.WaitGroup
+dispatch:
+	for _, sp := range spans {
+		// Only this goroutine takes slots, so a span can wait for several without a deadlock.
+		need := min(int((sp.end-sp.start+fetchSlot-1)/fetchSlot), maxSlots)
+		for range need {
+			select {
+			case slots <- struct{}{}:
+			case <-starting.Done():
+				break dispatch
+			}
+		}
+		if starting.Err() != nil {
+			break
+		}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			defer func() {
+				for range need {
+					<-slots
+				}
+			}()
+			if err := f.fetchSpan(ctx, sp, deliver); err != nil {
+				stop(err)
+			}
+		}()
+	}
+	wg.Wait()
+	return context.Cause(starting)
+}
+
+func (f *blobFetcher) fetchSpan(ctx context.Context, sp fetchSpan, deliver func(hash string, raw []byte) error) error {
+	enc, err := f.backend.GetRange(ctx, sp.remoteID, sp.start, sp.end-sp.start)
+	if err != nil {
+		return fmt.Errorf("fetch range %s [%d+%d]: %w", sp.remoteID, sp.start, sp.end-sp.start, err)
+	}
+	f.downBytes.Add(int64(len(enc)))
+	for _, br := range sp.blobs {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		off := br.PackOffset - sp.start
+		if off < 0 || off+br.EncLen > int64(len(enc)) {
+			return fmt.Errorf("short cloud range for blob %s", br.Hash)
+		}
+		h, err := crypto.ParseHashHex(br.Hash)
+		if err != nil {
+			return err
+		}
+		raw, err := crypto.DecryptBlob(f.masterKey, h, enc[off:off+br.EncLen], br.RawLen, br.Flags)
+		if err != nil {
+			return fmt.Errorf("decrypt blob %s: %w", br.Hash, err)
+		}
+		if crypto.HashHex(crypto.HashBytes(raw)) != br.Hash {
+			return fmt.Errorf("integrity mismatch for blob %s", br.Hash)
+		}
+		if err := deliver(br.Hash, raw); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// parallelEach calls fn for 0..n-1 from several goroutines and returns the first error.
+func parallelEach(ctx context.Context, workers, n int, fn func(i int) error) error {
+	if n == 0 {
+		return ctx.Err()
+	}
+	ctx, cancel := context.WithCancelCause(ctx)
+	defer cancel(nil)
+	var next atomic.Int64
+	var wg sync.WaitGroup
+	for range min(workers, n) {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for ctx.Err() == nil {
+				i := int(next.Add(1)) - 1
+				if i >= n {
+					return
+				}
+				if err := fn(i); err != nil {
+					cancel(err)
+				}
+			}
+		}()
+	}
+	wg.Wait()
+	return context.Cause(ctx)
+}
+
+// batchPuts splits n files into runs of at most placeBatchFiles files and about placeBatchBytes.
+func batchPuts(n int, size func(i int) int64) [][2]int {
+	var out [][2]int
+	start, bytes := 0, int64(0)
+	for i := range n {
+		bytes += size(i)
+		if i+1-start >= placeBatchFiles || bytes >= placeBatchBytes {
+			out = append(out, [2]int{start, i + 1})
+			start, bytes = i+1, 0
+		}
+	}
+	if start < n {
+		out = append(out, [2]int{start, n})
+	}
+	return out
+}
+
+func parentDirs(paths []string) []string {
+	seen := make(map[string]bool)
+	var out []string
+	for _, p := range paths {
+		if d := filepath.Dir(p); !seen[d] {
+			seen[d] = true
+			out = append(out, d)
+		}
+	}
+	return out
+}

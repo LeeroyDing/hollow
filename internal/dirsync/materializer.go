@@ -9,7 +9,6 @@ import (
 	"runtime"
 	"sort"
 	"strings"
-	"time"
 
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
@@ -74,6 +73,31 @@ func baselineMatchesRemoteObj(b *BaselineEntry, pe *hsync.ProjectedEntry) bool {
 	return false
 }
 
+// materializeEnv is what materializeBidirectional needs from the Manager.
+type materializeEnv struct {
+	fetcher *blobFetcher
+	// localSources finds wanted blobs in files already on this machine.
+	localSources func(wanted map[string]bool) map[string]localBlobLoc
+	// onDisk is the folder as the scan of this pass saw it; nil asks the filesystem instead.
+	onDisk map[string]*diskEntry
+	// touched reports every path this function changes on disk, with recursive set for whole trees.
+	touched func(rel string, recursive bool)
+	// placed runs after the given paths are durably in place and recorded in the baseline.
+	placed func(rels []string) error
+}
+
+func (env *materializeEnv) fillDefaults() {
+	if env.localSources == nil {
+		env.localSources = func(map[string]bool) map[string]localBlobLoc { return nil }
+	}
+	if env.touched == nil {
+		env.touched = func(string, bool) {}
+	}
+	if env.placed == nil {
+		env.placed = func([]string) error { return nil }
+	}
+}
+
 // materializeBidirectional safely reconciles remoteProj (restricted to fc.RemotePrefix)
 // into fc.LocalDir using 5 atomic, TOCTOU-guarded phases. It returns needRescan=true if
 // any file was skipped because a concurrent local modification was detected mid-sync.
@@ -81,12 +105,12 @@ func materializeBidirectional(
 	ctx context.Context,
 	fc FolderConfig,
 	eng *hsync.Engine,
-	fetcher *blobFetcher,
-	localSources map[string]localBlobLoc,
+	env materializeEnv,
 	baseline map[string]*BaselineEntry,
 	remoteProj *hsync.Projection,
 	rep *FolderReport,
 ) (needRescan bool, err error) {
+	env.fillDefaults()
 	matcher := loadFolderIgnoreMatcher(fc)
 	remoteByRel := extractRemoteSubtree(remoteProj, fc.RemotePrefix)
 
@@ -209,6 +233,7 @@ func materializeBidirectional(
 			return needRescan, err
 		}
 		tmpPath := filepath.Join(tmpDir, "dir_"+randomHex(6))
+		env.touched(oldRel, true)
 		if err := os.Rename(oldAbs, tmpPath); err != nil {
 			if isLockedFileErr(err) {
 				rep.DeferredLocked = append(rep.DeferredLocked, oldRel)
@@ -271,6 +296,7 @@ func materializeBidirectional(
 			return needRescan, err
 		}
 		tmpPath := filepath.Join(tmpDir, "file_"+randomHex(6))
+		env.touched(oldRel, false)
 		clearReadOnly(oldAbs)
 		if err := os.Rename(oldAbs, tmpPath); err != nil {
 			if isLockedFileErr(err) {
@@ -327,6 +353,7 @@ func materializeBidirectional(
 			continue
 		}
 		clearReadOnly(abs)
+		env.touched(rel, false)
 		if err := os.Remove(abs); err != nil && !os.IsNotExist(err) {
 			if isLockedFileErr(err) {
 				rep.DeferredLocked = append(rep.DeferredLocked, rel)
@@ -341,6 +368,7 @@ func materializeBidirectional(
 	for _, rel := range obsoleteDirs {
 		abs := filepath.Join(fc.LocalDir, filepath.FromSlash(rel))
 		// NEVER use RemoveAll: os.Remove only removes empty dirs, keeping any mid-sync untracked local files safe!
+		env.touched(rel, false)
 		err := os.Remove(abs)
 		if err == nil || os.IsNotExist(err) {
 			delete(baseline, rel)
@@ -365,6 +393,7 @@ func materializeBidirectional(
 	})
 	for _, dr := range dirRelocs {
 		dstAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(dr.newRel))
+		env.touched(dr.newRel, true)
 		rollbackDir := func() {
 			oldAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(dr.oldRel))
 			_ = os.MkdirAll(filepath.Dir(oldAbs), 0o755)
@@ -444,6 +473,7 @@ func materializeBidirectional(
 				continue
 			}
 			clearReadOnly(abs)
+			env.touched(rel, false)
 			if os.Remove(abs) == nil {
 				delete(baseline, rel)
 				rep.RemoteDeleted++
@@ -451,6 +481,7 @@ func materializeBidirectional(
 		}
 		for _, rel := range postRelocObsoleteDirs {
 			abs := filepath.Join(fc.LocalDir, filepath.FromSlash(rel))
+			env.touched(rel, false)
 			if err := os.Remove(abs); err == nil || os.IsNotExist(err) {
 				delete(baseline, rel)
 				if err == nil {
@@ -494,10 +525,17 @@ func materializeBidirectional(
 			}
 			continue
 		}
+		if _, seen := env.onDisk[rel]; seen && baseline[rel] != nil {
+			// Deleted since the scan. Bringing it back would undo half of a recursive delete that is
+			// still running; the next scan records it as the deletion it is.
+			env.touched(rel, false)
+			continue
+		}
 		perm := os.FileMode(pe.Mode) & os.ModePerm
 		if perm == 0 {
 			perm = 0o755
 		}
+		env.touched(rel, false)
 		if err := os.MkdirAll(abs, perm|0o700); err != nil {
 			return needRescan, fmt.Errorf("mkdir %s: %w", rel, err)
 		}
@@ -525,6 +563,7 @@ func materializeBidirectional(
 	// --- Phase D1: Place Relocated Files/Symlinks ---
 	for _, fr := range fileRelocs {
 		dstAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(fr.newRel))
+		env.touched(fr.newRel, false)
 		rollbackFile := func() {
 			oldAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(fr.oldRel))
 			_ = os.MkdirAll(filepath.Dir(oldAbs), 0o755)
@@ -572,12 +611,18 @@ func materializeBidirectional(
 	}
 
 	// --- Phase D2: Determine Files & Symlinks Requiring Materialization ---
-	type writeTask struct {
-		rel string
-		pe  *hsync.ProjectedEntry
+	var tasks []placeTask
+	exists := func(rel, abs string) bool {
+		if env.onDisk != nil {
+			// A file that disappeared after the scan is a local deletion for the next pass, not a
+			// reason to bring it back now.
+			if _, ok := env.onDisk[rel]; ok {
+				return true
+			}
+		}
+		_, err := os.Lstat(abs)
+		return err == nil
 	}
-	var tasks []writeTask
-	var neededBlobs []hsync.BlobRecord
 
 	for rel, pe := range remoteByRel {
 		if pe.Kind == meta.KindDir {
@@ -596,7 +641,7 @@ func materializeBidirectional(
 				contentSame = b.Target == pe.Target
 			}
 			if contentSame {
-				if _, stErr := os.Lstat(abs); stErr == nil {
+				if exists(rel, abs) {
 					// Already exact on disk; just refresh CRDT metadata pointers in baseline.
 					b.ObjID = pe.ObjID
 					b.HeadRev = pe.HeadOpID.String()
@@ -606,6 +651,7 @@ func materializeBidirectional(
 					b.Extents = cloneExtents(pe.Extents)
 					if runtime.GOOS != "windows" && pe.Kind == meta.KindFile && pe.Mode != 0 && pe.Mode != b.Mode {
 						if matches, _, _ := diskMatchesBaseline(abs, b); matches {
+							env.touched(rel, false)
 							_ = os.Chmod(abs, os.FileMode(pe.Mode)&os.ModePerm)
 							if fi, err := os.Lstat(abs); err == nil {
 								b.Mode = uint32(fi.Mode().Perm())
@@ -618,16 +664,10 @@ func materializeBidirectional(
 			}
 		}
 
-		tasks = append(tasks, writeTask{rel: rel, pe: pe})
-		if pe.Kind == meta.KindFile {
-			for _, ex := range pe.Extents {
-				if br, ok := eng.LookupLiveBlob(ex.BlobHash); ok {
-					neededBlobs = append(neededBlobs, br)
-				} else {
-					return needRescan, fmt.Errorf("missing blob record %s for %s", ex.BlobHash, rel)
-				}
-			}
-		}
+		tasks = append(tasks, placeTask{rel: rel, pe: pe})
+	}
+	if len(tasks) == 0 {
+		return needRescan, nil
 	}
 
 	// Write conflict copies FIRST before replacing primary files (crash-safety invariant!).
@@ -637,166 +677,22 @@ func materializeBidirectional(
 		}
 		return tasks[i].rel < tasks[j].rel
 	})
+	primaries := sort.Search(len(tasks), func(i int) bool { return !tasks[i].pe.IsConflictCopy })
 
-	// Coalesced batch prefetch for all small/medium blobs up to 64 MiB.
-	if len(neededBlobs) > 0 {
-		var prefetchRecs []hsync.BlobRecord
-		var prefBytes int64
-		for _, br := range neededBlobs {
-			if prefBytes+br.EncLen > 64*1024*1024 {
-				break
+	if err := ensureTmpDir(); err != nil {
+		return needRescan, err
+	}
+	pl := newPlacer(fc, eng, env, baseline, tmpDir, rep, tasks)
+	defer func() { needRescan = needRescan || pl.needRescan }()
+	// A stage ends only when all of its files are durable, so no primary is replaced while the
+	// version it displaces exists nowhere else.
+	for _, stage := range [][]placeTask{tasks[:primaries], tasks[primaries:]} {
+		for _, r := range batchPuts(len(stage), func(i int) int64 { return stage[i].pe.Size }) {
+			if err := pl.placeBatch(ctx, stage[r[0]:r[1]]); err != nil {
+				return needRescan, err
 			}
-			prefetchRecs = append(prefetchRecs, br)
-			prefBytes += br.EncLen
-		}
-		if err := fetcher.Prefetch(ctx, prefetchRecs, localSources); err != nil {
-			return needRescan, err
 		}
 	}
-
-	for _, t := range tasks {
-		if err := ctx.Err(); err != nil {
-			return needRescan, err
-		}
-		dstAbs := filepath.Join(fc.LocalDir, filepath.FromSlash(t.rel))
-		if err := os.MkdirAll(filepath.Dir(dstAbs), 0o755); err != nil {
-			return needRescan, err
-		}
-
-		// TOCTOU Pre-Write Guard: never overwrite an untracked or mid-sync-edited local file!
-		if b, hadBase := baseline[t.rel]; hadBase {
-			matches, exists, derr := diskMatchesBaseline(dstAbs, b)
-			if derr != nil {
-				if isLockedFileErr(derr) {
-					rep.DeferredLocked = append(rep.DeferredLocked, t.rel)
-					continue
-				}
-				return needRescan, derr
-			}
-			if exists && !matches {
-				// User modified dstAbs mid-sync! Skip overwrite, keep old baseline, trigger immediate rescan!
-				needRescan = true
-				continue
-			}
-		} else {
-			if _, stErr := os.Lstat(dstAbs); stErr == nil {
-				// Untracked local file appeared at dstAbs mid-sync! Preserve it & rescan!
-				needRescan = true
-				continue
-			}
-		}
-
-		switch t.pe.Kind {
-		case meta.KindSymlink:
-			if err := ensureTmpDir(); err != nil {
-				return needRescan, err
-			}
-			tmpLink := filepath.Join(tmpDir, "sym_"+randomHex(6))
-			if err := os.Symlink(t.pe.Target, tmpLink); err != nil {
-				if isSymlinkPrivilegeErr(err) {
-					rep.DeferredLocked = append(rep.DeferredLocked, t.rel)
-					continue
-				}
-				return needRescan, fmt.Errorf("create symlink %s: %w", t.rel, err)
-			}
-			if err := replaceFileAtomic(tmpLink, dstAbs); err != nil {
-				_ = os.Remove(tmpLink)
-				if isLockedFileErr(err) {
-					rep.DeferredLocked = append(rep.DeferredLocked, t.rel)
-					continue
-				}
-				return needRescan, fmt.Errorf("replace symlink %s: %w", t.rel, err)
-			}
-			fi, _ := os.Lstat(dstAbs)
-			dev, ino := getFileIdentity(dstAbs, fi)
-			mt := t.pe.MtimeNS
-			mode := t.pe.Mode
-			if fi != nil {
-				mt = fi.ModTime().UnixNano()
-				mode = uint32(fi.Mode().Perm())
-			}
-			baseline[t.rel] = &BaselineEntry{
-				RelPath:      t.rel,
-				Kind:         meta.KindSymlink,
-				ObjID:        t.pe.ObjID,
-				HeadRev:      t.pe.HeadOpID.String(),
-				IsConflict:   t.pe.IsConflictCopy,
-				ConflictKind: t.pe.ConflictKind,
-				ConflictRev:  conflictRevString(t.pe),
-				Mode:         mode,
-				MtimeNS:      mt,
-				DevID:        dev,
-				InoID:        ino,
-				Target:       t.pe.Target,
-				ContentHash:  t.pe.ContentHash,
-			}
-			rep.RemoteApplied++
-
-		case meta.KindFile:
-			if err := ensureTmpDir(); err != nil {
-				return needRescan, err
-			}
-			tmpFile := filepath.Join(tmpDir, "put_"+randomHex(6))
-			if err := writeExtentsToTempFile(ctx, tmpFile, t.pe.Extents, t.pe.Size, t.pe.Mode, t.pe.MtimeNS, func(h string) (hsync.BlobRecord, bool) {
-				return eng.LookupLiveBlob(h)
-			}, fetcher, localSources); err != nil {
-				_ = os.Remove(tmpFile)
-				return needRescan, fmt.Errorf("materialize %s: %w", t.rel, err)
-			}
-
-			// Re-verify TOCTOU guard right before atomic rename (after network I/O completed!).
-			if b, hadBase := baseline[t.rel]; hadBase {
-				matches, exists, _ := diskMatchesBaseline(dstAbs, b)
-				if exists && !matches {
-					_ = os.Remove(tmpFile)
-					needRescan = true
-					continue
-				}
-			} else if _, stErr := os.Lstat(dstAbs); stErr == nil {
-				_ = os.Remove(tmpFile)
-				needRescan = true
-				continue
-			}
-
-			if err := replaceFileAtomic(tmpFile, dstAbs); err != nil {
-				_ = os.Remove(tmpFile)
-				if isLockedFileErr(err) {
-					rep.DeferredLocked = append(rep.DeferredLocked, t.rel)
-					continue
-				}
-				return needRescan, fmt.Errorf("atomic replace %s: %w", t.rel, err)
-			}
-
-			// Re-apply read-only mode if requested on Unix after atomic rename.
-			if runtime.GOOS != "windows" && t.pe.Mode != 0 {
-				_ = os.Chmod(dstAbs, os.FileMode(t.pe.Mode)&os.ModePerm)
-			}
-
-			fi, err := os.Lstat(dstAbs)
-			if err != nil {
-				return needRescan, err
-			}
-			dev, ino := getFileIdentity(dstAbs, fi)
-			baseline[t.rel] = &BaselineEntry{
-				RelPath:      t.rel,
-				Kind:         meta.KindFile,
-				ObjID:        t.pe.ObjID,
-				HeadRev:      t.pe.HeadOpID.String(),
-				IsConflict:   t.pe.IsConflictCopy,
-				ConflictKind: t.pe.ConflictKind,
-				ConflictRev:  conflictRevString(t.pe),
-				Size:         fi.Size(),
-				MtimeNS:      fi.ModTime().UnixNano(),
-				Mode:         uint32(fi.Mode().Perm()),
-				DevID:        dev,
-				InoID:        ino,
-				ContentHash:  t.pe.ContentHash,
-				Extents:      cloneExtents(t.pe.Extents),
-			}
-			rep.RemoteApplied++
-		}
-	}
-
 	return needRescan, nil
 }
 
@@ -807,85 +703,4 @@ func cloneExtents(in []hsync.ExtentRef) []hsync.ExtentRef {
 	out := make([]hsync.ExtentRef, len(in))
 	copy(out, in)
 	return out
-}
-
-func writeExtentsToTempFile(
-	ctx context.Context,
-	tmpPath string,
-	extents []hsync.ExtentRef,
-	expectedSize int64,
-	mode uint32,
-	mtimeNS int64,
-	lookupBlob func(hash string) (hsync.BlobRecord, bool),
-	fetcher *blobFetcher,
-	localSources map[string]localBlobLoc,
-) error {
-	f, err := os.OpenFile(tmpPath, os.O_CREATE|os.O_WRONLY|os.O_TRUNC, 0o600)
-	if err != nil {
-		return err
-	}
-	ok := false
-	defer func() {
-		if !ok {
-			_ = f.Close()
-			_ = os.Remove(tmpPath)
-		}
-	}()
-
-	var written int64
-	sorted := cloneExtents(extents)
-	sort.Slice(sorted, func(i, j int) bool { return sorted[i].FileOffset < sorted[j].FileOffset })
-
-	spans := make([]struct{ Off, Len int64 }, len(sorted))
-	for i, ex := range sorted {
-		spans[i] = struct{ Off, Len int64 }{Off: ex.FileOffset, Len: ex.Length}
-	}
-	markSparseIfNeeded(f, expectedSize > 0 && hasSparseGaps(spans, expectedSize))
-
-	for _, ex := range sorted {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
-		br, found := lookupBlob(ex.BlobHash)
-		if !found {
-			return fmt.Errorf("blob %s not found in catalog", ex.BlobHash)
-		}
-		raw, ferr := fetcher.FetchOne(ctx, br, localSources)
-		if ferr != nil {
-			return ferr
-		}
-		if int64(len(raw)) != ex.Length {
-			return fmt.Errorf("blob %s length mismatch: got %d want %d", ex.BlobHash, len(raw), ex.Length)
-		}
-		if _, werr := f.WriteAt(raw, ex.FileOffset); werr != nil {
-			return werr
-		}
-		if ex.FileOffset+ex.Length > written {
-			written = ex.FileOffset + ex.Length
-		}
-	}
-	if expectedSize > written {
-		if err := f.Truncate(expectedSize); err != nil {
-			return err
-		}
-	}
-	if err := f.Sync(); err != nil {
-		return err
-	}
-	if err := f.Close(); err != nil {
-		return err
-	}
-	ok = true
-
-	perm := os.FileMode(mode) & os.ModePerm
-	if perm == 0 {
-		perm = 0o644
-	}
-	// Ensure owner-writable before rename (final mode applied after replace if needed).
-	_ = os.Chmod(tmpPath, perm|0o600)
-	if mtimeNS > 0 {
-		mt := time.Unix(0, mtimeNS)
-		_ = os.Chtimes(tmpPath, mt, mt)
-	}
-	return nil
 }

@@ -3,6 +3,7 @@ package dirsync
 import (
 	"errors"
 	"fmt"
+	"io"
 	"path"
 	"path/filepath"
 	"strings"
@@ -133,7 +134,16 @@ type Config struct {
 	DedupLeaseTTL    time.Duration
 	ProjOpts         hsync.ProjectionOptions
 	ProjOptsExplicit bool
+
+	// FullScanInterval is how often Run reads every synced folder completely, to catch what file
+	// events missed (default 1h).
+	FullScanInterval time.Duration
+	// HeartbeatInterval is how often a device without changes shows that it is alive (default 1h).
+	HeartbeatInterval time.Duration
+
 	DisableLock      bool // tests only when intentionally running single-process helpers
+
+	watch func(root string, h watchHandler) (io.Closer, error) // replaced by tests
 }
 
 func DefaultConfig(dataDir string, masterKey [32]byte) Config {
@@ -173,8 +183,14 @@ func (c *Config) fillDefaults() {
 	if c.SyncInterval <= 0 {
 		c.SyncInterval = 5 * time.Second
 	}
+	if c.FullScanInterval <= 0 {
+		c.FullScanInterval = time.Hour
+	}
 	if c.NowFn == nil {
 		c.NowFn = time.Now
+	}
+	if c.watch == nil {
+		c.watch = watchDir
 	}
 }
 
@@ -274,8 +290,8 @@ type SyncOptions struct {
 	ForceSnapshot   bool     // create backup snapshot even if no files changed
 	SnapshotNote    string
 	UseQuiescence   bool // true in background daemon mode, false in explicit one-shot CLI
-	SkipCloudPull   bool // internal optimization when nothing changed
-	PublishHeartbt  bool
+
+	plan *passPlan // set by Run: what this pass has to look at
 }
 
 // GCOptions controls dirsync Gear-1 (dead-pack) and Gear-2 (zero-decrypt defragmentation) GC.
@@ -305,6 +321,7 @@ type GCReport struct {
 	PrunedTreeShards   int   `json:"pruned_tree_shards,omitempty"`
 	PrunedJournals     int   `json:"pruned_journals,omitempty"`
 	PrunedCheckpoints  int   `json:"pruned_checkpoints,omitempty"`
+	PrunedHeartbeats   int   `json:"pruned_heartbeats,omitempty"`
 	DownloadBytes      int64 `json:"download_bytes,omitempty"`
 	UploadBytes        int64 `json:"upload_bytes,omitempty"`
 	ReclaimedBytes     int64 `json:"reclaimed_bytes"`

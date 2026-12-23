@@ -1,0 +1,208 @@
+package dirsync
+
+import (
+	"encoding/json"
+	"hash/maphash"
+	"maps"
+	"strconv"
+	"time"
+
+	hsync "github.com/wspl/hollow/internal/sync"
+)
+
+// folderState is what the Manager keeps in memory about one folder. After a failed pass it stays
+// as it is: the engine keeps the ops it recorded, and a baseline rolled back to the database would
+// make the next pass record the same local changes a second time.
+type folderState struct {
+	baseline   map[string]*BaselineEntry
+	saved      map[string]uint64 // fingerprint of every baseline row in the database
+	lastScanNS int64
+	view       *diskView // nil unless a directory watch keeps it current
+
+	// reflects tells which ops of other devices were known when the folder last matched the vault.
+	// Later ones may not have reached the disk yet, because a download failed or a file was locked,
+	// so a deletion made here must not cover them.
+	reflects      hsync.VersionVector
+	savedReflects hsync.VersionVector
+
+	// The folder matches the vault as of treeVersion, unless settled is false.
+	treeVersion uint64
+	settled     bool
+	conflicts   int
+
+	readCost time.Duration // how long reading the directory took last time
+}
+
+var fingerprintSeed = maphash.MakeSeed()
+
+func fingerprint(e *BaselineEntry) uint64 {
+	var h maphash.Hash
+	h.SetSeed(fingerprintSeed)
+	str := func(s string) {
+		_, _ = h.WriteString(s)
+		_ = h.WriteByte(0)
+	}
+	num := func(vs ...uint64) {
+		for _, v := range vs {
+			maphash.WriteComparable(&h, v)
+		}
+	}
+	str(e.ObjID)
+	str(e.MergedObjs)
+	str(e.HeadRev)
+	str(e.ConflictKind)
+	str(e.ConflictRev)
+	str(e.ContentHash)
+	str(e.Target)
+	conflict := uint64(0)
+	if e.IsConflict {
+		conflict = 1
+	}
+	num(uint64(e.Kind), conflict, uint64(e.Size), uint64(e.MtimeNS), uint64(e.Mode), e.DevID, e.InoID, uint64(len(e.Extents)))
+	for _, ex := range e.Extents {
+		num(uint64(ex.FileOffset), uint64(ex.Length))
+		str(ex.BlobHash)
+	}
+	return h.Sum64()
+}
+
+func (m *Manager) folderStateLocked(fc FolderConfig) (*folderState, error) {
+	if fs := m.states[fc.ID]; fs != nil {
+		return fs, nil
+	}
+	bl, err := m.state.LoadBaseline(fc.ID)
+	if err != nil {
+		return nil, err
+	}
+	fs := &folderState{baseline: bl, saved: make(map[string]uint64, len(bl))}
+	for rel, e := range bl {
+		fs.saved[rel] = fingerprint(e)
+	}
+	if raw, _ := m.state.LoadKV(kvLastScanPfx + fc.ID); len(raw) > 0 {
+		fs.lastScanNS, _ = strconv.ParseInt(string(raw), 10, 64)
+	}
+	if raw, _ := m.state.LoadKV(kvReflectsPfx + fc.ID); len(raw) > 0 && json.Unmarshal(raw, &fs.reflects) == nil {
+		fs.savedReflects = fs.reflects
+	} else if len(bl) > 0 {
+		fs.reflects = m.othersObserved() // written by a version that only saved completed passes
+	} else {
+		fs.reflects = hsync.VersionVector{}
+	}
+	m.states[fc.ID] = fs
+	return fs, nil
+}
+
+// othersObserved returns which ops of other devices the engine has applied.
+func (m *Manager) othersObserved() hsync.VersionVector {
+	vv := m.eng.Observed()
+	delete(vv, m.eng.DeviceID())
+	return vv
+}
+
+// commitOptions says what to write besides the changes the Manager finds itself.
+type commitOptions struct {
+	kv map[string][]byte
+	// placed limits the search for baseline changes to these paths of folder placedIn.
+	placedIn string
+	placed   []string
+	// engine writes the engine state even if only the time of the last poll has moved.
+	engine bool
+}
+
+// commitLocked writes what changed since the last commit: baseline rows, and the engine state with
+// them, in one transaction. Without changes it writes nothing.
+func (m *Manager) commitLocked(opt commitOptions) error {
+	c := &stateCommit{kv: opt.kv}
+	engVersion := m.eng.SaveVersion()
+	if opt.engine || engVersion != m.savedEngine {
+		raw, err := m.eng.MarshalSnapshot()
+		if err != nil {
+			return err
+		}
+		c.engine = raw
+	}
+
+	type change struct {
+		fs    *folderState
+		rel   string
+		print uint64
+		gone  bool
+	}
+	var changes []change
+	setKV := func(key string, val []byte) {
+		if c.kv == nil {
+			c.kv = make(map[string][]byte)
+		}
+		c.kv[key] = val
+	}
+	diff := func(id string, fs *folderState, rel string) {
+		e, ok := fs.baseline[rel]
+		prev, had := fs.saved[rel]
+		switch {
+		case ok:
+			if fp := fingerprint(e); !had || fp != prev {
+				if c.upserts == nil {
+					c.upserts = make(map[string][]*BaselineEntry)
+				}
+				c.upserts[id] = append(c.upserts[id], e)
+				changes = append(changes, change{fs: fs, rel: rel, print: fp})
+			}
+		case had:
+			if c.deletes == nil {
+				c.deletes = make(map[string][]string)
+			}
+			c.deletes[id] = append(c.deletes[id], rel)
+			changes = append(changes, change{fs: fs, rel: rel, gone: true})
+		}
+	}
+	var reflects []*folderState
+	for id, fs := range m.states {
+		if fs.savedReflects == nil || !maps.Equal(fs.reflects, fs.savedReflects) {
+			raw, err := json.Marshal(fs.reflects)
+			if err != nil {
+				return err
+			}
+			setKV(kvReflectsPfx+id, raw)
+			reflects = append(reflects, fs)
+		}
+	}
+	if opt.placed != nil {
+		for _, rel := range opt.placed {
+			diff(opt.placedIn, m.states[opt.placedIn], rel)
+		}
+	} else {
+		for id, fs := range m.states {
+			for rel := range fs.baseline {
+				diff(id, fs, rel)
+			}
+			for rel := range fs.saved {
+				if _, ok := fs.baseline[rel]; !ok {
+					diff(id, fs, rel)
+				}
+			}
+			// The time of the last scan matters only next to rows it wrote: it tells which of them
+			// were so fresh that a later edit could hide behind the same timestamp.
+			if len(c.upserts[id])+len(c.deletes[id]) > 0 {
+				setKV(kvLastScanPfx+id, []byte(strconv.FormatInt(fs.lastScanNS, 10)))
+			}
+		}
+	}
+
+	if err := m.state.Commit(c); err != nil {
+		return err
+	}
+	if c.engine != nil {
+		m.savedEngine = engVersion
+	}
+	for _, fs := range reflects {
+		fs.savedReflects = fs.reflects
+	}
+	for _, ch := range changes {
+		if ch.gone {
+			delete(ch.fs.saved, ch.rel)
+		} else {
+			ch.fs.saved[ch.rel] = ch.print
+		}
+	}
+	return nil
+}

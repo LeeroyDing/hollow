@@ -16,6 +16,7 @@ type LocalDir struct {
 	root    string
 	latency time.Duration // optional artificial latency per request for testing
 	stats   Stats
+	feed    localFeed
 }
 
 func NewLocalDir(root string, latency time.Duration) (*LocalDir, error) {
@@ -249,7 +250,9 @@ func (l *LocalDir) ListObjects(ctx context.Context, prefix string) ([]SnapshotIn
 	syncRoot := filepath.Join(l.root, "sync")
 	cleanPfx := strings.TrimPrefix(filepath.ToSlash(prefix), "/")
 	var out []SnapshotInfo
-	_ = filepath.WalkDir(syncRoot, func(p string, d os.DirEntry, err error) error {
+	// Only the directory the prefix names can hold matches.
+	start := filepath.Join(syncRoot, filepath.FromSlash(cleanPfx[:strings.LastIndexByte(cleanPfx, '/')+1]))
+	_ = filepath.WalkDir(start, func(p string, d os.DirEntry, err error) error {
 		if err != nil || d.IsDir() || strings.HasSuffix(d.Name(), ".tmp") {
 			return nil
 		}
