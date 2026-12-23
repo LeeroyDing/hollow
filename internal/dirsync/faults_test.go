@@ -410,9 +410,7 @@ func testKilledTransfers(t *testing.T, percent int64) {
 		step := func(n int64) error {
 			if moved.Load() > all*percent/100 {
 				once.Do(func() {
-					if err := os.CopyFS(dead, os.DirFS(filepath.Join(cfg.DataDir, "dirsync"))); err != nil {
-						t.Error(err)
-					}
+					copyLiveState(t, dead, filepath.Join(cfg.DataDir, "dirsync"))
 				})
 				return errOffline
 			}
@@ -721,5 +719,34 @@ func TestBatchAndSpanLimits(t *testing.T) {
 	}
 	if spans = mergeSpans(whole); len(spans) != 2 || min(len(spans[0].blobs), len(spans[1].blobs)) < 15 {
 		t.Errorf("a pack of %d MiB is read in %d parts", len(whole), len(spans))
+	}
+}
+
+// copyLiveState copies the state directory of a running Manager. The files left out carry locks,
+// which keep Windows from reading them, and are made anew at every start.
+func copyLiveState(t *testing.T, dst, src string) {
+	t.Helper()
+	err := filepath.WalkDir(src, func(p string, d os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		rel, err := filepath.Rel(src, p)
+		if err != nil {
+			return err
+		}
+		if d.IsDir() {
+			return os.MkdirAll(filepath.Join(dst, rel), 0o700)
+		}
+		if strings.HasSuffix(p, ".lock") || strings.HasSuffix(p, "-shm") {
+			return nil
+		}
+		raw, err := os.ReadFile(p)
+		if err != nil {
+			return err
+		}
+		return os.WriteFile(filepath.Join(dst, rel), raw, 0o600)
+	})
+	if err != nil {
+		t.Error(err)
 	}
 }
