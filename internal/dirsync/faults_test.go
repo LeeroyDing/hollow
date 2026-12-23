@@ -741,6 +741,9 @@ func copyLiveState(t *testing.T, dst, src string) {
 			return nil
 		}
 		raw, err := os.ReadFile(p)
+		if os.IsNotExist(err) && strings.HasSuffix(p, ".tmp") {
+			return nil // renamed since the directory was read; the cache does without it
+		}
 		if err != nil {
 			return err
 		}

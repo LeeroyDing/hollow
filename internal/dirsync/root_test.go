@@ -401,7 +401,17 @@ func TestDaemonPausesAndResumes(t *testing.T) {
 			if err := os.RemoveAll(filepath.Join(a, "d1")); err != nil {
 				t.Fatal(err)
 			}
-			eventually(t, "later changes on b", full(b, 26+1-6))
+			// Only then is b read, as reading fails for files that are being deleted. Up to here a
+			// file that disappears from b is a real failure.
+			eventually(t, "later changes on b", func() bool {
+				_, errGone := os.Lstat(filepath.Join(b, "d1"))
+				_, errNew := os.Lstat(filepath.Join(b, "later"))
+				return os.IsNotExist(errGone) && errNew == nil
+			})
+			assertTreesEqual(t, "a", a, "b", b)
+			if n := len(treeSnapshot(t, b)); n != 26+1-6 {
+				t.Fatalf("b has %d entries", n)
+			}
 		})
 	}
 }
