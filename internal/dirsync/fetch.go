@@ -17,8 +17,10 @@ import (
 const (
 	// Neighbouring blobs of a pack share one range request; a gap up to fetchMaxGap is cheaper to
 	// download than another round trip.
-	fetchMaxGap  = 256 * 1024
-	fetchMaxSpan = 16 * 1024 * 1024
+	fetchMaxGap = 256 * 1024
+	// Longer ranges are split evenly. Packs are a little larger than 32 MiB, and a third request for
+	// the last few KiB would take as long as many MiB.
+	fetchMaxSpan = 20 * 1024 * 1024
 	// A span takes one slot per started fetchSlot bytes. Small spans therefore overlap many round
 	// trips while large ones keep the bytes in memory bounded.
 	fetchSlot = 4 * 1024 * 1024
@@ -36,6 +38,7 @@ type filePut struct {
 	size    int64
 	mode    uint32
 	mtimeNS int64
+	resume  bool // tmpPath may hold a part of it from an earlier attempt
 
 	mu      sync.Mutex
 	created bool
@@ -69,6 +72,23 @@ func (p *filePut) open() (*os.File, error) {
 		}
 	}
 	return f, nil
+}
+
+// adopt reports which extents an earlier attempt has left under tmpPath. That attempt may have been
+// killed at any time, or its writes lost in a power cut, so only their hashes count.
+func (p *filePut) adopt() []bool {
+	have := make([]bool, len(p.extents))
+	if fi, err := os.Lstat(p.tmpPath); err != nil {
+		return have
+	} else if !fi.Mode().IsRegular() || os.Chmod(p.tmpPath, 0o600) != nil || p.size > 0 && os.Truncate(p.tmpPath, p.size) != nil {
+		_ = os.Remove(p.tmpPath)
+		return have
+	}
+	p.created = true
+	for i, ex := range p.extents {
+		_, have[i] = readVerifiedLocalBlob(localBlobLoc{AbsPath: p.tmpPath, Offset: ex.FileOffset, Length: ex.Length}, ex.BlobHash)
+	}
+	return have
 }
 
 func (p *filePut) writeAt(raw []byte, off int64) error {
@@ -125,17 +145,26 @@ func mergeSpans(records []hsync.BlobRecord) []fetchSpan {
 		return records[i].PackOffset < records[j].PackOffset
 	})
 	var spans []fetchSpan
-	for _, br := range records {
-		end := br.PackOffset + br.EncLen
-		if n := len(spans); n > 0 {
-			cur := &spans[n-1]
-			if cur.remoteID == br.RemoteID && br.PackOffset-cur.end <= fetchMaxGap && end-cur.start <= fetchMaxSpan {
-				cur.end = max(cur.end, end)
-				cur.blobs = append(cur.blobs, br)
-				continue
-			}
+	for len(records) > 0 {
+		// One range without larger gaps.
+		n, start, end := 0, records[0].PackOffset, records[0].PackOffset
+		for n < len(records) && records[n].RemoteID == records[0].RemoteID && (n == 0 || records[n].PackOffset-end <= fetchMaxGap) {
+			end = max(end, records[n].PackOffset+records[n].EncLen)
+			n++
 		}
-		spans = append(spans, fetchSpan{remoteID: br.RemoteID, start: br.PackOffset, end: end, blobs: []hsync.BlobRecord{br}})
+		parts := (end - start + fetchMaxSpan - 1) / fetchMaxSpan
+		size := (end - start + max(parts, 1) - 1) / max(parts, 1)
+		for i, br := range records[:n] {
+			last := len(spans) - 1
+			if i == 0 || br.PackOffset-start >= size {
+				start = br.PackOffset
+				spans = append(spans, fetchSpan{remoteID: br.RemoteID, start: start})
+				last++
+			}
+			spans[last].end = max(spans[last].end, br.PackOffset+br.EncLen)
+			spans[last].blobs = append(spans[last].blobs, br)
+		}
+		records = records[n:]
 	}
 	return spans
 }
@@ -154,12 +183,27 @@ func (f *blobFetcher) writeFiles(
 	targets := make(map[string][]blobTarget)
 	var records []hsync.BlobRecord
 	var empty []*filePut
-	for _, p := range puts {
+	adopted := make([][]bool, len(puts))
+	if err := parallelEach(ctx, placeWorkers, len(puts), func(i int) error {
+		if puts[i].resume {
+			adopted[i] = puts[i].adopt()
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i, p := range puts {
 		p.missing.Store(int64(len(p.extents)))
 		if len(p.extents) == 0 {
 			empty = append(empty, p)
 		}
-		for _, ex := range p.extents {
+		for j, ex := range p.extents {
+			if adopted[i] != nil && adopted[i][j] {
+				if p.missing.Add(-1) == 0 {
+					p.finish()
+				}
+				continue
+			}
 			if _, seen := targets[ex.BlobHash]; !seen {
 				br, ok := lookupBlob(ex.BlobHash)
 				if !ok {
@@ -322,12 +366,15 @@ func parallelEach(ctx context.Context, workers, n int, fn func(i int) error) err
 }
 
 // batchPuts splits n files into runs of at most placeBatchFiles files and about placeBatchBytes.
-func batchPuts(n int, size func(i int) int64) [][2]int {
+func batchPuts(n int, maxBytes int64, size func(i int) int64) [][2]int {
+	if maxBytes <= 0 {
+		maxBytes = placeBatchBytes
+	}
 	var out [][2]int
 	start, bytes := 0, int64(0)
 	for i := range n {
 		bytes += size(i)
-		if i+1-start >= placeBatchFiles || bytes >= placeBatchBytes {
+		if i+1-start >= placeBatchFiles || bytes >= maxBytes {
 			out = append(out, [2]int{start, i + 1})
 			start, bytes = i+1, 0
 		}

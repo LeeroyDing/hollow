@@ -26,7 +26,13 @@ func countObjects(c *faultCloud, prefix string) int {
 type countingView struct {
 	*deviceCloudView
 	puts, gets int
+	polls      int
 	failGet    func(path string) bool
+}
+
+func (v *countingView) PollChanges(ctx context.Context, token string) (string, []CloudObject, bool, error) {
+	v.polls++
+	return v.deviceCloudView.PollChanges(ctx, token)
 }
 
 func (v *countingView) PutObject(ctx context.Context, p string, b []byte) (string, error) {
@@ -337,51 +343,88 @@ func TestPoll_ReportsNewsWithoutApplyingIt(t *testing.T) {
 	if b.eng.TreeVersion() != tree || b.eng.Project().ByPath["/new"] != nil {
 		t.Fatal("Poll applied remote ops")
 	}
-	gets := vb.gets
+	gets, polls := vb.gets, vb.polls
 	if _, err := b.eng.Pull(ctx); err != nil || b.eng.Project().ByPath["/new"] == nil {
 		t.Fatalf("Pull after Poll missed the change: %v", err)
 	}
 	if vb.gets == gets {
 		t.Fatal("nothing was downloaded")
 	}
-}
-
-// The process dies after the journal upload and before the state is saved.
-func TestPush_CrashAfterUploadReusesNoSequenceNumbers(t *testing.T) {
-	ctx := context.Background()
-	cloud := newFaultCloud()
-	a, _ := newCountingDevice("a", cloud, hbStart, true)
-	b, _ := newCountingDevice("b", cloud, hbStart, true)
-	a.eng.LocalCreateDir(RootObjID, "one", 0)
-	outbox, err := a.eng.MarshalSnapshot() // saved before the push
-	if err != nil {
-		t.Fatal(err)
+	if vb.polls != polls {
+		t.Fatal("the pull asked again for what the poll had just found")
 	}
+	a.eng.LocalCreateDir(RootObjID, "newer", 0)
 	if _, err := a.eng.Push(ctx, nil); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := b.eng.Pull(ctx); err != nil {
-		t.Fatal(err)
+	if _, err := b.eng.Pull(ctx); err != nil || b.eng.Project().ByPath["/newer"] == nil {
+		t.Fatalf("the next Pull used the same answer again: %v", err)
 	}
+}
 
-	a2, _ := newCountingDevice("a", cloud, hbStart.Add(time.Minute), true)
-	if err := a2.eng.UnmarshalSnapshot(outbox); err != nil {
-		t.Fatal(err)
-	}
-	a2.eng.LocalCreateDir(RootObjID, "two", 0)
-	if n, err := a2.eng.Push(ctx, nil); err != nil || n != 1 {
-		t.Fatalf("pushed %d ops, err=%v; want only the new one", n, err)
-	}
-	if n := countObjects(cloud, PrefixJournals); n != 2 {
-		t.Fatalf("%d journals, want 2", n)
-	}
-	if _, err := b.eng.Pull(ctx); err != nil {
-		t.Fatal(err)
-	}
-	for _, d := range []*simDevice{a2, b} {
-		p := d.eng.Project()
-		if p.ByPath["/one"] == nil || p.ByPath["/two"] == nil || len(p.Conflicts) != 0 {
-			t.Fatalf("%s lost something: %v", d.name, p.Children["/"])
+// The process dies after the journal upload and before the state is saved. Before the upload, it has
+// saved either everything, or only the outbox next to an older state.
+func TestPush_CrashAfterUploadReusesNoSequenceNumbers(t *testing.T) {
+	for _, onlyOutbox := range []bool{false, true} {
+		ctx := context.Background()
+		cloud := newFaultCloud()
+		a, _ := newCountingDevice("a", cloud, hbStart, true)
+		b, _ := newCountingDevice("b", cloud, hbStart, true)
+		save := func() []byte {
+			t.Helper()
+			raw, err := a.eng.MarshalSnapshot()
+			if err != nil {
+				t.Fatal(err)
+			}
+			return raw
+		}
+		a.eng.LocalCreateDir(RootObjID, "zero", 0)
+		state := save()
+		a.eng.RegisterLocalPack(PackRecord{PackID: "p1", RemoteID: "r1", Blobs: []BlobRecord{{Hash: "h1", EncLen: 1, RawLen: 1}}})
+		a.eng.LocalCreateDir(RootObjID, "one", 0)
+		var outbox []byte
+		if onlyOutbox {
+			var err error
+			if outbox, err = a.eng.MarshalOutbox(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			state = save()
+		}
+		if _, err := a.eng.Push(ctx, nil); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := b.eng.Pull(ctx); err != nil {
+			t.Fatal(err)
+		}
+
+		a2, _ := newCountingDevice("a", cloud, hbStart.Add(time.Minute), true)
+		if err := a2.eng.UnmarshalSnapshot(state); err != nil {
+			t.Fatal(err)
+		}
+		if onlyOutbox {
+			if err := a2.eng.RestoreOutbox(outbox); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if st := a2.eng.Stats(); st.PendingOps != 2 || st.PendingPacks != 1 {
+			t.Fatalf("restored %d ops and %d packs to publish", st.PendingOps, st.PendingPacks)
+		}
+		a2.eng.LocalCreateDir(RootObjID, "two", 0)
+		if n, err := a2.eng.Push(ctx, nil); err != nil || n != 1 {
+			t.Fatalf("pushed %d ops, err=%v; want only the new one", n, err)
+		}
+		if n := countObjects(cloud, PrefixJournals); n != 2 {
+			t.Fatalf("%d journals, want 2", n)
+		}
+		if _, err := b.eng.Pull(ctx); err != nil {
+			t.Fatal(err)
+		}
+		for _, d := range []*simDevice{a2, b} {
+			p := d.eng.Project()
+			if p.ByPath["/zero"] == nil || p.ByPath["/one"] == nil || p.ByPath["/two"] == nil || len(p.Conflicts) != 0 {
+				t.Fatalf("%s lost something: %v", d.name, p.Children["/"])
+			}
 		}
 	}
 }

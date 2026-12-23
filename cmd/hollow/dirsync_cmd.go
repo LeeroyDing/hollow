@@ -106,6 +106,9 @@ func unregisterFolder(dataDir, target string, onlyMode dirsync.Mode) (*dirsync.F
 	if removed == nil {
 		return nil, fmt.Errorf("folder %q not found", target)
 	}
+	if removed.Mode == dirsync.ModeBidirectional {
+		_ = os.Remove(filepath.Join(removed.LocalDir, dirsync.FolderMarkerName))
+	}
 	if err := dirsync.SaveFolderRegistry(dataDir, kept); err != nil {
 		return nil, err
 	}
@@ -203,6 +206,9 @@ Subcommands:
 				extra = fmt.Sprintf(" policy=%s auto_snapshot=%v", fc.BackupPolicy, fc.AutoSnapshot)
 			}
 			fmt.Printf("%-14s  [%-13s]  %s <-> %s%s\n", fc.ID, fc.Mode, fc.LocalDir, fc.RemotePrefix, extra)
+			if p := dirsync.FolderProblem(*dataDir, fc); p != "" {
+				fmt.Printf("  PAUSED: %s\n", p)
+			}
 		}
 		return nil
 
@@ -285,11 +291,7 @@ Subcommands:
 		if err != nil {
 			return err
 		}
-		if *asJSON {
-			return printJSON(rep)
-		}
-		printDirSyncReport(rep)
-		return nil
+		return showDirSyncReport(rep, *asJSON)
 
 	case "run":
 		fs := flag.NewFlagSet("sync run", flag.ExitOnError)
@@ -736,17 +738,15 @@ Subcommands:
 			if err != nil {
 				return err
 			}
-			if *asJSON {
-				return printJSON(rep)
-			}
-			printDirSyncReport(rep)
-			return nil
+			return showDirSyncReport(rep, *asJSON)
 		}
 
 		if !*watch {
 			return runOnce()
 		}
-		if err := runOnce(); err != nil {
+		if err := runOnce(); errors.As(err, new(*pausedError)) {
+			fmt.Fprintf(os.Stderr, "backup pass warning: %v\n", err)
+		} else if err != nil {
 			return err
 		}
 		t := time.NewTicker(*interval)
@@ -843,10 +843,31 @@ Subcommands:
 	}
 }
 
+// pausedError fails a one-shot command whose folders could not all be synced.
+type pausedError struct{ error }
+
+func showDirSyncReport(rep *dirsync.SyncReport, asJSON bool) error {
+	if asJSON {
+		if err := printJSON(rep); err != nil {
+			return err
+		}
+	} else {
+		printDirSyncReport(rep)
+	}
+	if err := rep.Err(); err != nil {
+		return &pausedError{err}
+	}
+	return nil
+}
+
 func printDirSyncReport(rep *dirsync.SyncReport) {
 	fmt.Printf("device=%s pulled=%d pushed=%d conflicts=%d active_devices=%d\n",
 		rep.DeviceID, rep.PulledOps, rep.PushedOps, rep.Conflicts, rep.ActiveDevs)
 	for _, f := range rep.Folders {
+		if f.Error != "" {
+			fmt.Printf("  [%s] %s (%s) PAUSED: %s\n", f.Mode, f.FolderID, f.RemotePrefix, f.Error)
+			continue
+		}
 		snap := ""
 		if f.SnapshotID != "" {
 			snap = " snapshot=" + f.SnapshotID

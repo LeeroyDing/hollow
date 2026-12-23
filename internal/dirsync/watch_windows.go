@@ -147,7 +147,7 @@ func (w *winWatch) event(name string, arrived bool) {
 		}
 	}
 	rel := filepath.ToSlash(name)
-	if rel == stagingDirName || strings.HasPrefix(rel, stagingDirName+"/") {
+	if rel == FolderMarkerName || rel == stagingDirName || strings.HasPrefix(rel, stagingDirName+"/") {
 		return
 	}
 	w.h.changed(rel, arrived)

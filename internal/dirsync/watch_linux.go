@@ -172,7 +172,7 @@ func (w *inotifyWatch) handle(wd int32, mask uint32, name string) error {
 		return nil
 	}
 	rel := joinRel(dir, name)
-	if rel == stagingDirName {
+	if rel == stagingDirName || rel == FolderMarkerName {
 		return nil
 	}
 	isDir := mask&unix.IN_ISDIR != 0

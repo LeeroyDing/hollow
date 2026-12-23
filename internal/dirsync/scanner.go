@@ -9,6 +9,7 @@ import (
 	"path"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"sort"
 	"strings"
 	"syscall"
@@ -67,7 +68,7 @@ func (m *folderIgnoreMatcher) Match(name, relPath string) bool {
 	if m == nil {
 		return false
 	}
-	if name == stagingDirName {
+	if name == stagingDirName || name == FolderMarkerName {
 		return true
 	}
 	// Always sync .hollowignore itself so ignore rules propagate across devices.
@@ -516,6 +517,19 @@ func scanBidirectional(
 		}
 	}
 
+	if len(missing) > 0 || fs.unmarked {
+		if err := fs.confirmRoot(fc.LocalDir, missing, matched); err != nil {
+			return err
+		}
+	}
+
+	// untrack forgets a missing entry, but not what has been found to have taken its path.
+	untrack := func(rel string, b *BaselineEntry) {
+		if baseline[rel] == b {
+			delete(baseline, rel)
+		}
+	}
+
 	// --- Step A: Special handling for deleted or in-place-edited content conflict copies ---
 	resolvedPrimaryRevs := make(map[string][]hsync.OpID)
 	for rel, b := range missing {
@@ -570,9 +584,13 @@ func scanBidirectional(
 	}
 
 	untrackedDirPaths := make([]string, 0)
+	untrackedDirIDs := make(map[fileIDKey]bool)
 	for rel, de := range untracked {
 		if de.Kind == meta.KindDir {
 			untrackedDirPaths = append(untrackedDirPaths, rel)
+			if de.InoID != 0 {
+				untrackedDirIDs[fileIDKey{dev: de.DevID, ino: de.InoID}] = true
+			}
 		}
 	}
 	sortPathsShallowFirst(untrackedDirPaths)
@@ -640,6 +658,23 @@ func scanBidirectional(
 		}
 	}
 
+	// Anything else is new. It is created before what is below it looks for its parent; the vault would
+	// get two objects for the same directory otherwise, and a rename would take only one of them along.
+	createDir := func(rel string, de *diskEntry) {
+		objID, _ := eng.LocalCreateDir(resolver.parentObjIDFor(rel), path.Base(rel), de.Mode)
+		baseline[rel] = &BaselineEntry{
+			RelPath: rel,
+			Kind:    meta.KindDir,
+			ObjID:   objID,
+			Mode:    de.Mode,
+			MtimeNS: de.MtimeNS,
+			DevID:   de.DevID,
+			InoID:   de.InoID,
+		}
+		delete(untracked, rel)
+		rep.LocalCreated++
+	}
+
 	for _, newDir := range untrackedDirPaths {
 		de, stillUntracked := untracked[newDir]
 		if !stillUntracked || de.Kind != meta.KindDir {
@@ -667,13 +702,14 @@ func scanBidirectional(
 			}
 		}
 		if len(newChildNames) == 0 {
+			createDir(newDir, de)
 			continue
 		}
 		bestOld := ""
 		bestScore := 0
 		for oldDir, ob := range missing {
-			if ob.Kind != meta.KindDir || ob.IsConflict {
-				continue
+			if ob.Kind != meta.KindDir || ob.IsConflict || untrackedDirIDs[fileIDKey{dev: ob.DevID, ino: ob.InoID}] {
+				continue // the last one is somewhere below newDir, or its turn is still to come
 			}
 			oldPrefix := oldDir + "/"
 			totalOld := 0
@@ -696,32 +732,9 @@ func scanBidirectional(
 		}
 		if bestOld != "" {
 			remapMovedDir(bestOld, newDir, de)
+		} else {
+			createDir(newDir, de)
 		}
-	}
-
-	// --- Step B2: Create Remaining Untracked Directories (Top-Down) ---
-	remUntrackedDirs := make([]string, 0)
-	for rel, de := range untracked {
-		if de.Kind == meta.KindDir {
-			remUntrackedDirs = append(remUntrackedDirs, rel)
-		}
-	}
-	sortPathsShallowFirst(remUntrackedDirs)
-	for _, rel := range remUntrackedDirs {
-		de := untracked[rel]
-		parentObj := resolver.parentObjIDFor(rel)
-		objID, _ := eng.LocalCreateDir(parentObj, path.Base(rel), de.Mode)
-		baseline[rel] = &BaselineEntry{
-			RelPath: rel,
-			Kind:    meta.KindDir,
-			ObjID:   objID,
-			Mode:    de.Mode,
-			MtimeNS: de.MtimeNS,
-			DevID:   de.DevID,
-			InoID:   de.InoID,
-		}
-		delete(untracked, rel)
-		rep.LocalCreated++
 	}
 
 	// --- Step B3: File / Symlink Move Detection ---
@@ -771,7 +784,7 @@ func scanBidirectional(
 		cp := oldB.Clone()
 		cp.RelPath = newRel
 		delete(missing, oldRel)
-		delete(baseline, oldRel)
+		untrack(oldRel, oldB)
 		delete(untracked, newRel)
 		baseline[newRel] = cp
 		matched[newRel] = de // falls through to Step D in case content was ALSO edited after move!
@@ -824,12 +837,11 @@ func scanBidirectional(
 			}
 			cp := oldB.Clone()
 			cp.RelPath = newRel
-			cp.MtimeNS = de.MtimeNS
-			cp.Mode = de.Mode
+			cp.MtimeNS = de.MtimeNS // Step D compares the mode
 			cp.DevID = de.DevID
 			cp.InoID = de.InoID
 			delete(missing, oldRel)
-			delete(baseline, oldRel)
+			untrack(oldRel, oldB)
 			delete(untracked, newRel)
 			baseline[newRel] = cp
 			matched[newRel] = de
@@ -837,11 +849,22 @@ func scanBidirectional(
 	}
 
 	// --- Step C: Process Remaining Local Deletions ---
+	//
+	// An object can be tracked at two paths: a pass had put a remote rename into effect but died before
+	// recording it, and the new path was recognized above. The old path being gone is no deletion then.
+	present := make(map[string]bool)
+	for rel := range matched {
+		if b := baseline[rel]; b != nil && !b.IsConflict {
+			for _, id := range b.AllObjIDs() {
+				present[id] = true
+			}
+		}
+	}
 	deletedDirs := make(map[string]bool)
 	missingPaths := make([]string, 0, len(missing))
 	for rel, b := range missing {
 		missingPaths = append(missingPaths, rel)
-		if b.Kind == meta.KindDir {
+		if b.Kind == meta.KindDir && !slices.ContainsFunc(b.AllObjIDs(), func(id string) bool { return present[id] }) {
 			deletedDirs[rel] = true
 		}
 	}
@@ -878,14 +901,14 @@ func scanBidirectional(
 
 	for _, rel := range missingPaths {
 		b := missing[rel]
-		delete(baseline, rel)
+		untrack(rel, b)
 		if hasDeletedAncestor(rel) {
 			continue
 		}
 		ids := b.AllObjIDs()
 		var tracked []string
 		for _, id := range ids {
-			if eng.HasObj(id) {
+			if eng.HasObj(id) && (b.IsConflict || !present[id]) {
 				tracked = append(tracked, id)
 			}
 		}
@@ -944,13 +967,15 @@ func scanBidirectional(
 		case meta.KindFile:
 			statUnchanged := de.Size == b.Size && de.MtimeNS == b.MtimeNS
 			racy := isRacyMtime(de.MtimeNS, lastScanNS, nowNS)
-			if statUnchanged && !racy {
-				b.DevID = de.DevID
-				b.InoID = de.InoID
+			sameContent := func(mt int64) {
+				b.MtimeNS, b.DevID, b.InoID = mt, de.DevID, de.InoID
 				if runtime.GOOS != "windows" && de.Mode != b.Mode && eng.HasObj(b.ObjID) {
-					eng.LocalChmod(b.ObjID, de.Mode, de.MtimeNS)
+					eng.LocalChmod(b.ObjID, de.Mode, mt)
 					b.Mode = de.Mode
 				}
+			}
+			if statUnchanged && !racy {
+				sameContent(de.MtimeNS)
 				continue
 			}
 			if statUnchanged && racy {
@@ -963,8 +988,7 @@ func scanBidirectional(
 					return herr
 				}
 				if ch == b.ContentHash {
-					b.DevID = de.DevID
-					b.InoID = de.InoID
+					sameContent(de.MtimeNS)
 					continue
 				}
 			}
@@ -978,13 +1002,7 @@ func scanBidirectional(
 				return serr
 			}
 			if ch == b.ContentHash && sz == b.Size {
-				b.MtimeNS = mt
-				b.DevID = de.DevID
-				b.InoID = de.InoID
-				if runtime.GOOS != "windows" && de.Mode != b.Mode && eng.HasObj(b.ObjID) {
-					eng.LocalChmod(b.ObjID, de.Mode, mt)
-					b.Mode = de.Mode
-				}
+				sameContent(mt)
 				continue
 			}
 
@@ -1415,6 +1433,18 @@ func scanBackupOneWay(
 			}
 		}
 		sortPathsShallowFirst(remoteMissing)
+		if err := requireGone(fc.LocalDir, func(yield func(string, meta.InodeKind) bool) {
+			for _, rel := range remoteMissing {
+				if _, sibling := sqliteSiblingBase(rel); sibling || remoteByRel[rel].IsConflictCopy || matcher.ignoresBelow(rel) {
+					continue // not looked at, whether it is there or not
+				}
+				if !yield(rel, remoteByRel[rel].Kind) {
+					return
+				}
+			}
+		}); err != nil {
+			return err
+		}
 
 		hasDelAnc := func(rel string) bool {
 			cur := path.Dir(rel)

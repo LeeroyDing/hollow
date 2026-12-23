@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -25,6 +26,7 @@ type faultyCloud struct {
 	lists    atomic.Int64
 	packGets atomic.Int64
 	onGet    atomic.Pointer[func(remoteID string, off, n int64) error]
+	onPut    atomic.Pointer[func(n int64) error]
 	onPoll   atomic.Pointer[func()]
 }
 
@@ -44,7 +46,20 @@ func (f *faultyCloud) PutPack(ctx context.Context, id string, b []byte) (string,
 		return "", errOffline
 	}
 	f.puts.Add(1)
+	if fn := f.onPut.Load(); fn != nil {
+		if err := (*fn)(int64(len(b))); err != nil {
+			return "", err
+		}
+	}
 	return f.LocalDir.PutPack(ctx, id, b)
+}
+
+func (f *faultyCloud) beforePut(fn func(n int64) error) {
+	if fn == nil {
+		f.onPut.Store(nil)
+	} else {
+		f.onPut.Store(&fn)
+	}
 }
 
 func (f *faultyCloud) PutObject(ctx context.Context, p string, b []byte) (string, error) {
@@ -338,10 +353,6 @@ func TestFailedDownloadKeepsWhatIsComplete(t *testing.T) {
 	if placed == 0 || placed == len(want) {
 		t.Fatalf("%d of %d files placed; the failure should have hit in between", placed, len(want))
 	}
-	if left, _ := os.ReadDir(filepath.Join(b, stagingDirName)); len(left) != 0 {
-		t.Fatalf("%d temporary files left behind", len(left))
-	}
-
 	cloud.beforeGet(func(_ string, _, n int64) error { bytes.Add(n); return nil })
 	syncOK(t, mb)
 	assertTreesEqual(t, "a", a, "b", b)
@@ -351,6 +362,98 @@ func TestFailedDownloadKeepsWhatIsComplete(t *testing.T) {
 	}
 	if got := bytes.Load(); got > total {
 		t.Fatalf("downloaded %d bytes for %d bytes of packs", got, total)
+	}
+	if left, _ := os.ReadDir(filepath.Join(b, stagingDirName)); len(left) != 0 {
+		t.Fatalf("%d temporary files left behind", len(left))
+	}
+}
+
+// A process that is killed in the middle of a long upload or download has kept what it had done.
+func TestKilledTransfersContinue(t *testing.T) {
+	t.Run("in a large file", func(t *testing.T) { testKilledTransfers(t, 25) })
+	t.Run("in small files", func(t *testing.T) { testKilledTransfers(t, 80) })
+}
+
+func testKilledTransfers(t *testing.T, percent int64) {
+	defer func(d time.Duration) { uploadCommitInterval = d }(uploadCommitInterval)
+	uploadCommitInterval = 0
+	cloud := newFaultyCloud(t)
+	const files, size, large = 60, 64_000, 4_000_000 // packs of 256 KiB, so 4 files each
+	const all = files*size + large
+	src := t.TempDir()
+	for i := range files {
+		write(t, src, fmt.Sprintf("d%d/f%d", i%7, i), noise(i, size))
+	}
+	write(t, src, "a large one", noise(1000, large)) // the first to be transferred
+	var moved atomic.Int64
+	for _, upload := range []bool{true, false} {
+		dir := src
+		if !upload {
+			dir = t.TempDir()
+		}
+		cfg := DefaultConfig(t.TempDir(), [32]byte{1})
+		cfg.DeviceID = map[bool]string{true: "a", false: "b"}[upload]
+		cfg.TargetPackSize = 256 << 10
+		cfg.ChunkSize = 64 << 10
+		cfg.placeBatchBytes = 512 << 10
+		open := func() *Manager {
+			m, err := NewManager(cfg, cloud, bidi(dir))
+			if err != nil {
+				t.Fatal(err)
+			}
+			return m
+		}
+		// The state at the moment of death is what is on disk then. What the process does later on fails
+		// and is thrown away.
+		dead := filepath.Join(t.TempDir(), "dirsync")
+		var once sync.Once
+		step := func(n int64) error {
+			if moved.Load() > all*percent/100 {
+				once.Do(func() {
+					if err := os.CopyFS(dead, os.DirFS(filepath.Join(cfg.DataDir, "dirsync"))); err != nil {
+						t.Error(err)
+					}
+				})
+				return errOffline
+			}
+			moved.Add(n)
+			time.Sleep(10 * time.Millisecond)
+			return nil
+		}
+		moved.Store(0)
+		if upload {
+			cloud.beforePut(step)
+		} else {
+			cloud.beforeGet(func(_ string, _, n int64) error { return step(n) })
+		}
+		m := open()
+		if _, err := m.SyncOnce(context.Background(), SyncOptions{}); !errors.Is(err, errOffline) {
+			t.Fatalf("err=%v", err)
+		}
+		_ = m.Close()
+		cfg.DataDir = filepath.Dir(dead)
+		if !upload {
+			write(t, dir, stagingDirName+"/put_0123456789ab", "half a file")
+			write(t, dir, stagingDirName+"/"+tmpFilePrefix+moveLogTaking, "half a log")
+		}
+		first := moved.Load()
+		cloud.beforePut(func(n int64) error { moved.Add(n); return nil })
+		cloud.beforeGet(func(_ string, _, n int64) error { moved.Add(n); return nil })
+		m = open()
+		syncOK(t, m)
+		_ = m.Close()
+		cloud.beforePut(nil)
+		cloud.beforeGet(nil)
+		again := moved.Load() - all
+		t.Logf("upload=%v: %d KiB before dying, %d KiB in all, %d KiB of them twice", upload, first>>10, moved.Load()>>10, again>>10)
+		if again > all/8 {
+			t.Errorf("upload=%v: transferred %d of %d bytes twice", upload, again, all)
+		}
+		assertTreesEqual(t, "source", src, "copy", dir)
+		assertNoConflicts(t, dir)
+		if _, err := os.Stat(filepath.Join(dir, stagingDirName)); !os.IsNotExist(err) {
+			t.Errorf("leftovers in the staging directory: %v", err)
+		}
 	}
 }
 
@@ -584,11 +687,11 @@ func TestPullMergesRangesAndDownloadsInParallel(t *testing.T) {
 
 func TestBatchAndSpanLimits(t *testing.T) {
 	for _, r := range [][2]int{{0, 0}, {1, 1}, {placeBatchFiles, 1}, {placeBatchFiles + 1, 2}, {3 * placeBatchFiles, 3}} {
-		if got := batchPuts(r[0], func(int) int64 { return 1 }); len(got) != r[1] {
+		if got := batchPuts(r[0], 0, func(int) int64 { return 1 }); len(got) != r[1] {
 			t.Errorf("%d small files: %d batches, want %d", r[0], len(got), r[1])
 		}
 	}
-	got := batchPuts(4, func(i int) int64 { return []int64{placeBatchBytes * 3, 1, 1, placeBatchBytes}[i] })
+	got := batchPuts(4, 0, func(i int) int64 { return []int64{placeBatchBytes * 3, 1, 1, placeBatchBytes}[i] })
 	if fmt.Sprint(got) != "[[0 1] [1 4]]" {
 		t.Errorf("batches around large files: %v", got)
 	}
@@ -610,5 +713,13 @@ func TestBatchAndSpanLimits(t *testing.T) {
 	want := fmt.Sprintf("[p:0+%d/3 p:%d+5/1 q:0+10/1 r:0+%d/1 r:%d+1/1]", 115+fetchMaxGap, 116+2*fetchMaxGap, fetchMaxSpan, fetchMaxSpan)
 	if fmt.Sprint(shape) != want {
 		t.Errorf("spans\n got %v\nwant %s", shape, want)
+	}
+
+	var whole []hsync.BlobRecord // a pack is a little larger than its target size
+	for off := int64(0); off < 32<<20+50_000; off += 1 << 20 {
+		whole = append(whole, rec("s", off, 1<<20))
+	}
+	if spans = mergeSpans(whole); len(spans) != 2 || min(len(spans[0].blobs), len(spans[1].blobs)) < 15 {
+		t.Errorf("a pack of %d MiB is read in %d parts", len(whole), len(spans))
 	}
 }

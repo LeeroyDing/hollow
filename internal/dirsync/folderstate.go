@@ -25,6 +25,13 @@ type folderState struct {
 	reflects      hsync.VersionVector
 	savedReflects hsync.VersionVector
 
+	joined      bool // the folder has had its marker
+	savedJoined bool
+	unmarked    bool // the marker was missing when the current pass began
+
+	applying        *applyLog // what an unfinished pass was about to do on disk
+	applyingChanged bool      // since it was saved
+
 	// The folder matches the vault as of treeVersion, unless settled is false.
 	treeVersion uint64
 	settled     bool
@@ -70,26 +77,44 @@ func (m *Manager) folderStateLocked(fc FolderConfig) (*folderState, error) {
 	if fs := m.states[fc.ID]; fs != nil {
 		return fs, nil
 	}
-	bl, err := m.state.LoadBaseline(fc.ID)
-	if err != nil {
+	fs := &folderState{}
+	if err := m.reloadLocked(fc.ID, fs); err != nil {
 		return nil, err
-	}
-	fs := &folderState{baseline: bl, saved: make(map[string]uint64, len(bl))}
-	for rel, e := range bl {
-		fs.saved[rel] = fingerprint(e)
 	}
 	if raw, _ := m.state.LoadKV(kvLastScanPfx + fc.ID); len(raw) > 0 {
 		fs.lastScanNS, _ = strconv.ParseInt(string(raw), 10, 64)
 	}
 	if raw, _ := m.state.LoadKV(kvReflectsPfx + fc.ID); len(raw) > 0 && json.Unmarshal(raw, &fs.reflects) == nil {
 		fs.savedReflects = fs.reflects
-	} else if len(bl) > 0 {
+	} else if len(fs.baseline) > 0 {
 		fs.reflects = m.othersObserved() // written by a version that only saved completed passes
 	} else {
 		fs.reflects = hsync.VersionVector{}
 	}
+	if raw, _ := m.state.LoadKV(kvJoinedPfx + fc.ID); len(raw) > 0 {
+		fs.joined, fs.savedJoined = true, true
+	}
 	m.states[fc.ID] = fs
 	return fs, nil
+}
+
+// reloadLocked sets the baseline and the applyLog to what was saved last.
+func (m *Manager) reloadLocked(id string, fs *folderState) error {
+	bl, err := m.state.LoadBaseline(id)
+	if err != nil {
+		return err
+	}
+	raw, err := m.state.LoadKV(kvApplyingPfx + id)
+	if err != nil {
+		return err
+	}
+	fs.baseline, fs.saved = bl, make(map[string]uint64, len(bl))
+	for rel, e := range bl {
+		fs.saved[rel] = fingerprint(e)
+	}
+	fs.applying, fs.applyingChanged = nil, false
+	fs.loadApplying(raw)
+	return nil
 }
 
 // othersObserved returns which ops of other devices the engine has applied.
@@ -105,8 +130,14 @@ type commitOptions struct {
 	// placed limits the search for baseline changes to these paths of folder placedIn.
 	placedIn string
 	placed   []string
+	// applied says that everything in the folder's applyLog is in the baseline now.
+	applied *folderState
 	// engine writes the engine state even if only the time of the last poll has moved.
 	engine bool
+	// midPass leaves the engine state to the end of the pass and writes only what a pull, with which
+	// every process starts, does not bring back. The state grows with the vault, and a pass commits
+	// several times.
+	midPass bool
 }
 
 // commitLocked writes what changed since the last commit: baseline rows, and the engine state with
@@ -114,7 +145,15 @@ type commitOptions struct {
 func (m *Manager) commitLocked(opt commitOptions) error {
 	c := &stateCommit{kv: opt.kv}
 	engVersion := m.eng.SaveVersion()
-	if opt.engine || engVersion != m.savedEngine {
+	if opt.midPass {
+		if engVersion != m.savedEngine && engVersion != m.savedOutbox && m.eng.HasPending() {
+			raw, err := m.eng.MarshalOutbox()
+			if err != nil {
+				return err
+			}
+			c.outbox = raw
+		}
+	} else if opt.engine || engVersion != m.savedEngine {
 		raw, err := m.eng.MarshalSnapshot()
 		if err != nil {
 			return err
@@ -155,8 +194,26 @@ func (m *Manager) commitLocked(opt commitOptions) error {
 			changes = append(changes, change{fs: fs, rel: rel, gone: true})
 		}
 	}
-	var reflects []*folderState
+	if fs := opt.applied; fs != nil && fs.applying != nil {
+		fs.applying, fs.applyingChanged = nil, true
+	}
+	var reflects, joined, applying []*folderState
 	for id, fs := range m.states {
+		if fs.applyingChanged {
+			raw := []byte{}
+			if !fs.applying.empty() {
+				var err error
+				if raw, err = json.Marshal(fs.applying); err != nil {
+					return err
+				}
+			}
+			setKV(kvApplyingPfx+id, raw)
+			applying = append(applying, fs)
+		}
+		if fs.joined && !fs.savedJoined {
+			setKV(kvJoinedPfx+id, []byte("1"))
+			joined = append(joined, fs)
+		}
 		if fs.savedReflects == nil || !maps.Equal(fs.reflects, fs.savedReflects) {
 			raw, err := json.Marshal(fs.reflects)
 			if err != nil {
@@ -188,14 +245,24 @@ func (m *Manager) commitLocked(opt commitOptions) error {
 		}
 	}
 
+	step()
 	if err := m.state.Commit(c); err != nil {
 		return err
 	}
 	if c.engine != nil {
 		m.savedEngine = engVersion
 	}
+	if c.outbox != nil {
+		m.savedOutbox = engVersion
+	}
 	for _, fs := range reflects {
 		fs.savedReflects = fs.reflects
+	}
+	for _, fs := range joined {
+		fs.savedJoined = true
+	}
+	for _, fs := range applying {
+		fs.applyingChanged = false
 	}
 	for _, ch := range changes {
 		if ch.gone {

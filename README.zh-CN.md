@@ -77,6 +77,8 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
+每个同步目录中都有一个 `.hollow-folder` 小文件。若因磁盘未连接或目录被移走而找不到该文件，该目录会暂停同步，不会删除其他设备上的文件；目录恢复后自动继续。
+
 ### Backup 模式（单向只读备份与快照）
 
 ```bash

@@ -7,6 +7,7 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -221,6 +222,11 @@ type readyPack struct {
 	rec hsync.PackRecord
 }
 
+type durableFunc struct {
+	seq uint64 // runs once all packs up to this one are uploaded
+	fn  func()
+}
+
 type packBatcher struct {
 	cfg         Config
 	sink        packSink
@@ -237,7 +243,8 @@ type packBatcher struct {
 	curBlobs       []hsync.BlobRecord
 	inCurPack      map[string]bool
 
-	whenDurable []func()
+	whenDurable []durableFunc
+	onDurable   func() error // runs after packs were uploaded in the middle of a scan
 
 	committedSeqs      map[uint64]bool
 	committedWatermark uint64
@@ -292,10 +299,24 @@ func (b *packBatcher) HasUncommitted() bool {
 	return pending
 }
 
-// WhenDurable queues fn to run at the end of the next successful Flush, in order. Ops that reference
-// staged blobs belong here: recorded earlier, a failed upload would leave ops behind whose blobs do
-// not exist, and the next pass would stage the same files again as if they were new.
-func (b *packBatcher) WhenDurable(fn func()) { b.whenDurable = append(b.whenDurable, fn) }
+// WhenDurable queues fn to run, in order, as soon as everything staged so far is uploaded. Ops that
+// reference staged blobs belong here: recorded earlier, a failed upload would leave ops behind whose
+// blobs do not exist, and the next pass would stage the same files again as if they were new.
+func (b *packBatcher) WhenDurable(fn func()) {
+	b.whenDurable = append(b.whenDurable, durableFunc{seq: b.lastTouchedSeq, fn: fn})
+}
+
+func (b *packBatcher) runDurable(upTo uint64) {
+	n := 0
+	for n < len(b.whenDurable) && b.whenDurable[n].seq <= upTo {
+		n++
+	}
+	fns := b.whenDurable[:n]
+	b.whenDurable = b.whenDurable[n:]
+	for _, d := range fns {
+		d.fn()
+	}
+}
 
 // Abort cancels and waits for any in-flight async pack uploads, then drains & checkpoints
 // any packs that already completed before cancellation (safe to defer on error paths).
@@ -357,6 +378,15 @@ func (b *packBatcher) drainReady() error {
 	}
 	if b.committedWatermark > prevWM && b.onWatermark != nil {
 		if err := b.onWatermark(b.committedWatermark); err != nil {
+			return err
+		}
+	}
+	if b.committedWatermark > prevWM {
+		b.runDurable(b.committedWatermark)
+	}
+	if len(ready) > 0 && b.onDurable != nil {
+		// Even without a complete file: the next attempt at a large one finds these blobs uploaded.
+		if err := b.onDurable(); err != nil {
 			return err
 		}
 	}
@@ -621,17 +651,14 @@ func (b *packBatcher) Flush(ctx context.Context) error {
 		cancel()
 	}
 	drainErr := b.drainReady()
-	fns := b.whenDurable
-	b.whenDurable = nil
-	if enqErr != nil {
-		return enqErr
-	}
-	if drainErr != nil {
+	if enqErr != nil || drainErr != nil {
+		b.whenDurable = nil
+		if enqErr != nil {
+			return enqErr
+		}
 		return drainErr
 	}
-	for _, fn := range fns {
-		fn()
-	}
+	b.runDurable(math.MaxUint64)
 	if b.onFlushed != nil {
 		if err := b.onFlushed(); err != nil {
 			return err

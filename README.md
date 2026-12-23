@@ -77,6 +77,8 @@ hollow sync conflicts --json && hollow sync resolve /notes/file.conflict...
 hollow sync devices --json
 ```
 
+Every synced folder contains a small `.hollow-folder` file. If it is missing because a disk is not connected or the folder was moved, that folder pauses, deletes nothing elsewhere, and resumes on its own once it is back.
+
 ### Backup Mode (One-Way Snapshots)
 
 ```bash

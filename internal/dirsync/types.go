@@ -141,9 +141,11 @@ type Config struct {
 	// HeartbeatInterval is how often a device without changes shows that it is alive (default 1h).
 	HeartbeatInterval time.Duration
 
-	DisableLock      bool // tests only when intentionally running single-process helpers
+	DisableLock bool // tests only when intentionally running single-process helpers
 
 	watch func(root string, h watchHandler) (io.Closer, error) // replaced by tests
+
+	placeBatchBytes int64 // likewise; see batchPuts
 }
 
 func DefaultConfig(dataDir string, masterKey [32]byte) Config {
@@ -255,6 +257,7 @@ type FolderReport struct {
 	RemotePrefix    string       `json:"remote_prefix"`
 	Mode            Mode         `json:"mode"`
 	BackupPolicy    BackupPolicy `json:"backup_policy,omitempty"`
+	Error           string       `json:"error,omitempty"` // why this folder is paused; the others are not affected
 	LocalCreated    int          `json:"local_created"`
 	LocalModified   int          `json:"local_modified"`
 	LocalDeleted    int          `json:"local_deleted"`
@@ -283,13 +286,24 @@ type SyncReport struct {
 	Folders    []FolderReport `json:"folders"`
 }
 
+// Err returns an error if any folder is paused.
+func (r *SyncReport) Err() error {
+	var errs []error
+	for _, f := range r.Folders {
+		if f.Error != "" {
+			errs = append(errs, fmt.Errorf("folder %s is paused: %s", f.FolderID, f.Error))
+		}
+	}
+	return errors.Join(errs...)
+}
+
 // SyncOptions configures an explicit SyncOnce / Backup run.
 type SyncOptions struct {
-	FolderIDs       []string // if empty, all registered folders
-	OnlyMode        Mode     // if non-empty, restrict to folders of this Mode
-	ForceSnapshot   bool     // create backup snapshot even if no files changed
-	SnapshotNote    string
-	UseQuiescence   bool // true in background daemon mode, false in explicit one-shot CLI
+	FolderIDs     []string // if empty, all registered folders
+	OnlyMode      Mode     // if non-empty, restrict to folders of this Mode
+	ForceSnapshot bool     // create backup snapshot even if no files changed
+	SnapshotNote  string
+	UseQuiescence bool // true in background daemon mode, false in explicit one-shot CLI
 
 	plan *passPlan // set by Run: what this pass has to look at
 }
@@ -405,7 +419,7 @@ func ValidateRelPath(rel string) error {
 		if seg == "" || seg == "." || seg == ".." {
 			return fmt.Errorf("unsafe path segment in %q", rel)
 		}
-		if i == 0 && seg == stagingDirName {
+		if i == 0 && (seg == stagingDirName || seg == FolderMarkerName) {
 			return fmt.Errorf("reserved internal path %q", rel)
 		}
 	}

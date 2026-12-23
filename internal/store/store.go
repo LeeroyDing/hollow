@@ -31,8 +31,10 @@ type Backend interface {
 	// GetRange reads [offset, offset+length) from remoteID. If length < 0, reads the entire object.
 	GetRange(ctx context.Context, remoteID string, offset, length int64) ([]byte, error)
 	// Trash moves remoteID to trash (30-day recovery safety net on Drive; trash/ dir on LocalDir).
+	// An object that is already gone is no error.
 	Trash(ctx context.Context, remoteID string) error
-	// Delete removes remoteID permanently.
+	// Delete removes remoteID permanently. An object that is already gone is no error: a caller
+	// that crashed before recording a deletion, or lost the reply to it, asks again.
 	Delete(ctx context.Context, remoteID string) error
 	// PutSnapshot uploads an encrypted metadata snapshot file.
 	PutSnapshot(ctx context.Context, name string, r io.Reader, size int64) (remoteID string, err error)

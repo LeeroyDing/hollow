@@ -79,7 +79,7 @@ func treeSnapshot(t *testing.T, root string) map[string]string {
 		}
 		for _, e := range entries {
 			name := e.Name()
-			if name == stagingDirName || name == ".DS_Store" || name == "Thumbs.db" {
+			if name == stagingDirName || name == FolderMarkerName || name == ".DS_Store" || name == "Thumbs.db" {
 				continue
 			}
 			r := name

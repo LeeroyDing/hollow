@@ -141,8 +141,11 @@ func (m *Manager) syncSnapshotOnlyFolder(ctx context.Context, fc FolderConfig, o
 }
 
 func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts SyncOptions, rep *FolderReport) error {
-	if _, err := os.Stat(fc.LocalDir); err != nil {
-		return fmt.Errorf("stat backup dir %s: %w", fc.LocalDir, err)
+	source, err := m.openBackupSource(fc, func(yield func(string) bool) error {
+		return m.state.eachSnapshotFile(fc.ID, yield)
+	})
+	if err != nil {
+		return err
 	}
 
 	var curGen int64 = 1
@@ -579,6 +582,9 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 	if walkErr != nil {
 		return fmt.Errorf("scan %s (%s): %w", fc.ID, fc.LocalDir, walkErr)
 	}
+	if err := confirmBackupSource(fc, source); err != nil {
+		return err
+	}
 
 	// Flush final partial pack BEFORE committing its pending entries!
 	if err := batcher.Flush(ctx); err != nil {
@@ -597,6 +603,9 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 
 	// Mirror policy: prune deleted entries (gen < curGen) and mark their shards dirty.
 	if fc.BackupPolicy != PolicyAppendOnly {
+		if err := m.requireDeletedLocked(fc, matcher, curGen); err != nil {
+			return err
+		}
 		rows, err := m.state.db.Query(
 			`SELECT DISTINCT bucket512 FROM snapshot_entries WHERE folder_id = ? AND gen < ?`,
 			fc.ID, curGen,
@@ -643,6 +652,33 @@ func (m *Manager) runSnapshotOnlyCore(ctx context.Context, fc FolderConfig, opts
 		return err
 	}
 	return m.state.SaveKV(kvSnapInProgressPfx+fc.ID, []byte("0"))
+}
+
+// requireDeletedLocked applies requireGone to the entries that a scan has not seen.
+func (m *Manager) requireDeletedLocked(fc FolderConfig, matcher *folderIgnoreMatcher, curGen int64) error {
+	rows, err := m.state.db.Query(`SELECT rel_path, kind FROM snapshot_entries WHERE folder_id = ? AND gen < ?`, fc.ID, curGen)
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	var scanErr error
+	err = requireGone(fc.LocalDir, func(yield func(string, meta.InodeKind) bool) {
+		for rows.Next() {
+			var rel string
+			var kind int
+			if scanErr = rows.Scan(&rel, &kind); scanErr != nil {
+				return
+			}
+			if _, sibling := sqliteSiblingBase(rel); sibling || matcher.ignoresBelow(rel) {
+				continue // not looked at, whether it is there or not
+			}
+			if !yield(rel, meta.InodeKind(kind)) {
+				return
+			}
+		}
+		scanErr = rows.Err()
+	})
+	return errors.Join(err, scanErr)
 }
 
 func (m *Manager) emitSnapshotOnlyMerkle(

@@ -49,6 +49,7 @@ type fakeDriveServer struct {
 	sessions     map[string]*fakeResumableSession
 	injectStatus []int // pop one status code per request if non-empty
 	shortReadN   atomic.Int32
+	chunkPuts    atomic.Int32 // requests with a part of a resumable upload
 	oauthRefresh atomic.Int64
 	validToken   string
 	srv          *httptest.Server
@@ -327,6 +328,7 @@ func (f *fakeDriveServer) handleResumablePut(w http.ResponseWriter, r *http.Requ
 	start, _ := strconv.Atoi(sStr)
 	end, _ := strconv.Atoi(eStr)
 	chunk, _ := io.ReadAll(r.Body)
+	f.chunkPuts.Add(1)
 
 	f.mu.Lock()
 	sess, ok := f.sessions[sid]
@@ -502,6 +504,20 @@ func TestGDrive_MultipartResumableRangeRetryOAuthAndListPagination(t *testing.T)
 	id2, err := g.PutPack(ctx, "p_bbbb02", bigData)
 	if err != nil {
 		t.Fatalf("PutPack resumable 308: %v", err)
+	}
+	// A pack is usually a little larger than one chunk. That must not take a request of its own.
+	fake.chunkPuts.Store(0)
+	g.multipartLimit = 1024
+	id5, err := g.PutPack(ctx, "p_bbbb05", bigData[:2048+500])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := g.Delete(ctx, id5); err != nil {
+		t.Fatal(err)
+	}
+	g.multipartLimit = 4096
+	if n := fake.chunkPuts.Load(); n != 1 {
+		t.Errorf("%d requests for a pack just above the chunk size", n)
 	}
 	// Upload 2 more packs in different shards so ListPacks exercises multi-page pagination (pageSize=2)!
 	id3, err := g.PutPack(ctx, "p_cccc03", []byte("pack3"))

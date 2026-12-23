@@ -4,15 +4,18 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
-	"os"
 	"time"
 
+	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
 
 // daemonHeartbeatGap spaces the heartbeats of a daemon whose vault keeps changing.
 const daemonHeartbeatGap = 30 * time.Second
+
+var uploadCommitInterval = 2 * time.Second // at least; tests set 0 for always
 
 // passPlan narrows a pass to what the daemon knows needs attention. Without one, a pass reads all
 // selected folders completely, polls the cloud, and checks every projected file on disk.
@@ -35,6 +38,21 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 	due := func(id string) bool { return !incremental || opts.plan.scan[id] }
 
 	reports := make([]FolderReport, len(allSelected))
+	// paused reports whether err concerns only the root of folder i, which then sits this pass out.
+	paused := func(i int, err error) bool {
+		re := rootFailure(allSelected[i], err)
+		if re == nil {
+			return false
+		}
+		reports[i].Error = re.Error()
+		if fs := m.states[allSelected[i].ID]; fs != nil {
+			fs.settled = false
+			if fs.view != nil {
+				fs.view.markAll()
+			}
+		}
+		return true
+	}
 	var selected []int // CRDT folders; snapshot-only ones take the low-RAM SQLite + V2 Merkle path
 	allBackup := true
 	for i, fc := range allSelected {
@@ -47,9 +65,10 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		}
 		if fc.Mode == ModeBackup && fc.SnapshotOnly {
 			if due(fc.ID) {
-				if reports[i], err = m.syncSnapshotOnlyFolder(ctx, fc, opts); err != nil {
+				if reports[i], err = m.syncSnapshotOnlyFolder(ctx, fc, opts); err != nil && !paused(i, err) {
 					return nil, false, err
 				}
+				err = nil
 			}
 			continue
 		}
@@ -102,14 +121,27 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		}
 		disk, err := m.scanFolderLocked(ctx, fc, states[fc.ID], preProj, opts, kv, &reports[i])
 		if err != nil {
+			if paused(i, err) {
+				continue
+			}
 			return nil, false, err
 		}
 		scanned[fc.ID] = disk
 	}
 
+	// Record changes before publishing them. If the process dies in between, whatever the user does to
+	// these files until the next start is compared with what was published, not with an older state.
+	if m.eng.HasPending() {
+		if err := m.commitLocked(commitOptions{kv: kv, midPass: true}); err != nil {
+			return nil, false, fmt.Errorf("commit dirsync state: %w", err)
+		}
+		kv = make(map[string][]byte)
+	}
+
 	// 2. Pull, then push (with Pre-Push Audit blob repack callback). A pass that found nothing to
 	// publish and was not told about news leaves the cloud alone.
 	pushed := 0
+	step()
 	if !incremental || opts.plan.pull || m.eng.HasPending() {
 		if !(prePull && allBackup) {
 			n, err := m.eng.Pull(ctx)
@@ -127,6 +159,8 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		}
 	}
 
+	step()
+
 	// 3. Bring bidirectional folders in line with the vault; snapshot backup folders.
 	postProj := m.eng.Project()
 	treeVersion := m.eng.TreeVersion()
@@ -134,6 +168,9 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 	anyNeedRescan := false
 	for _, i := range selected {
 		fc, fs, rep := allSelected[i], states[allSelected[i].ID], &reports[i]
+		if rep.Error != "" {
+			continue
+		}
 		if incremental && fs.settled && fs.treeVersion == treeVersion && !(fc.Mode == ModeBackup && due(fc.ID)) {
 			rep.Conflicts = fs.conflicts
 			continue
@@ -149,6 +186,9 @@ func (m *Manager) syncPassLocked(ctx context.Context, opts SyncOptions) (rep *Sy
 		fs.settled = false
 		needRescan, err := m.materializeLocked(ctx, fc, fs, postProj, scanned[fc.ID], rep)
 		if err != nil {
+			if paused(i, err) {
+				continue
+			}
 			return nil, false, fmt.Errorf("materialize %s (%s): %w", fc.ID, fc.LocalDir, err)
 		}
 		fs.treeVersion, fs.conflicts = treeVersion, rep.Conflicts
@@ -182,11 +222,6 @@ func (m *Manager) scanFolderLocked(
 	kv map[string][]byte,
 	rep *FolderReport,
 ) (map[string]*diskEntry, error) {
-	if fc.Mode == ModeBidirectional {
-		if err := os.MkdirAll(fc.LocalDir, 0o755); err != nil {
-			return nil, fmt.Errorf("ensure local dir %s: %w", fc.LocalDir, err)
-		}
-	}
 	if fc.PreHook != "" {
 		if err := runFolderHook(ctx, fc, "pre", fc.PreHook, m.cfg.HookTimeout); err != nil {
 			return nil, fmt.Errorf("folder %s: %w", fc.ID, err)
@@ -204,6 +239,20 @@ func (m *Manager) scanFolderLocked(
 
 	scanStart := m.cfg.NowFn().UnixNano()
 	batcher := newPackBatcher(m.cfg, m.eng, m.backend, m.blobCache)
+	// A long upload is recorded as it goes, so that one that is killed goes on where it was.
+	nextCommit := time.Now().Add(uploadCommitInterval)
+	batcher.onDurable = func() error {
+		begin := time.Now()
+		if begin.Before(nextCommit) {
+			return nil
+		}
+		fs.lastScanNS = scanStart
+		err := m.commitLocked(commitOptions{midPass: true})
+		if uploadCommitInterval > 0 {
+			nextCommit = time.Now().Add(max(uploadCommitInterval, 20*time.Since(begin)))
+		}
+		return err
+	}
 	disk, err := m.scanInto(ctx, fc, fs, batcher, stamps, proj, opts, rep)
 	var flushErr error
 	if err == nil {
@@ -250,13 +299,32 @@ func (m *Manager) scanInto(
 	opts SyncOptions,
 	rep *FolderReport,
 ) (map[string]*diskEntry, error) {
-	matcher := loadFolderIgnoreMatcher(fc)
 	var disk map[string]*diskEntry
 	var recheck func(rel string) (*diskEntry, error)
+	var source string
 	var err error
+	if fc.Mode == ModeBackup {
+		source, err = m.openBackupSource(fc, func(yield func(string) bool) error {
+			for rel, b := range fs.baseline {
+				if b.Kind != meta.KindDir && !yield(rel) {
+					break
+				}
+			}
+			return nil
+		})
+	} else if err = fs.openRoot(fc.LocalDir); err == nil && !fs.unmarked {
+		err = recoverMoves(fc.LocalDir)
+	}
+	if err == nil && fs.joined && !fs.savedJoined {
+		err = m.commitLocked(commitOptions{midPass: true}) // from now on the folder must not be missing
+	}
+	if err != nil {
+		return nil, err
+	}
+	matcher := loadFolderIgnoreMatcher(fc)
 	start := time.Now()
 	if fs.view != nil {
-		if opts.plan == nil {
+		if opts.plan == nil || fs.unmarked {
 			fs.view.markAll()
 		}
 		disk, err = fs.view.refresh(matcher)
@@ -268,7 +336,19 @@ func (m *Manager) scanInto(
 	if err != nil {
 		return nil, err
 	}
+	if fc.Mode == ModeBidirectional && !fs.unmarked && !fs.applying.empty() {
+		if err := requireMarker(fc.LocalDir); err != nil {
+			return nil, err
+		}
+		fs.settle(disk, m.cfg.ChunkSize)
+		if err := m.commitLocked(commitOptions{midPass: true}); err != nil { // the next plan takes the place of the settled one
+			return nil, err
+		}
+	}
 	if fc.Mode == ModeBackup {
+		if err := confirmBackupSource(fc, source); err != nil {
+			return nil, err
+		}
 		return disk, scanBackupOneWay(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, fs.baseline, stamps, proj, fs.lastScanNS, opts, rep)
 	}
 	return disk, scanBidirectional(ctx, m.cfg, fc, m.eng, batcher, matcher, disk, recheck, fs, proj, opts, rep)
@@ -282,20 +362,47 @@ func (m *Manager) materializeLocked(
 	disk map[string]*diskEntry,
 	rep *FolderReport,
 ) (needRescan bool, err error) {
+	if err := requireMarker(fc.LocalDir); err != nil {
+		return false, err
+	}
 	fetcher := newBlobFetcher(m.cfg.MasterKey, m.backend, m.blobCache, m.cfg.MaxDownloads)
 	env := materializeEnv{
 		fetcher:      fetcher,
 		localSources: m.findLocalBlobSources,
+		batchBytes:   m.cfg.placeBatchBytes,
 		onDisk:       disk,
+		plan:         func(what applyLog) error { return m.planLocked(fs, what) },
+		applied: func() error {
+			if fs.applying.empty() {
+				return nil
+			}
+			return m.commitLocked(commitOptions{applied: fs, midPass: true})
+		},
 		placed: func(rels []string) error {
-			return m.commitLocked(commitOptions{placedIn: fc.ID, placed: rels})
+			return m.commitLocked(commitOptions{placedIn: fc.ID, placed: rels, applied: fs, midPass: true})
 		},
 	}
-	if fs.view != nil {
-		env.touched = fs.view.mark
+	env.touched = func(rel string, recursive bool) {
+		if fs.view != nil {
+			fs.view.mark(rel, recursive)
+		}
+		step()
 	}
 	needRescan, err = materializeBidirectional(ctx, fc, m.eng, env, fs.baseline, proj, rep)
 	rep.DownloadedBytes = fetcher.DownloadedBytes()
+	if err != nil {
+		// Leave the staging directory empty, and go on as if the process had been killed here: from the
+		// saved state and its applyLog. The next scan repeats what does not work now.
+		_ = recoverMoves(fc.LocalDir)
+		if fs.view != nil {
+			fs.view.markAll()
+		}
+		if rerr := m.reloadLocked(fc.ID, fs); rerr != nil {
+			return needRescan, errors.Join(err, rerr)
+		}
+	} else {
+		removeStaleDownloads(fc.LocalDir)
+	}
 	if needRescan && fs.view != nil {
 		fs.view.markAll() // something changed while syncing; events for it may still be on their way
 	}

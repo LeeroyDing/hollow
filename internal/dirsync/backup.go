@@ -250,7 +250,7 @@ func (m *Manager) RestoreBackupSnapshot(ctx context.Context, snapID, destDir str
 			files = append(files, ent)
 		}
 	}
-	for _, r := range batchPuts(len(files), func(i int) int64 { return files[i].Size }) {
+	for _, r := range batchPuts(len(files), m.cfg.placeBatchBytes, func(i int) int64 { return files[i].Size }) {
 		batch := files[r[0]:r[1]]
 		puts := make([]*filePut, len(batch))
 		tmps := make([]string, len(batch))

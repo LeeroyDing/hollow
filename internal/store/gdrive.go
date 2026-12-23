@@ -249,6 +249,19 @@ func NewGDrive(ctx context.Context, cfg GDriveConfig) (*GDrive, error) {
 
 func (g *GDrive) Stats() *Stats { return &g.stats }
 
+// driveError is an answer of Drive that is not a success.
+type driveError struct {
+	status int
+	body   string
+}
+
+func (e *driveError) Error() string { return fmt.Sprintf("gdrive HTTP %d: %s", e.status, e.body) }
+
+func isGone(err error) bool {
+	var de *driveError
+	return errors.As(err, &de) && de.status == http.StatusNotFound
+}
+
 func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request, error)) (*http.Response, error) {
 	const maxAttempts = 6
 	var lastErr error
@@ -275,7 +288,7 @@ func (g *GDrive) doWithRetry(ctx context.Context, buildReq func() (*http.Request
 			_ = resp.Body.Close()
 			retryable := resp.StatusCode == 429 || resp.StatusCode >= 500 ||
 				(resp.StatusCode == 403 && (strings.Contains(string(body), "RateLimit") || strings.Contains(string(body), "rateLimit") || strings.Contains(string(body), "userRateLimitExceeded")))
-			lastErr = fmt.Errorf("gdrive HTTP %d: %s", resp.StatusCode, strings.TrimSpace(string(body)))
+			lastErr = &driveError{resp.StatusCode, strings.TrimSpace(string(body))}
 			if !retryable {
 				return nil, lastErr
 			}
@@ -572,7 +585,12 @@ func (g *GDrive) uploadResumable(ctx context.Context, parentID, filename string,
 	if chunkSz <= 0 {
 		chunkSz = resumableChunkBytes
 	}
-	return g.uploadResumableReader(ctx, parentID, filename, bytes.NewReader(data), int64(len(data)), chunkSz)
+	if len(data) <= chunkSz+chunkSz/4 {
+		chunkSz = len(data) // packs end up a little larger than their target; a request for the rest takes seconds
+	}
+	return g.uploadChunks(ctx, parentID, filename, int64(len(data)), int64(chunkSz), func(off, n int64) ([]byte, error) {
+		return data[off : off+n], nil
+	})
 }
 
 func (g *GDrive) uploadResumableReader(ctx context.Context, parentID, filename string, r io.Reader, total int64, chunkSz int) (string, error) {
@@ -582,6 +600,15 @@ func (g *GDrive) uploadResumableReader(ctx context.Context, parentID, filename s
 	if chunkSz <= 0 {
 		chunkSz = resumableChunkBytes
 	}
+	buf := make([]byte, min(int64(chunkSz), total))
+	return g.uploadChunks(ctx, parentID, filename, total, int64(chunkSz), func(_, n int64) ([]byte, error) {
+		_, err := io.ReadFull(r, buf[:n])
+		return buf[:n], err
+	})
+}
+
+// uploadChunks runs a resumable upload. read is called once for each chunk, in order.
+func (g *GDrive) uploadChunks(ctx context.Context, parentID, filename string, total, chunkSz int64, read func(off, n int64) ([]byte, error)) (string, error) {
 	metaBody, _ := json.Marshal(map[string]any{
 		"name":    filename,
 		"parents": []string{parentID},
@@ -605,20 +632,12 @@ func (g *GDrive) uploadResumableReader(ctx context.Context, parentID, filename s
 		return "", errors.New("gdrive resumable init missing Location header")
 	}
 
-	bufSize := int64(chunkSz)
-	if bufSize > total {
-		bufSize = total
-	}
-	buf := make([]byte, bufSize)
 	for off := int64(0); off < total; {
-		want := int64(len(buf))
-		if rem := total - off; want > rem {
-			want = rem
-		}
-		if _, err := io.ReadFull(r, buf[:want]); err != nil {
+		want := min(chunkSz, total-off)
+		chunk, err := read(off, want)
+		if err != nil {
 			return "", fmt.Errorf("resumable read chunk at %d: %w", off, err)
 		}
-		chunk := buf[:want]
 		end := off + want
 		cr := fmt.Sprintf("bytes %d-%d/%d", off, end-1, total)
 		resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
@@ -723,10 +742,12 @@ func (g *GDrive) Trash(ctx context.Context, remoteID string) error {
 		req.Header.Set("Content-Type", "application/json")
 		return req, nil
 	})
-	if err != nil {
+	if err != nil && !isGone(err) {
 		return err
 	}
-	_ = resp.Body.Close()
+	if err == nil {
+		_ = resp.Body.Close()
+	}
 	g.invalidateSyncListCache()
 	return nil
 }
@@ -736,10 +757,12 @@ func (g *GDrive) Delete(ctx context.Context, remoteID string) error {
 	resp, err := g.doWithRetry(ctx, func() (*http.Request, error) {
 		return http.NewRequestWithContext(ctx, http.MethodDelete, u, nil)
 	})
-	if err != nil {
+	if err != nil && !isGone(err) {
 		return err
 	}
-	_ = resp.Body.Close()
+	if err == nil {
+		_ = resp.Body.Close()
+	}
 	g.invalidateSyncListCache()
 	return nil
 }

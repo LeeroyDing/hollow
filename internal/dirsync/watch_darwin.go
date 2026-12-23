@@ -159,7 +159,7 @@ func (w *fsEventsWatch) event(path string, flags uint32) {
 			return
 		}
 	}
-	if rel == stagingDirName || strings.HasPrefix(rel, stagingDirName+"/") {
+	if rel == FolderMarkerName || rel == stagingDirName || strings.HasPrefix(rel, stagingDirName+"/") {
 		return
 	}
 	const rescan = C.kFSEventStreamEventFlagMustScanSubDirs | C.kFSEventStreamEventFlagUserDropped |

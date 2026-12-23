@@ -37,8 +37,12 @@ func decompressEngineState(raw []byte) ([]byte, error) {
 const (
 	kvDeviceID        = "device_id"
 	kvEngineState     = "sync_engine_state"
+	kvEngineOutbox    = "sync_engine_outbox" // changes since then that the vault lacks
 	kvLastScanPfx     = "last_scan_ns:"
 	kvReflectsPfx     = "reflects:"
+	kvJoinedPfx       = "joined:"
+	kvApplyingPfx     = "applying:"
+	kvRootPfx         = "root:"
 	kvLastTreePfx     = "last_backup_tree:"
 	kvSQLiteStampsPfx = "sqlite_stamps:"
 	kvSnapGenPfx        = "snap_only_gen:"
@@ -60,10 +64,10 @@ func openStateDB(dbPath string) (*stateDB, error) {
 	}
 	db.SetMaxOpenConns(1)
 	pragmas := []string{
+		"PRAGMA busy_timeout=10000", // first: another command may have it open right now
 		"PRAGMA auto_vacuum=INCREMENTAL",
 		"PRAGMA journal_mode=WAL",
 		"PRAGMA synchronous=NORMAL",
-		"PRAGMA busy_timeout=10000",
 	}
 	for _, p := range pragmas {
 		if _, err := db.Exec(p); err != nil {
@@ -187,8 +191,9 @@ func (s *stateDB) SaveKV(k string, v []byte) error {
 	return err
 }
 
-func (s *stateDB) LoadEngineState() ([]byte, error) {
-	raw, err := s.LoadKV(kvEngineState)
+// LoadEngineState loads kvEngineState or kvEngineOutbox.
+func (s *stateDB) LoadEngineState(k string) ([]byte, error) {
+	raw, err := s.LoadKV(k)
 	if err != nil || len(raw) == 0 {
 		return raw, err
 	}
@@ -237,14 +242,15 @@ func (s *stateDB) LoadBaseline(folderID string) (map[string]*BaselineEntry, erro
 
 // stateCommit is one atomic change of the state database.
 type stateCommit struct {
-	engine  []byte // nil: unchanged
+	engine  []byte // nil: unchanged; it takes the place of the outbox
+	outbox  []byte // nil: unchanged
 	kv      map[string][]byte
 	upserts map[string][]*BaselineEntry // folder ID -> rows
 	deletes map[string][]string         // folder ID -> relative paths
 }
 
 func (c *stateCommit) empty() bool {
-	return c.engine == nil && len(c.kv) == 0 && len(c.upserts) == 0 && len(c.deletes) == 0
+	return c.engine == nil && c.outbox == nil && len(c.kv) == 0 && len(c.upserts) == 0 && len(c.deletes) == 0
 }
 
 // Commit writes c, and touches the disk only if there is something to write.
@@ -263,6 +269,13 @@ func (s *stateDB) Commit(c *stateCommit) error {
 
 	if c.engine != nil {
 		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineState, compressEngineState(c.engine)); err != nil {
+			return err
+		}
+		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, kvEngineOutbox); err != nil {
+			return err
+		}
+	} else if c.outbox != nil {
+		if _, err := tx.Exec(`INSERT OR REPLACE INTO sync_kv(k, v) VALUES(?, ?)`, kvEngineOutbox, compressEngineState(c.outbox)); err != nil {
 			return err
 		}
 	}
@@ -340,7 +353,32 @@ func (s *stateDB) DeleteFolderBaseline(folderID string) error {
 			return err
 		}
 	}
+	for _, pfx := range []string{kvReflectsPfx, kvJoinedPfx, kvRootPfx, kvApplyingPfx} {
+		if _, err := tx.Exec(`DELETE FROM sync_kv WHERE k = ?`, pfx+folderID); err != nil {
+			return err
+		}
+	}
 	return tx.Commit()
+}
+
+// eachSnapshotFile yields the paths of a snapshot-only folder's files and links until yield returns
+// false.
+func (s *stateDB) eachSnapshotFile(folderID string, yield func(rel string) bool) error {
+	rows, err := s.db.Query(`SELECT rel_path FROM snapshot_entries WHERE folder_id = ? AND kind <> ?`, folderID, int(meta.KindDir))
+	if err != nil {
+		return err
+	}
+	defer rows.Close()
+	for rows.Next() {
+		var rel string
+		if err := rows.Scan(&rel); err != nil {
+			return err
+		}
+		if !yield(rel) {
+			return nil
+		}
+	}
+	return rows.Err()
 }
 
 type snapshotPackRow struct {

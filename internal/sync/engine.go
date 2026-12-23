@@ -112,6 +112,8 @@ type Engine struct {
 	heartbeatRetry  map[string]heartbeatRetry
 	changeToken     string
 	lastPullAt      time.Time
+	polled          *remoteNews // found by Poll for the next Pull
+	polledAt        time.Time
 	stableHLC       HLC
 	checkpointVV    VersionVector // what the newest known checkpoint covers
 
@@ -724,6 +726,53 @@ func (e *Engine) UnmarshalSnapshot(raw []byte) error {
 	return nil
 }
 
+// engineOutbox is what no other device knows yet. An older snapshot, this, and a pull together
+// restore the engine, and it takes far less time to write than a new snapshot of a large vault.
+type engineOutbox struct {
+	Packs []PackRecord `json:"packs,omitempty"`
+	Ops   []Op         `json:"ops,omitempty"`
+}
+
+// MarshalOutbox serializes the local packs and ops that wait to be published.
+func (e *Engine) MarshalOutbox() ([]byte, error) {
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	out := engineOutbox{Packs: make([]PackRecord, 0, len(e.pendingPacks)), Ops: e.pendingOps}
+	for _, pr := range e.pendingPacks {
+		out.Packs = append(out.Packs, pr)
+	}
+	return json.Marshal(out)
+}
+
+// RestoreOutbox adds a saved outbox to a restored snapshot. What has been published since leaves it
+// again with the next pull, see settleOwnBatchLocked.
+func (e *Engine) RestoreOutbox(raw []byte) error {
+	var saved engineOutbox
+	if err := json.Unmarshal(raw, &saved); err != nil {
+		return fmt.Errorf("unmarshal sync outbox: %w", err)
+	}
+	e.mu.Lock()
+	defer e.mu.Unlock()
+	for _, pr := range saved.Packs {
+		e.indexPackLocked(pr)
+		e.pendingPacks[pr.PackID] = pr
+	}
+	known := make(map[OpID]bool, len(e.pendingOps))
+	for _, op := range e.pendingOps {
+		known[op.ID] = true
+	}
+	for _, op := range saved.Ops {
+		e.clock.Observe(op.HLC)
+		e.nextOpSeq = max(e.nextOpSeq, op.ID.Seq)
+		e.State.Apply(op)
+		if !known[op.ID] {
+			e.pendingOps = append(e.pendingOps, op)
+		}
+	}
+	e.dirty++
+	return nil
+}
+
 // ParseOpID parses "<device>:<seq>" into an OpID.
 func ParseOpID(s string) (OpID, error) {
 	if s == "" {
@@ -876,6 +925,8 @@ func (e *Engine) CanDedupAgainstBlob(hash string) (BlobRecord, bool) {
 	return BlobRecord{}, false
 }
 
+const maxPollAge = 5 * time.Second
+
 // remoteNews lists cloud objects this device has not applied yet.
 type remoteNews struct {
 	checkpoints []CloudObject
@@ -981,6 +1032,9 @@ func (e *Engine) Poll(ctx context.Context) (hasNews bool, err error) {
 		return false, err
 	}
 	if len(news.checkpoints) > 0 || len(news.journals) > 0 {
+		e.mu.Lock()
+		e.polled, e.polledAt = news, time.Now()
+		e.mu.Unlock()
 		return true, nil
 	}
 	e.absorbHeartbeats(ctx, news.heartbeats)
@@ -990,9 +1044,18 @@ func (e *Engine) Poll(ctx context.Context) (hasNews bool, err error) {
 
 // Pull fetches and idempotently applies all newly published checkpoints, journals, and device heartbeats.
 func (e *Engine) Pull(ctx context.Context) (appliedOps int, err error) {
-	news, err := e.discover(ctx)
-	if err != nil {
-		return 0, err
+	// A daemon pulls because a poll has just found something; asking again takes another round trip.
+	e.mu.Lock()
+	news := e.polled
+	if time.Since(e.polledAt) > maxPollAge {
+		news = nil
+	}
+	e.polled = nil
+	e.mu.Unlock()
+	if news == nil {
+		if news, err = e.discover(ctx); err != nil {
+			return 0, err
+		}
 	}
 
 	if cpObjs := news.checkpoints; len(cpObjs) > 0 {

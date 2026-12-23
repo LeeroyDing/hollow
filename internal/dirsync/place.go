@@ -7,8 +7,10 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"strings"
 	"syscall"
 
+	"github.com/wspl/hollow/internal/crypto"
 	"github.com/wspl/hollow/internal/meta"
 	hsync "github.com/wspl/hollow/internal/sync"
 )
@@ -97,27 +99,52 @@ type placement struct {
 	entry   *BaselineEntry // set once in place
 }
 
+const (
+	tmpFilePrefix = "put_"
+	tmpLinkPrefix = "sym_"
+)
+
+// removeStaleDownloads deletes partial downloads. It is called when everything is in place, so
+// nobody wants them anymore.
+func removeStaleDownloads(root string) {
+	dir := filepath.Join(root, stagingDirName)
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	for _, e := range entries {
+		if strings.HasPrefix(e.Name(), tmpFilePrefix) || strings.HasPrefix(e.Name(), tmpLinkPrefix) {
+			_ = os.Remove(filepath.Join(dir, e.Name()))
+		}
+	}
+	_ = os.Remove(dir) // only if empty
+}
+
 // placeBatch downloads a batch under temporary names, makes it durable, and only then renames it
 // into place. Local edits are checked for before the download and again right before each rename.
 // If a download fails, the files that are complete are still placed before the error is returned.
-func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) error {
+func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) (err error) {
 	var batch []*placement
 	var puts []*filePut
 	defer func() {
 		for _, pl := range batch {
-			if pl.entry == nil && pl.tmp != "" {
+			// After an error, partial files wait for the next attempt, unless the disk is full.
+			if pl.entry == nil && pl.tmp != "" && (err == nil || pl.put == nil || pl.verdict != guardClear || isDiskFullErr(err)) {
 				_ = os.Remove(pl.tmp)
 			}
 		}
 	}()
 
+	if err := requireMarker(p.fc.LocalDir); err != nil {
+		return err
+	}
 	for _, t := range tasks {
 		if err := ctx.Err(); err != nil {
 			return err
 		}
 		pl := &placement{placeTask: t, dst: p.abs(t.rel)}
 		if dir := filepath.Dir(pl.dst); !p.madeDirs[dir] {
-			if err := os.MkdirAll(dir, 0o755); err != nil {
+			if err := mkdirBelow(p.fc.LocalDir, dir, 0o755); err != nil {
 				return err
 			}
 			p.madeDirs[dir] = true
@@ -132,7 +159,7 @@ func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) error {
 		}
 		switch t.pe.Kind {
 		case meta.KindSymlink:
-			pl.tmp = filepath.Join(p.tmpDir, "sym_"+randomHex(6))
+			pl.tmp = filepath.Join(p.tmpDir, tmpLinkPrefix+randomHex(6))
 			if err := os.Symlink(t.pe.Target, pl.tmp); err != nil {
 				if isSymlinkPrivilegeErr(err) {
 					p.skip(t.rel, guardLocked)
@@ -141,8 +168,9 @@ func (p *placer) placeBatch(ctx context.Context, tasks []placeTask) error {
 				return fmt.Errorf("create symlink %s: %w", t.rel, err)
 			}
 		case meta.KindFile:
-			pl.tmp = filepath.Join(p.tmpDir, "put_"+randomHex(6))
-			pl.put = &filePut{tmpPath: pl.tmp, extents: t.pe.Extents, size: t.pe.Size, mode: t.pe.Mode, mtimeNS: t.pe.MtimeNS}
+			// The name lets the next attempt recognize it.
+			pl.tmp = filepath.Join(p.tmpDir, tmpFilePrefix+crypto.HashHex(crypto.HashBytes([]byte(t.rel + "\x00" + t.pe.ContentHash)))[:24])
+			pl.put = &filePut{tmpPath: pl.tmp, extents: t.pe.Extents, size: t.pe.Size, mode: t.pe.Mode, mtimeNS: t.pe.MtimeNS, resume: true}
 			puts = append(puts, pl.put)
 		default:
 			continue
@@ -193,6 +221,13 @@ func (p *placer) install(ctx context.Context, batch []*placement) error {
 		return fmt.Errorf("sync downloaded files: %w", err)
 	}
 
+	intents := make([]*BaselineEntry, len(batch))
+	for i, pl := range batch {
+		intents[i] = planned(pl.rel, pl.pe)
+	}
+	if err := p.env.plan(applyLog{Places: intents}); err != nil {
+		return err
+	}
 	// The baseline is only read here; it is updated below, from one goroutine.
 	placeErr := parallelEach(ctx, renameWorkers, len(batch), func(i int) error { return p.rename(batch[i]) })
 
@@ -240,6 +275,23 @@ func (p *placer) rename(pl *placement) error {
 		pl.verdict = verdict
 		return nil
 	}
+	// The temporary file was kept writable for its owner; apply the exact mode now.
+	if pl.put != nil && runtime.GOOS != "windows" && pl.pe.Mode != 0 && filePerm(pl.pe.Mode)&0o600 != 0o600 {
+		_ = os.Chmod(pl.tmp, filePerm(pl.pe.Mode))
+	}
+	// What is recorded is what is renamed. A look at the target afterwards may find that the user has
+	// moved it on, and it would be neither here nor a local change.
+	e := planned(pl.rel, pl.pe)
+	fi, err := os.Lstat(pl.tmp)
+	if err != nil {
+		return fmt.Errorf("place %s: %w", pl.rel, err)
+	}
+	e.DevID, e.InoID = getFileIdentity(pl.tmp, fi)
+	e.MtimeNS = fi.ModTime().UnixNano()
+	e.Mode = uint32(fi.Mode().Perm())
+	if pl.pe.Kind == meta.KindFile {
+		e.Size = fi.Size()
+	}
 	if err := replaceFileInBatch(pl.tmp, pl.dst); err != nil {
 		switch {
 		case isLockedFileErr(err):
@@ -250,38 +302,6 @@ func (p *placer) rename(pl *placement) error {
 			return nil
 		}
 		return fmt.Errorf("replace %s: %w", pl.rel, err)
-	}
-	// The temporary file was kept writable for its owner; apply the exact mode now.
-	if pl.put != nil && runtime.GOOS != "windows" && pl.pe.Mode != 0 && filePerm(pl.pe.Mode)&0o600 != 0o600 {
-		_ = os.Chmod(pl.dst, filePerm(pl.pe.Mode))
-	}
-	e := &BaselineEntry{
-		RelPath:      pl.rel,
-		Kind:         pl.pe.Kind,
-		ObjID:        pl.pe.ObjID,
-		HeadRev:      pl.pe.HeadOpID.String(),
-		IsConflict:   pl.pe.IsConflictCopy,
-		ConflictKind: pl.pe.ConflictKind,
-		ConflictRev:  conflictRevString(pl.pe),
-		Mode:         pl.pe.Mode,
-		MtimeNS:      pl.pe.MtimeNS,
-		Target:       pl.pe.Target,
-		ContentHash:  pl.pe.ContentHash,
-		Extents:      cloneExtents(pl.pe.Extents),
-	}
-	fi, err := os.Lstat(pl.dst)
-	if err != nil {
-		// Moved or deleted by someone within the last instant: a local change for the next scan.
-		pl.tmp = ""
-		pl.verdict = guardChanged
-		return nil
-	}
-	e.DevID, e.InoID = getFileIdentity(pl.dst, fi)
-	e.MtimeNS = fi.ModTime().UnixNano()
-	e.Mode = uint32(fi.Mode().Perm())
-	if pl.pe.Kind == meta.KindFile {
-		e.Size = fi.Size()
-		e.Target = ""
 	}
 	pl.entry = e
 	return nil

@@ -108,7 +108,7 @@ func TestSnapshotOnlyLifecycleTimeTravelAndGC(t *testing.T) {
 		t.Fatalf("expected >= 2 packs uploaded, got %d", rep1.Folders[0].UploadedPacks)
 	}
 	// Verify engine state was NEVER populated with CRDT objects!
-	if rawEng, _ := mgr.state.LoadEngineState(); len(rawEng) > 0 {
+	if rawEng, _ := mgr.state.LoadEngineState(kvEngineState); len(rawEng) > 0 {
 		t.Fatalf("expected 0-byte CRDT engine state in snapshot-only mode, got %d bytes", len(rawEng))
 	}
 

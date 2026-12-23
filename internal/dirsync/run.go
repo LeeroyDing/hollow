@@ -43,6 +43,10 @@ type folderLoop struct {
 	retryAt    time.Time // for files that were busy, locked, or edited while syncing
 	retryDelay time.Duration
 	rewatchAt  time.Time
+
+	paused    string // why the last pass left this folder out
+	pausedAs  string // rootState then
+	nextCheck time.Time
 }
 
 // markDirty schedules a scan.
@@ -71,10 +75,10 @@ func (f *folderLoop) startWatch(watch func(string, watchHandler) (io.Closer, err
 	if f.fc.PreHook != "" || f.fc.PostHook != "" {
 		return errNoFileEvents
 	}
+	if _, err := os.Stat(f.fc.LocalDir); err != nil {
+		return err
+	}
 	if f.fc.Mode == ModeBidirectional {
-		if err := os.MkdirAll(f.fc.LocalDir, 0o755); err != nil {
-			return err
-		}
 		f.view = newDiskView(f.fc.LocalDir)
 	}
 	f.matcher = loadFolderIgnoreMatcher(f.fc)
@@ -114,6 +118,9 @@ func (f *folderLoop) stopWatch() {
 
 // nextScan returns when this folder should be scanned next.
 func (f *folderLoop) nextScan(cfg *Config, scanInterval, settle time.Duration) time.Time {
+	if f.paused != "" {
+		return f.retryAt
+	}
 	rested := f.lastScan.Add(max(scanInterval, scanRestFactor*f.readCost))
 	next := f.lastFull.Add(cfg.FullScanInterval)
 	if f.watch == nil {
@@ -164,6 +171,13 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 
 	m.mu.Lock()
 	folders, err := m.selectFoldersLocked(opts)
+	for _, fc := range folders {
+		if fc.Mode == ModeBidirectional {
+			if fs, err := m.folderStateLocked(fc); err == nil {
+				_ = fs.openRoot(fc.LocalDir) // a new folder needs its directory before it can be watched
+			}
+		}
+	}
 	m.mu.Unlock()
 	if err != nil {
 		return err
@@ -235,7 +249,7 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 			redo[f.fc.ID] = true
 		}
 	} else {
-		m.endScans(loops, nil, rep, settle)
+		m.endScans(loops, nil, rep, scanInterval, settle)
 	}
 
 	timer := time.NewTimer(0)
@@ -243,7 +257,7 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 	for {
 		next := earliest(nextPoll, trimAt)
 		for _, f := range loops {
-			next = earliest(next, f.nextScan(&m.cfg, scanInterval, settle), f.nextRecent, f.rewatchAt)
+			next = earliest(next, f.nextScan(&m.cfg, scanInterval, settle), f.nextRecent, f.rewatchAt, f.nextCheck)
 		}
 		if redo != nil || next.Before(blockedUntil) {
 			next = blockedUntil
@@ -260,6 +274,7 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 		}
 		now := time.Now()
 		for _, f := range loops {
+			f.checkRoot(now, scanInterval)
 			m.checkWatch(f, now)
 			f.checkRecent(now, scanInterval)
 		}
@@ -306,7 +321,7 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 				continue
 			}
 			redo = nil
-			m.endScans(loops, plan.scan, rep, settle)
+			m.endScans(loops, plan.scan, rep, scanInterval, settle)
 			if reportHasActivity(rep) {
 				report(rep)
 			}
@@ -328,6 +343,37 @@ func (m *Manager) Run(ctx context.Context, opts SyncOptions, onSync func(*SyncRe
 			debug.FreeOSMemory()
 		}
 	}
+}
+
+// checkRoot looks whether the root of a paused folder has changed, such as after a disk was mounted.
+func (f *folderLoop) checkRoot(now time.Time, interval time.Duration) {
+	if f.paused == "" || now.Before(f.nextCheck) {
+		return
+	}
+	f.nextCheck = now.Add(interval)
+	if s := rootState(f.fc.LocalDir); s != f.pausedAs {
+		f.pausedAs, f.retryAt = s, now
+	}
+}
+
+// pause notes that the last pass left the folder out, or with "" that it took part again.
+func (f *folderLoop) pause(reason string, now time.Time, interval time.Duration) {
+	was := f.paused
+	f.paused = reason
+	if reason == "" {
+		if was != "" {
+			log.Printf("dirsync: %s: %s is back, syncing again", f.fc.ID, f.fc.LocalDir)
+			f.nextCheck, f.outdated = time.Time{}, true // needs a new watch
+			f.poke()
+		}
+		return
+	}
+	if reason != was {
+		log.Printf("dirsync: %s is paused: %s", f.fc.ID, reason)
+	}
+	f.stopWatch()
+	f.outdated, f.rewatchAt, f.nextRecent = false, time.Time{}, time.Time{}
+	f.pausedAs, f.nextCheck = rootState(f.fc.LocalDir), now.Add(interval)
 }
 
 func (f *folderLoop) checkRecent(now time.Time, interval time.Duration) {
@@ -358,7 +404,7 @@ func (f *folderLoop) beginScan(now time.Time, full bool) {
 
 // endScans notes for each scanned folder what that cost and whether it has to be repeated.
 // A nil map means that all of them were scanned.
-func (m *Manager) endScans(loops []*folderLoop, scanned map[string]bool, rep *SyncReport, settle time.Duration) {
+func (m *Manager) endScans(loops []*folderLoop, scanned map[string]bool, rep *SyncReport, scanInterval, settle time.Duration) {
 	m.mu.Lock()
 	defer m.mu.Unlock()
 	byID := make(map[string]*FolderReport, len(rep.Folders))
@@ -367,14 +413,25 @@ func (m *Manager) endScans(loops []*folderLoop, scanned map[string]bool, rep *Sy
 	}
 	now := time.Now()
 	for _, f := range loops {
-		if scanned != nil && !scanned[f.fc.ID] {
+		fs, fr := m.states[f.fc.ID], byID[f.fc.ID]
+		if scanned != nil && !scanned[f.fc.ID] && (fr == nil || fr.Error == "") {
+			continue
+		}
+		if fr != nil {
+			f.pause(fr.Error, now, scanInterval)
+		}
+		if f.paused != "" {
+			if fs != nil {
+				fs.view = nil
+			}
+			f.retryAt = now.Add(f.retryDelay)
+			f.retryDelay = min(2*max(f.retryDelay, scanInterval), maxRetryDelay)
 			continue
 		}
 		if f.watch != nil && !slices.Equal(loadFolderIgnoreMatcher(f.fc).patterns, f.matcher.patterns) {
 			f.outdated = true
 			f.poke()
 		}
-		fs, fr := m.states[f.fc.ID], byID[f.fc.ID]
 		if f.fc.Mode == ModeBackup || fs == nil {
 			// A backup also looks into files to find databases, so its whole pass counts as reading.
 			f.readCost = min(now.Sub(f.lastScan), time.Minute)

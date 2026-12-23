@@ -2,9 +2,11 @@ package dirsync
 
 import (
 	"context"
+	"database/sql"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"path/filepath"
 	"runtime"
@@ -34,7 +36,8 @@ type Manager struct {
 	foldersMap  map[string]FolderConfig
 	states      map[string]*folderState
 	caughtUp    bool   // pulled since the process started
-	savedEngine uint64 // engine SaveVersion as of the last commit
+	savedEngine uint64 // engine SaveVersion as of the last commit with it
+	savedOutbox uint64 // and as of the last one that needed only the outbox
 }
 
 // NewManager initializes a standalone dirsync Manager backed by <cfg.DataDir>/dirsync/.
@@ -121,8 +124,18 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		HeartbeatInterval: cfg.HeartbeatInterval,
 	}, syncStore)
 
-	if raw, err := sdb.LoadEngineState(); err == nil && len(raw) > 0 {
+	if raw, err := sdb.LoadEngineState(kvEngineState); err == nil && len(raw) > 0 {
 		if uerr := eng.UnmarshalSnapshot(raw); uerr != nil {
+			_ = sdb.Close()
+			if plock != nil {
+				_ = plock.Close()
+			}
+			return nil, fmt.Errorf("dirsync: load persisted engine state: %w", uerr)
+		}
+	}
+	savedEngine := eng.SaveVersion()
+	if raw, err := sdb.LoadEngineState(kvEngineOutbox); err == nil && len(raw) > 0 {
+		if uerr := eng.RestoreOutbox(raw); uerr != nil {
 			_ = sdb.Close()
 			if plock != nil {
 				_ = plock.Close()
@@ -141,7 +154,7 @@ func NewManager(cfg Config, backend store.Backend, folders []FolderConfig) (*Man
 		lock:       plock,
 		foldersMap: make(map[string]FolderConfig),
 
-		savedEngine: eng.SaveVersion(),
+		savedEngine: savedEngine,
 	}
 	if err := m.SetFolders(folders); err != nil {
 		_ = m.Close()
@@ -369,6 +382,7 @@ func mergeSyncReports(a, b *SyncReport) *SyncReport {
 	for _, fb := range b.Folders {
 		if idx, ok := byID[fb.FolderID]; ok {
 			fa := &out.Folders[idx]
+			fa.Error = fb.Error
 			fa.LocalCreated += fb.LocalCreated
 			fa.LocalModified += fb.LocalModified
 			fa.LocalDeleted += fb.LocalDeleted
@@ -756,6 +770,22 @@ func DeleteFolderBaseline(dataDir, folderID string) error {
 	}
 	defer sdb.Close()
 	return sdb.DeleteFolderBaseline(folderID)
+}
+
+// folderJoined reports whether this device has synced the folder before.
+func folderJoined(dataDir, folderID string) bool {
+	dbPath := filepath.Join(dataDir, "dirsync", "dirsync.db")
+	if _, err := os.Stat(dbPath); err != nil {
+		return false
+	}
+	uri := url.URL{Scheme: "file", OmitHost: true, Path: filepath.ToSlash(dbPath), RawQuery: "mode=ro&_pragma=busy_timeout(5000)"}
+	db, err := sql.Open("sqlite", uri.String()) // a daemon may be using it
+	if err != nil {
+		return false
+	}
+	defer db.Close()
+	raw, _ := (&stateDB{db: db}).LoadKV(kvJoinedPfx + folderID)
+	return len(raw) > 0
 }
 
 // Registry helpers for persisting registered sync-dir & backup folders in <dataDir>/folders.json.

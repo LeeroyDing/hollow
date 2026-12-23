@@ -3,6 +3,7 @@
 package dirsync
 
 import (
+	"errors"
 	"os"
 	"syscall"
 )
@@ -19,15 +20,14 @@ func getFileIdentity(_ string, fi os.FileInfo) (dev uint64, ino uint64) {
 
 func hideTempDir(_ string) {}
 
-func clearReadOnly(path string) {
-	if fi, err := os.Lstat(path); err == nil && !fi.IsDir() {
-		if fi.Mode().Perm()&0o200 == 0 {
-			_ = os.Chmod(path, fi.Mode().Perm()|0o200)
-		}
-	}
-}
+// clearReadOnly does nothing here: only Windows refuses to move, replace, or delete read-only files.
+func clearReadOnly(string) {}
 
 func isLockedFileErr(_ error) bool { return false }
+
+func isDiskFullErr(err error) bool {
+	return errors.Is(err, syscall.ENOSPC) || errors.Is(err, syscall.EDQUOT)
+}
 
 func isSymlinkPrivilegeErr(_ error) bool { return false }
 
@@ -35,6 +35,5 @@ func isSymlinkPrivilegeErr(_ error) bool { return false }
 func replaceFileInBatch(tmpPath, dstPath string) error { return replaceFileAtomic(tmpPath, dstPath) }
 
 func replaceFileAtomic(tmpPath, dstPath string) error {
-	clearReadOnly(dstPath)
 	return os.Rename(tmpPath, dstPath)
 }

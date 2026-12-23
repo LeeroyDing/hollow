@@ -63,6 +63,10 @@ func clearReadOnly(path string) {
 	}
 }
 
+func isDiskFullErr(err error) bool {
+	return errors.Is(err, windows.ERROR_DISK_FULL) || errors.Is(err, windows.ERROR_HANDLE_DISK_FULL)
+}
+
 func isLockedFileErr(err error) bool {
 	if err == nil {
 		return false
