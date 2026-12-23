@@ -34,7 +34,7 @@ func isSQLiteFile(absPath string, size int64) bool {
 	if size < sqliteMinFileSize {
 		return false
 	}
-	f, err := os.Open(absPath)
+	f, err := openShared(absPath)
 	if err != nil {
 		return false
 	}

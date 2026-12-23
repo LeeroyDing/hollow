@@ -37,6 +37,23 @@ func getFileIdentity(path string, _ os.FileInfo) (dev uint64, ino uint64) {
 	return uint64(info.VolumeSerialNumber), (uint64(info.FileIndexHigh) << 32) | uint64(info.FileIndexLow)
 }
 
+// openShared opens a user's file for reading without keeping other programs from renaming,
+// replacing, or deleting it. os.Open does: a program saving a file that is just being uploaded
+// would fail.
+func openShared(path string) (*os.File, error) {
+	ptr, err := windows.UTF16PtrFromString(path)
+	if err != nil {
+		return nil, err
+	}
+	h, err := windows.CreateFile(ptr, windows.GENERIC_READ,
+		windows.FILE_SHARE_READ|windows.FILE_SHARE_WRITE|windows.FILE_SHARE_DELETE, nil,
+		windows.OPEN_EXISTING, windows.FILE_ATTRIBUTE_NORMAL, 0)
+	if err != nil {
+		return os.Open(path) // for its error, and for anything special about the path
+	}
+	return os.NewFile(uintptr(h), path), nil
+}
+
 func hideTempDir(path string) {
 	ptr, err := windows.UTF16PtrFromString(path)
 	if err != nil {

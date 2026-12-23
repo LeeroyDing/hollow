@@ -44,7 +44,7 @@ func hashFileOnly(absPath string, chunkSize int64) (extents []hsync.ExtentRef, c
 	if fi1.Size() == 0 {
 		return nil, hsync.ContentFingerprint(meta.KindFile, 0, "", nil), 0, fi1.ModTime().UnixNano(), nil
 	}
-	f, err := os.Open(absPath)
+	f, err := openShared(absPath)
 	if err != nil {
 		return nil, "", 0, 0, err
 	}
@@ -417,7 +417,7 @@ func (b *packBatcher) stageFileInternal(ctx context.Context, absPath, relPath st
 	if fi1.Size() == 0 {
 		return nil, hsync.ContentFingerprint(meta.KindFile, 0, "", nil), 0, fi1.ModTime().UnixNano(), nil
 	}
-	f, err := os.Open(absPath)
+	f, err := openShared(absPath)
 	if err != nil {
 		return nil, "", 0, 0, err
 	}
@@ -692,7 +692,7 @@ func newBlobFetcher(masterKey [32]byte, backend store.Backend, cache *localBlobC
 func (f *blobFetcher) DownloadedBytes() int64 { return f.downBytes.Load() }
 
 func readVerifiedLocalBlob(loc localBlobLoc, expectedHash string) ([]byte, bool) {
-	fp, err := os.Open(loc.AbsPath)
+	fp, err := openShared(loc.AbsPath)
 	if err != nil {
 		return nil, false
 	}

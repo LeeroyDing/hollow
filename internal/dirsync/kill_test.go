@@ -91,6 +91,17 @@ func (h *history) add(format string, args ...any) {
 	*h = append(*h, time.Now().Format("15:04:05.000000 ")+"* "+fmt.Sprintf(format, args...))
 }
 
+// retryBusy makes a change to the synced folder. Windows refuses it while somebody has the file
+// open; programs then try again for a while.
+func (h *history) retryBusy(change func() error) error {
+	err := change()
+	for deadline := time.Now().Add(10 * time.Second); isLockedFileErr(err) && time.Now().Before(deadline); err = change() {
+		h.add("busy: %v", err)
+		time.Sleep(20 * time.Millisecond)
+	}
+	return err
+}
+
 func (m *treeModel) pick(dirs bool) string {
 	var c []string
 	for p, content := range m.files {
@@ -110,8 +121,8 @@ func (m *treeModel) abs(rel string) string { return filepath.Join(m.root, filepa
 // step makes one random change on disk and in the model.
 func (m *treeModel) step(t *testing.T) {
 	t.Helper()
-	must := func(err error) {
-		if err != nil {
+	must := func(change func() error) {
+		if err := m.log.retryBusy(change); err != nil {
 			got, _ := readTree(m.root)
 			for p := range got {
 				if !strings.HasPrefix(p, m.own) {
@@ -124,7 +135,7 @@ func (m *treeModel) step(t *testing.T) {
 	dir := m.pick(true)
 	if dir == "" {
 		dir = m.own
-		must(os.MkdirAll(m.abs(dir), 0o755))
+		must(func() error { return os.MkdirAll(m.abs(dir), 0o755) })
 		m.files[dir] = ""
 	}
 	m.n++
@@ -157,7 +168,7 @@ func (m *treeModel) step(t *testing.T) {
 		}
 		mode := []os.FileMode{0o644, 0o755, 0o444}[m.r.IntN(3)]
 		m.log.add("chmod %o %s", mode, p)
-		must(os.Chmod(m.abs(p), mode))
+		must(func() error { return os.Chmod(m.abs(p), mode) })
 		m.files[p] = c + fileModes[mode]
 	case k >= 20: // two things trade places
 		p, q := m.pick(k == 20), m.pick(m.r.IntN(2) == 0)
@@ -167,27 +178,27 @@ func (m *treeModel) step(t *testing.T) {
 		m.log.add("swap %s and %s", p, q)
 		tmp := m.own + "/swap.swp"
 		for _, mv := range [][2]string{{p, tmp}, {q, p}, {tmp, q}} {
-			must(os.Rename(m.abs(mv[0]), m.abs(mv[1])))
+			must(func() error { return os.Rename(m.abs(mv[0]), m.abs(mv[1])) })
 			remap(mv[0], mv[1])
 		}
 	case k < 3: // new directory
 		p := newPath("d")
 		m.log.add("mkdir %s", p)
-		must(os.Mkdir(m.abs(p), 0o755))
+		must(func() error { return os.Mkdir(m.abs(p), 0o755) })
 		m.files[p] = ""
 	case k < 11: // new file, put in place like most editors do
 		p := newPath("f")
 		c := noise(m.n, 1+m.r.IntN(40_000))
 		m.log.add("create %s", p)
-		must(os.WriteFile(m.abs(p)+".swp", []byte(c), 0o644))
-		must(os.Rename(m.abs(p)+".swp", m.abs(p)))
+		must(func() error { return os.WriteFile(m.abs(p)+".swp", []byte(c), 0o644) })
+		must(func() error { return os.Rename(m.abs(p)+".swp", m.abs(p)) })
 		m.files[p] = c
 	case k < 13: // edit
 		if p := m.pick(false); p != "" {
 			c := noise(m.n, 1+m.r.IntN(40_000))
 			m.log.add("edit %s", p)
-			must(os.WriteFile(m.abs(p)+".swp", []byte(c), 0o644))
-			must(os.Rename(m.abs(p)+".swp", m.abs(p)))
+			must(func() error { return os.WriteFile(m.abs(p)+".swp", []byte(c), 0o644) })
+			must(func() error { return os.Rename(m.abs(p)+".swp", m.abs(p)) })
 			m.files[p] = c
 		}
 	case k < 18: // rename or move, files and whole directories
@@ -197,7 +208,7 @@ func (m *treeModel) step(t *testing.T) {
 		}
 		to := newPath("m")
 		m.log.add("move %s -> %s", p, to)
-		must(os.Rename(m.abs(p), m.abs(to)))
+		must(func() error { return os.Rename(m.abs(p), m.abs(to)) })
 		remap(p, to)
 	default: // delete
 		p := m.pick(m.r.IntN(3) == 0)
@@ -205,7 +216,7 @@ func (m *treeModel) step(t *testing.T) {
 			return
 		}
 		m.log.add("delete %s", p)
-		must(os.RemoveAll(m.abs(p)))
+		must(func() error { return os.RemoveAll(m.abs(p)) })
 		for q := range maps.Clone(m.files) {
 			if q == p || strings.HasPrefix(q, p+"/") {
 				delete(m.files, q)
@@ -405,7 +416,7 @@ func TestKilledDaemonsLoseNothing(t *testing.T) {
 						t.Fatalf("%s: wrote below the mount point: %v", d.id, slices.Sorted(maps.Keys(left)))
 					}
 					_ = os.Remove(d.dir)
-					if err := os.Rename(away, d.dir); err != nil {
+					if err := events.retryBusy(func() error { return os.Rename(away, d.dir) }); err != nil {
 						t.Fatal(err)
 					}
 					events.add("%s plugged in", d.id)

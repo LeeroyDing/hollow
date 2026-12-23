@@ -18,6 +18,8 @@ func getFileIdentity(_ string, fi os.FileInfo) (dev uint64, ino uint64) {
 	return 0, 0
 }
 
+func openShared(path string) (*os.File, error) { return os.Open(path) }
+
 func hideTempDir(_ string) {}
 
 // clearReadOnly does nothing here: only Windows refuses to move, replace, or delete read-only files.
